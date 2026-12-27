@@ -861,7 +861,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         bwp = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
         self.assertIn("gpu-dcvs-display-wake=2", bwp)
         self.assertIn("gpu-dcvs-min=1", bwp)
-        self.assertIn("cpufreq-min=300", bwp)
+        self.assertIn("cpufreq-min=691", bwp)
         wifi_plat = (REPO / "package/YudiWifiPlatform.cpp").read_text(encoding="utf-8")
         self.assertIn("unsigned wifiPs = 0u;", wifi_plat)
         self.assertIn("waitUs = active ? 100u : 25000u;", wifi_plat)

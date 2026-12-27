@@ -111,7 +111,7 @@ class TestWave4Turbo(unittest.TestCase):
             "gpu-dcvs-display-top=1",
             "gpu-dcvs-display-wake=2",
             "gpu-dcvs-boost-ms=800",
-            "cpufreq-min=300",
+            "cpufreq-min=691",
             "cpufreq-d1-lmh-cap=0",
             "cpufreq-frame-pct=70",
             "cpufreq-boost-ms=800",
