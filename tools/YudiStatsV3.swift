@@ -129,6 +129,8 @@ final class SystemStatsModel: ObservableObject {
     private var caffeinateProc: Process?
     private var timer: Timer?
     private var sensorTimer: Timer?
+    private var isDisplayAsleep: Bool = false
+    private var sleepObservers: [NSObjectProtocol] = []
     var onStatusBarUpdate: ((MenuBarSnapshot) -> Void)?
 
     private let rotateFlagPath = (NSHomeDirectory() as NSString).appendingPathComponent(".yudi_auto_rotate")
@@ -163,9 +165,27 @@ final class SystemStatsModel: ObservableObject {
         refresh(forceFull: true)
         rescheduleTimer()
         rescheduleSensorTimer()
+
+        let nc = NSWorkspace.shared.notificationCenter
+        sleepObservers.append(nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.isDisplayAsleep = true
+            self.timer?.invalidate()
+            self.timer = nil
+            self.sensorTimer?.invalidate()
+            self.sensorTimer = nil
+        })
+        sleepObservers.append(nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.isDisplayAsleep = false
+            self.refresh(forceFull: true)
+            self.rescheduleTimer()
+            self.rescheduleSensorTimer()
+        })
     }
 
     deinit {
+        for obs in sleepObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         timer?.invalidate()
         sensorTimer?.invalidate()
         caffeinateProc?.terminate()
@@ -174,7 +194,7 @@ final class SystemStatsModel: ObservableObject {
     private func rescheduleSensorTimer() {
         sensorTimer?.invalidate()
         sensorTimer = nil
-        guard autoRotate || autoBrightness else { return }
+        guard !isDisplayAsleep, autoRotate || autoBrightness else { return }
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             self?.sensorTick()
         }
@@ -316,6 +336,8 @@ final class SystemStatsModel: ObservableObject {
 
     private func rescheduleTimer() {
         timer?.invalidate()
+        timer = nil
+        guard !isDisplayAsleep else { return }
         // 3.0s low-power polling when popover is closed, 1.5s live refresh when open
         let interval: TimeInterval = isPopoverVisible ? 1.5 : 3.0
         let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
@@ -468,6 +490,9 @@ final class SystemStatsModel: ObservableObject {
     }
 
     func refresh(forceFull: Bool = false) {
+        if !forceFull && (isDisplayAsleep || CGDisplayIsAsleep(CGMainDisplayID()) != 0) {
+            return
+        }
         let now = CFAbsoluteTimeGetCurrent()
         sampleCPU(recordHistory: isPopoverVisible || forceFull)
         sampleMemory()

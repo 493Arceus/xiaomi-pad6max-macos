@@ -84,7 +84,7 @@ class TestWave4Turbo(unittest.TestCase):
         self.assertIn("waitUs = 250u;", plat)
         self.assertIn("waitUs = 1000u;", plat)
         self.assertIn("waitUs = 4000u;", plat)
-        self.assertIn("waitUs = (idleMs < 50ULL) ? 4000u : 16000u;", plat)
+        self.assertIn("waitUs = (idleMs < 100ULL) ? 4000u : 40000u;", plat)
         self.assertNotIn("waitUs = 10u;", plat)
         self.assertIn("nw_wifi_set_ps", plat)
         self.assertIn("gWifi.arena->map(kIOMapAnywhere | kIOMapWriteCombineCache)", plat)

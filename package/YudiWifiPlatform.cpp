@@ -1246,10 +1246,10 @@ void wifiWorker(void *arg, wait_result_t) {
             if (irqLive) {
                 waitUs = trafficMoved ? 100u : (panelOff ? 50000u : 25000u);
             } else if (panelOff) {
-                // Screen-off standby: 16 ms (~62 Hz) idle poll (4 ms during brief active SSH bursts),
+                // Screen-off standby: 40 ms (~25 Hz) idle poll (4 ms during active SSH/network bursts),
                 // resetting lastTrafficMs ONLY on real polled data frames so 100 ms AP beacons never
                 // pin the worker at 500 Hz. Keeps ARP/SSH/GTK rock-solid with minimal wakeups.
-                waitUs = (idleMs < 50ULL) ? 4000u : 16000u;
+                waitUs = (idleMs < 100ULL) ? 4000u : 40000u;
             } else if (idleMs < 30ULL) {
                 // Active screen-on transfer burst: 250 us (4 kHz x up to 1023 frames/burst) sustains full line rate.
                 waitUs = 250u;
