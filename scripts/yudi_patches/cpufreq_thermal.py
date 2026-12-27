@@ -505,7 +505,7 @@ CF_REPLS = [
      '    if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.arcCount) return false;\n'
      '    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return false;\n'
      '    AppsSmmuLock tcsOwner;\n'
-     '    if (!tcsOwner.acquire()) return false;\n'
+     '    if (!tcsOwner.ready()) return false;\n'
      '    const uint32_t tcsBit = 1u << kRscSharedTcs;\n'
      '    const uint32_t tcsBase = gMemBcm.layout.tcs_stride * kRscSharedTcs;\n'
      '    wr32(gMemBcm.rscVa, kRscTcsOffset + 0u, rd32(gMemBcm.rscVa, kRscTcsOffset + 0u) & ~tcsBit);\n'
