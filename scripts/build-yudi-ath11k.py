@@ -520,7 +520,24 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     assert teardown_ps_old in sta, 'nw_sta.c missing teardown assoc anchor for 802.11 PS'
     sta = sta.replace(teardown_ps_old, teardown_ps_new, 1)
 
-    # Stage 138b: clean up previous GTK/PTK key slot on WPA2 rekey (paired with RX_FLAG_8023 EAPOL above).
+    # Stage 138b/139: clean up previous GTK/PTK key slot on WPA2 rekey AND encrypt Group Key
+    # Handshake M2 replies with PTK via tx_eth() once authorized (C.state == NW_STA_UP && C.ptk_key).
+    send_eapol_old = 'static void send_eapol(const struct eapol_key *k, unsigned total) {\n  struct sk_buff *skb = new_frame(total + 64); if (!skb) return;'
+    send_eapol_new = (
+        'static void send_eapol(const struct eapol_key *k, unsigned total) {\n'
+        '  if (C.state == NW_STA_UP && C.ptk_key && total <= 512u) {\n'
+        '    u8 eth[14 + 512];\n'
+        '    memcpy(eth, C.ap.bssid, 6); memcpy(eth + 6, g_vif->addr, 6);\n'
+        '    eth[12] = 0x88; eth[13] = 0x8e;\n'
+        '    memcpy(eth + 14, k, total);\n'
+        '    tx_eth(eth, 14u + total);\n'
+        '    return;\n'
+        '  }\n'
+        '  struct sk_buff *skb = new_frame(total + 64); if (!skb) return;'
+    )
+    assert send_eapol_old in sta, 'nw_sta.c missing send_eapol anchor'
+    sta = sta.replace(send_eapol_old, send_eapol_new, 1)
+
     gtk_rekey_old = '  if (pairwise) { C.ptk_key = kc; } else { C.gtk_key = kc; }'
     gtk_rekey_new = (
         '  if (pairwise) {\n'

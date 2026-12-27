@@ -95,8 +95,9 @@ CF_REPLS = [
     ('    // Drop the levels under the floor, keeping at least the highest.\n'
      '    unsigned first = 0;\n'
      '    while (first + 1 < l.count && l.khz[first] < gFloorKHz) ++first;',
-     '    // Keep 307.2 MHz in d0 LUT so panel_off can drop to true hw min while screen-on enforces gEFloorKHz.\n'
-     '    const uint32_t domFloor = (d == 0) ? 307200u : gFloorKHz;\n'
+     '    // Keep true hw min in d0 (307.2 MHz) and d1 (633.6 MHz) LUTs so panel_off can drop to hw min\n'
+     '    // while screen-on enforces gEFloorKHz / gFloorKHz.\n'
+     '    const uint32_t domFloor = (d == 0) ? 307200u : ((d == 1) ? 633600u : gFloorKHz);\n'
      '    unsigned first = 0;\n'
      '    while (first + 1 < l.count && l.khz[first] < domFloor) ++first;'),
     ('    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;',
@@ -146,7 +147,10 @@ CF_REPLS = [
      '                quietNs[d] = (panelOffLoop || busy[d] < 100) ? quietNs[d] + ns : 0;\n'
      '                if (!panelOffLoop && boost) want = nonTurboMax;\n'
      '                else if (!panelOffLoop && quietNs[d] < 192000000ull)\n'
-     '                    while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;'),
+     '                    while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;\n'
+     '                if (!panelOffLoop && gFloorKHz) {\n'
+     '                    while (want + 1 < l.count && l.khz[want] < gFloorKHz) ++want;\n'
+     '                }'),
     ('        if (wantRecMask != curRecMask && &sched_perfcontrol_update_recommended_cores && armInitDone) {\n'
      '            sched_perfcontrol_update_recommended_cores(wantRecMask);\n'
      '            curRecMask = wantRecMask;\n'
@@ -177,9 +181,18 @@ CF_REPLS = [
      '                while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;\n'
      '            }',
      '            } else {\n'
-     '                if (boost) want = nonTurboMax;\n'
-     '                else if (!panelOffLoop && gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {\n'
-     '                    // Keep CPU0-3 (A510/E) above floor while display is ON; allow true 307 MHz lut[0] when panel_off.\n'
+     '                if (panelOffLoop) {\n'
+     '                    // Screen-off standby: keep A510/E at 307.2 MHz when light (<35%) and cap <= 691.2 MHz\n'
+     '                    // so background bursts never lift Vdd_E to 2.02 GHz max OPP during display sleep.\n'
+     '                    if (busy[0] < 350u) {\n'
+     '                        want = 0;\n'
+     '                    } else {\n'
+     '                        while (want > 0 && l.khz[want] > 691200u) --want;\n'
+     '                    }\n'
+     '                } else if (boost) {\n'
+     '                    want = nonTurboMax;\n'
+     '                } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {\n'
+     '                    // Keep CPU0-3 (A510/E) above floor while display is ON.\n'
      '                    while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;\n'
      '                }\n'
      '            }'),
@@ -428,7 +441,23 @@ TH_HREPLS = [
 
 TH_REPLS = [
     ('constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7}, kDomainCpus[3] = {3, 4, 1};',
-     'constexpr unsigned kDomainFirstCpu[3] = {0, 4, 7}, kDomainCpus[3] = {4, 3, 1};'),
+     'constexpr unsigned kDomainFirstCpu[3] = {0, 4, 7}, kDomainCpus[3] = {4, 3, 1};\n'
+     'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));'),
+    ('void samplerThread(void *, wait_result_t) {\n'
+     '    unsigned tickAccumMs = 500u;\n'
+     '    for (;;) {\n'
+     '        IOSleep(gPeriodMs);\n'
+     '        sheng_thermal_sample();\n'
+     '        tickAccumMs += gPeriodMs;',
+     'void samplerThread(void *, wait_result_t) {\n'
+     '    unsigned tickAccumMs = 500u;\n'
+     '    for (;;) {\n'
+     '        const bool panelOff = (&native_legacy_panel_off &&\n'
+     '            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);\n'
+     '        const unsigned sleepMs = panelOff ? 1000u : gPeriodMs;\n'
+     '        IOSleep(sleepMs);\n'
+     '        sheng_thermal_sample();\n'
+     '        tickAccumMs += sleepMs;'),
     ('    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'
      '        uint32_t upper = 0, critical = 0;',
      '    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'

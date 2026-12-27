@@ -30,8 +30,9 @@ extern "C" void yudi_touch_check_alive(void) __attribute__((weak_import));
 extern "C" void yudi_dpu_vblank_suspend(bool suspend) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_system_sleeping = 0u;
-// [0] state (0=awake,1=sleeping,2=asleep,3=waking,4=faulted), [1] sleeps, [2] wakes, [3] fails, [4] enabled, [5] last_err
-extern "C" volatile uint32_t yudi_panel_standby_stats[6] = {};
+// [0] state (0=awake,1=sleeping,2=asleep,3=waking,4=faulted), [1] sleeps, [2] wakes, [3] fails,
+// [4] mode (0=off,1=1C,2=1D+DISP_CC), [5] last_err, [6] clk_gated_now, [7] clk_gate_ops
+extern "C" volatile uint32_t yudi_panel_standby_stats[8] = {};
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 
 namespace {
@@ -46,6 +47,31 @@ constexpr size_t   kDsiSize      = 0x400u;
 constexpr uint64_t kIntf1Phys    = 0x0ae36000ULL; // MDP (0xae01000) + INTF_1 (0x35000, DSI0)
 constexpr uint64_t kIntf2Phys    = 0x0ae37000ULL; // MDP (0xae01000) + INTF_2 (0x36000, DSI1)
 constexpr size_t   kIntfSize     = 0x400u;
+// SM8475 (qcom,sm8475-dispcc -> disp_cc_sm8450_desc) DISP_CC physical base & CBCR offsets
+// verified against mainline Linux drivers/clk/qcom/dispcc-sm8450.c.
+constexpr uint64_t kDispCcPhys   = 0x0af00000ULL;
+constexpr size_t   kDispCcSize   = 0x10000u;
+constexpr uint32_t kDispCcAhbCbcr   = 0x80a4u; // KEEP ON (MMIO access)
+constexpr uint32_t kDispCcMdssGdsc  = 0x9000u; // KEEP ON (power domain / register retention)
+constexpr uint32_t kCbcrEnable      = 0x00000001u;
+constexpr uint32_t kCbcrClkOff      = 0x80000000u;
+constexpr unsigned kDispCcGateCount = 12u;
+// Gate order: leaf pixel/byte/esc clocks first, MDP core last; ungate runs in exact reverse order.
+// SM8450/SM8475 MDP_LUT_CBCR is 0x801c (distinct from SM8550 0x8018).
+constexpr uint32_t kDispCcGateRegs[kDispCcGateCount] = {
+    0x8004u, // disp_cc_mdss_pclk0_clk
+    0x8008u, // disp_cc_mdss_pclk1_clk
+    0x802cu, // disp_cc_mdss_byte0_intf_clk
+    0x8034u, // disp_cc_mdss_byte1_intf_clk
+    0x8028u, // disp_cc_mdss_byte0_clk
+    0x8030u, // disp_cc_mdss_byte1_clk
+    0x8038u, // disp_cc_mdss_esc0_clk
+    0x803cu, // disp_cc_mdss_esc1_clk
+    0x8024u, // disp_cc_mdss_vsync_clk
+    0x801cu, // disp_cc_mdss_mdp_lut_clk (SM8450/SM8475)
+    0x8014u, // disp_cc_mdss_rot_clk
+    0x800cu, // disp_cc_mdss_mdp_clk
+};
 
 // Last 4 KiB page of the 20 MiB boot splash framebuffer (0xb8000000..0xb93c6000),
 // which is 1:1 mapped in the DPU/Display SMMU and unused once dpu-scanout=2 is active.
@@ -120,6 +146,7 @@ struct PanelEsdState {
     MmioWin dsi1;
     MmioWin intf1;
     MmioWin intf2;
+    MmioWin dispCc;
     MmioWin dmaBuf;
     uint32_t enabled = 0;
     uint32_t started = 0;
@@ -333,6 +360,7 @@ int doRecover() {
         return -1;
     if (__atomic_exchange_n(&gPanel.recovering, 1u, __ATOMIC_ACQ_REL))
         return -2;
+    (void)ungateDispCcClocks();
     if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(true);
 
     const uint32_t savedIntf1 = gPanel.intf1.va ? rd32(gPanel.intf1.va, 0u) : 0u;
@@ -482,6 +510,80 @@ static volatile uint32_t gStandbyAwakeEv = 0u;
 static uint32_t gStandbySavedIntf1 = 1u;
 static uint32_t gStandbySavedIntf2 = 1u;
 static uint32_t gStandbyConsecFail = 0u;
+static uint32_t gDispCcSavedMask = 0u;
+static bool     gDispCcMaskCaptured = false;
+static bool     gDispCcClocksGated = false;
+
+static bool ungateDispCcClocks() {
+    if (!gDispCcClocksGated || !gPanel.dispCc.va) {
+        gDispCcClocksGated = false;
+        yudi_panel_standby_stats[6] = 0u;
+        return true;
+    }
+    bool allOk = true;
+    for (int idx = (int)kDispCcGateCount - 1; idx >= 0; --idx) {
+        if ((gDispCcSavedMask & (1u << (unsigned)idx)) == 0u) continue;
+        const uint32_t reg = kDispCcGateRegs[idx];
+        wr32(gPanel.dispCc.va, reg, rd32(gPanel.dispCc.va, reg) | kCbcrEnable);
+        bool on = false;
+        for (unsigned poll = 0; poll < 500u; ++poll) {
+            if ((rd32(gPanel.dispCc.va, reg) & kCbcrClkOff) == 0u) { on = true; break; }
+            IODelay(20);
+        }
+        if (!on) allOk = false;
+    }
+    gDispCcClocksGated = false;
+    yudi_panel_standby_stats[6] = 0u;
+    return allOk;
+}
+
+static bool gateDispCcClocks() {
+    if (!gPanel.dispCc.va || gDispCcClocksGated) return gDispCcClocksGated;
+    // Safety precondition: MDSS_GDSC must be powered on (bit 31) and AHB active (CLK_OFF bit 31 == 0).
+    const uint32_t gdsc = rd32(gPanel.dispCc.va, kDispCcMdssGdsc);
+    const uint32_t ahb  = rd32(gPanel.dispCc.va, kDispCcAhbCbcr);
+    if ((gdsc & kCbcrClkOff) == 0u || (ahb & kCbcrClkOff) != 0u) {
+        yudi_panel_standby_stats[5] = 0x30u;
+        return false;
+    }
+    if (!gDispCcMaskCaptured) {
+        uint32_t mask = 0u;
+        for (unsigned idx = 0; idx < kDispCcGateCount; ++idx) {
+            const uint32_t v = rd32(gPanel.dispCc.va, kDispCcGateRegs[idx]);
+            if ((v & kCbcrEnable) != 0u && (v & kCbcrClkOff) == 0u) mask |= (1u << idx);
+        }
+        gDispCcSavedMask = mask;
+        gDispCcMaskCaptured = true;
+    }
+    if (!gDispCcSavedMask) return false;
+    unsigned gated = 0u;
+    for (unsigned idx = 0; idx < kDispCcGateCount; ++idx) {
+        if ((gDispCcSavedMask & (1u << idx)) == 0u) continue;
+        const uint32_t reg = kDispCcGateRegs[idx];
+        wr32(gPanel.dispCc.va, reg, rd32(gPanel.dispCc.va, reg) & ~kCbcrEnable);
+        bool off = false;
+        for (unsigned poll = 0; poll < 500u; ++poll) {
+            if ((rd32(gPanel.dispCc.va, reg) & kCbcrClkOff) != 0u) { off = true; break; }
+            IODelay(10);
+        }
+        if (!off) {
+            // Roll back already-gated branches immediately in reverse order and stay safely in Stage 1C.
+            for (int r = (int)idx; r >= 0; --r) {
+                if ((gDispCcSavedMask & (1u << (unsigned)r)) == 0u) continue;
+                const uint32_t rreg = kDispCcGateRegs[r];
+                wr32(gPanel.dispCc.va, rreg, rd32(gPanel.dispCc.va, rreg) | kCbcrEnable);
+                for (unsigned p = 0; p < 500u && (rd32(gPanel.dispCc.va, rreg) & kCbcrClkOff); ++p) IODelay(20);
+            }
+            yudi_panel_standby_stats[5] = 0x300u + idx;
+            return false;
+        }
+        ++gated;
+    }
+    gDispCcClocksGated = true;
+    yudi_panel_standby_stats[6] = gated;
+    yudi_panel_standby_stats[7] = yudi_panel_standby_stats[7] + 1u;
+    return true;
+}
 
 static inline void setStandbyState(uint32_t st) {
     __atomic_store_n(&gStandbyState, st, __ATOMIC_RELEASE);
@@ -597,13 +699,19 @@ static bool enterPanelStandby() {
         wr32(dsis[i], kDsiReset, 0u);
     }
 
+    // 5. Stage 1D (yudi-panel-standby >= 2): gate active SM8475 DISP_CC branch clocks (never AHB or MDSS_GDSC).
+    bool gatedOk = false;
+    if (gStandbyEnabled >= 2u) {
+        gatedOk = gateDispCcClocks();
+    }
+
     gStandbyConsecFail = 0u;
     yudi_panel_standby_stats[1] = yudi_panel_standby_stats[1] + 1u;
-    yudi_panel_standby_stats[5] = 0u;
+    if (gatedOk || gStandbyEnabled < 2u) yudi_panel_standby_stats[5] = 0u;
     setStandbyState(kStandbyAsleep);
     __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
-    IOLog("[YUDI-PANEL] Stage 1C standby entered (DCS 0x28/0x10 + INTF/DSI paused, sleeps=%u)\n",
-          yudi_panel_standby_stats[1]);
+    IOLog("[YUDI-PANEL] Stage %s standby entered (sleeps=%u gated_clks=%u)\n",
+          gatedOk ? "1D" : "1C", yudi_panel_standby_stats[1], yudi_panel_standby_stats[6]);
     return true;
 }
 
@@ -611,12 +719,15 @@ static void exitPanelStandby() {
     if (__atomic_exchange_n(&gPanel.recovering, 1u, __ATOMIC_ACQ_REL)) return;
     setStandbyState(kStandbyWaking);
 
+    // 1. Stage 1D wake: ungate DISP_CC branch clocks in reverse order BEFORE touching DSI/MDP MMIO.
+    const bool clksOk = ungateDispCcClocks();
+
     dsiEnterCmdMode(gPanel.dsi0.va, 0u);
     dsiEnterCmdMode(gPanel.dsi1.va, 1u);
 
     const uint8_t sleepOut[1] = {0x11u};
     const uint8_t dispOn[1] = {0x29u};
-    bool ok = sendDsiBroadcastCmd(0x39u, sleepOut, 1u);
+    bool ok = clksOk && sendDsiBroadcastCmd(0x39u, sleepOut, 1u);
     if (ok) {
         IOSleep(120);
         ok = sendDsiBroadcastCmd(0x39u, dispOn, 1u);
@@ -845,9 +956,9 @@ extern "C" void yudi_panel_esd_start(void) {
     unsigned en = 0; // Read-only ESD monitor by default; panel-esd=1 enables GPIO ESD recovery, panel-esd=2 adds PWM_OUT=0 recovery
     (void)PE_parse_boot_argn("panel-esd", &en, sizeof(en));
     gPanel.enabled = en;
-    unsigned standbyEn = 1u; // Stage 1C Dual-DSI NT36532E standby (DCS 0x28/0x10 + INTF/DSI pause); opt-out via yudi-panel-standby=0
+    unsigned standbyEn = 2u; // 0=off, 1=Stage 1C soft standby, 2=Stage 1D + SM8475 DISP_CC CBCR clock gating
     (void)PE_parse_boot_argn("yudi-panel-standby", &standbyEn, sizeof(standbyEn));
-    gStandbyEnabled = standbyEn != 0u ? 1u : 0u;
+    gStandbyEnabled = standbyEn > 2u ? 2u : standbyEn;
     yudi_panel_standby_stats[4] = gStandbyEnabled;
     if (!gPanel.tlmm.open(kTlmmPhys, kTlmmSize) ||
         !gPanel.dsi0.open(kDsi0Phys, kDsiSize) ||
@@ -858,6 +969,7 @@ extern "C" void yudi_panel_esd_start(void) {
     (void)gPanel.mdp.open(kMdpPhys, kMdpSize);
     (void)gPanel.intf1.open(kIntf1Phys, kIntfSize);
     (void)gPanel.intf2.open(kIntf2Phys, kIntfSize);
+    (void)gPanel.dispCc.open(kDispCcPhys, kDispCcSize);
     volatile uint32_t *dsis[2] = {gPanel.dsi0.va, gPanel.dsi1.va};
     for (unsigned i = 0; i < 2; ++i) {
         gPanel.bootCtrl[i] = rd32(dsis[i], kDsiCtrl);

@@ -45,7 +45,7 @@ class TestWave4Turbo(unittest.TestCase):
             ("            if (busy[d] < 750) {", "            if (busy[d] < 550) {"),
             CF_REPLS,
         )
-        self.assertTrue(any("if (boost) want = nonTurboMax;" in new for _, new in CF_REPLS))
+        self.assertTrue(any("else if (boost)" in new and "want = nonTurboMax;" in new for _, new in CF_REPLS))
         # Stage 132: MM0 stays protected while panel is ON and drops to 0 when panel is OFF;
         # MC0/SH0/MM1 scale dynamically for low idle power, zero ACV=8 GPU hog, count <= 4.
         self.assertTrue(any('findCmdDbBcm(dbVa, kCmdDbSize, "MM0", gMemBcm.mm0)' in new for _, new in CF_REPLS))
@@ -84,7 +84,7 @@ class TestWave4Turbo(unittest.TestCase):
         self.assertIn("waitUs = 250u;", plat)
         self.assertIn("waitUs = 1000u;", plat)
         self.assertIn("waitUs = 4000u;", plat)
-        self.assertIn("waitUs = (idleMs < 200ULL) ? 2000u : 10000u;", plat)
+        self.assertIn("waitUs = (idleMs < 50ULL) ? 4000u : 16000u;", plat)
         self.assertNotIn("waitUs = 10u;", plat)
         self.assertIn("nw_wifi_set_ps", plat)
         self.assertIn("gWifi.arena->map(kIOMapAnywhere | kIOMapWriteCombineCache)", plat)

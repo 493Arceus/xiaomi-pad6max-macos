@@ -44,6 +44,9 @@ int boot_reset_probe(char *, unsigned) __attribute__((weak_import));
 int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
 int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+// [0] configured, [1] total_events, [2] dtr_mask, [3] dsts_link_state
+volatile uint32_t yudi_cdc_stats[4] = {};
 int reboot_kernel(int, char *) __attribute__((weak_import));
 size_t sheng_cpufreq_snapshot_text(char *, size_t) __attribute__((weak_import));
 extern uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
@@ -1546,6 +1549,7 @@ static bool pollEvents() {
         gFailed = true;
         return false;
     }
+    bool active = false;
     for (uint32_t done = 0; done < count; done += 4u) {
         dmaFlushRange(kEvtOff + gEvtOff, 4u);
         const uint32_t ev = *dmaU32(kEvtOff + gEvtOff);
@@ -1553,15 +1557,18 @@ static bool pollEvents() {
         ++gStatEvents;
         if (!(ev & 1u)) {
             handleEpEvent(ev);
+            active = true;
         } else {
             switch ((ev >> 8) & 15u) {
                 case 0u: disconnectAll(); break;
                 case 1u:
                     gCore.w(kDcfg, gCore.r(kDcfg) & ~(0x7fu << 3));
                     resetEndpoints();
+                    active = true;
                     break;
                 case 2u:
                     gPacket = ((gCore.r(kDsts) & 7u) == 0u) ? 512u : 64u;
+                    active = true;
                     break;
                 case 3u: {
                     const uint32_t linkState = (ev >> 16) & 0xfu;
@@ -1575,7 +1582,7 @@ static bool pollEvents() {
         }
     }
     gCore.w(kGevntCount0, count);
-    return true;
+    return active;
 }
 
 static void pumpMsgbuf() {
@@ -1979,7 +1986,9 @@ static bool initHardware() {
     resetEndpoints();
     if (gFailed) return false;
 
-    gCore.w(kDevten, 0x0fu);
+    // Keep Disconnect (bit 0), USB Reset (bit 1), ConnDone (bit 2); leave ULStChng (bit 3) off
+    // so floating unplugged D+/D- lines under forced QSCRATCH VBUS override never cause a 1 kHz storm.
+    gCore.w(kDevten, 0x07u);
 
     // Assert Qualcomm QSCRATCH VBUS override and connect (RUN_STOP)
     gQscratch[0x30u / 4u] = gQscratch[0x30u / 4u] | (1u << 24);
@@ -2013,11 +2022,26 @@ extern "C" void yudi_usb_cdc_run(void) {
         }
         const bool panelOff = (&native_legacy_panel_off &&
                                __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+        const bool usbOffline = (&native_charger_stats &&
+                                 __atomic_load_n(&native_charger_stats[0], __ATOMIC_ACQUIRE) == 0);
+        if (usbOffline && (gConfigured || gDtr[0] || gDtr[1])) {
+            disconnectAll();
+        }
         const bool activeDtr = gConfigured && (gDtr[0] || gDtr[1]);
-        if (burst > 0u || (activeDtr && !panelOff && idleSpins < 500u)) {
+        yudi_cdc_stats[0] = gConfigured ? 1u : 0u;
+        yudi_cdc_stats[1] = gStatEvents;
+        yudi_cdc_stats[2] = (gDtr[0] ? 1u : 0u) | (gDtr[1] ? 2u : 0u);
+        yudi_cdc_stats[3] = (gCore.r(kDsts) >> 18) & 0xfu;
+        if (usbOffline) {
+            idleSpins = 200u;
+            IOSleep(panelOff ? 250u : 150u);
+        } else if (!panelOff && (burst > 0u || (activeDtr && idleSpins < 500u))) {
             if (burst > 0u) idleSpins = 0;
             else ++idleSpins;
             IOSleep(1u);
+        } else if (panelOff && burst > 0u && activeDtr) {
+            idleSpins = 0;
+            IOSleep(5u);
         } else {
             if (idleSpins < 200u) ++idleSpins;
             unsigned sleepMs = 5u;
