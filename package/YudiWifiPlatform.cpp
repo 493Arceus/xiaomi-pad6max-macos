@@ -1197,9 +1197,12 @@ void wifiWorker(void *arg, wait_result_t) {
                 }
             }
         }
-        const int active = polled || msiNow || busy > 0;
-        if (active) {
+        const int trafficMoved = (polled != 0) || (msiNow != 0);
+        const int active = trafficMoved || busy > 0;
+        if (trafficMoved) {
             lastTrafficMs = nowMs();
+        }
+        if (active) {
             if (burst < 1023u) {
                 ++burst;
                 continue;
@@ -1212,15 +1215,18 @@ void wifiWorker(void *arg, wait_result_t) {
                                    __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
             uint32_t waitUs;
             if (irqLive) {
-                waitUs = active ? 100u : 25000u;
-            } else if (idleMs < 50ULL) {
-                waitUs = 10u;
-            } else if (idleMs < 500ULL) {
+                waitUs = trafficMoved ? 100u : (panelOff ? 50000u : 25000u);
+            } else if (panelOff) {
+                // Screen-off standby: 10 ms poll (100 Hz, down from 100,000 Hz 10 us spin) keeps Wi-Fi/SSH/ARP
+                // rock-solid while eliminating the 18,500/s kernel_task idle-wakeup storm.
+                waitUs = (idleMs < 200ULL) ? 2000u : 10000u;
+            } else if (idleMs < 30ULL) {
+                // Active screen-on transfer burst: 250 us (4 kHz x up to 1023 frames/burst) sustains full line rate.
+                waitUs = 250u;
+            } else if (idleMs < 250ULL) {
                 waitUs = 1000u;
-            } else if (panelOff && idleMs >= 1000ULL) {
-                waitUs = 2000u;
             } else {
-                waitUs = 1000u;
+                waitUs = 4000u;
             }
             waitWorker(waitUs);
         }

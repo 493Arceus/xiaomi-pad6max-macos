@@ -81,9 +81,11 @@ class TestWave4Turbo(unittest.TestCase):
         self.assertIn("kDmaCacheMax = 512u;", plat)
         self.assertIn("devctlOff = gWifi.pcieCap + 8u;", plat)
         self.assertIn("burst < 1023u", plat)
-        self.assertIn("waitUs = 10u;", plat)
-        self.assertIn("waitUs = 2000u;", plat)
+        self.assertIn("waitUs = 250u;", plat)
         self.assertIn("waitUs = 1000u;", plat)
+        self.assertIn("waitUs = 4000u;", plat)
+        self.assertIn("waitUs = (idleMs < 200ULL) ? 2000u : 10000u;", plat)
+        self.assertNotIn("waitUs = 10u;", plat)
         self.assertIn("nw_wifi_set_ps", plat)
         self.assertIn("gWifi.arena->map(kIOMapAnywhere | kIOMapWriteCombineCache)", plat)
 
@@ -103,18 +105,18 @@ class TestWave4Turbo(unittest.TestCase):
         self.assertNotIn("static char agent_jobs[", src)
         self.assertIn("*c=='_'", src)
 
-        # Verify builtin Stage 137 freeze-free + 1.4W idle + MiPPS fast-charge & Apple ID vmm-hide knobs
+        # Verify builtin Stage 138 freeze-free + <=1.4W standby + balanced screen-on DCVS + MiPPS fast-charge & Apple ID vmm-hide knobs
         for knob in (
             "gpu-dcvs-span=1",
             "gpu-dcvs-min=1",
-            "gpu-dcvs-active-min=4",
-            "gpu-dcvs-display-top=1",
-            "gpu-dcvs-display-wake=2",
-            "gpu-dcvs-boost-ms=800",
+            "gpu-dcvs-active-min=1",
+            "gpu-dcvs-display-top=0",
+            "gpu-dcvs-display-wake=1",
+            "gpu-dcvs-boost-ms=250",
             "cpufreq-min=691",
             "cpufreq-d1-lmh-cap=0",
-            "cpufreq-frame-pct=70",
-            "cpufreq-boost-ms=800",
+            "cpufreq-frame-pct=45",
+            "cpufreq-boost-ms=350",
             "charge-auth=1",
             "usb-sdp-ma=900",
             "AppleIDSettings",
@@ -225,7 +227,7 @@ class TestWave4Turbo(unittest.TestCase):
 
         esd = (ROOT / "package" / "YudiPanelEsd.cpp").read_text(encoding="utf-8")
         self.assertIn("if (gPanel.enabled >= 2u && yudi_backlight_pwm_read", esd)
-        self.assertIn("IOSleep(25);", esd)
+        self.assertIn("IOSleep(wantOff ? 50u : 25u);", esd)
         self.assertIn("kIntrCfgRisingLatchNoIrq", esd)
         self.assertIn("armEsdRisingLatch", esd)
         self.assertIn("dualChipFault || singleChipSustained", esd)

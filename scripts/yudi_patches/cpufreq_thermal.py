@@ -29,8 +29,61 @@ CF_REPLS = [
      '                IOLog("[YUDI-CPUFREQ] d%u ready en=%u pre=%uMHz min=%uMHz max=%uMHz boost=%uMHz\\n",\n'
      '                      d, rd32(w.va, kRegEnable) & 1, w.preKHz / 1000, l.khz[0] / 1000, l.khz[l.count - 1] / 1000,\n'
      '                      l.hasBoost ? l.boostKHz / 1000 : 0);\n            }'),
+    ('Levels gLevels[3];',
+     'Levels gLevels[3], gL3Levels;\n'
+     'void buildL3Levels() {\n'
+     '    Levels &l = gL3Levels;\n'
+     '    l.count = 0; l.hasBoost = false; l.boostIndex = 0; l.boostKHz = 0;\n'
+     '    uint32_t prev = 0;\n'
+     '    for (unsigned i = 0; i < kLutEntries; ++i) {\n'
+     '        const uint32_t row = rd32(gL3.va, kRegFreqLut + i * 4), khz = lutKHz(row);\n'
+     '        if (i > 0 && khz == prev) break;\n'
+     '        prev = khz;\n'
+     '        unsigned at = l.count;\n'
+     '        while (at > 0 && l.khz[at - 1] > khz) { l.khz[at] = l.khz[at - 1]; l.index[at] = l.index[at - 1]; --at; }\n'
+     '        if (at > 0 && l.khz[at - 1] == khz) continue;\n'
+     '        l.khz[at] = khz; l.index[at] = (uint8_t)i; ++l.count;\n'
+     '    }\n'
+     '}\n'
+     'void setL3Level(unsigned at) {\n'
+     '    if (!gL3.va || !gL3Levels.count) return;\n'
+     '    if (at >= gL3Levels.count) at = gL3Levels.count - 1;\n'
+     '    const uint32_t level = gL3Levels.index[at];\n'
+     '    wr32(gL3.va, kRegL3Vote, level);\n'
+     '    gL3.voted = (int)level;\n'
+     '    gL3.votedKHz = gL3Levels.khz[at];\n'
+     '}'),
+    ('    const bool enabled = (rd32(gL3.va, kRegEnable) & 1) != 0;',
+     '    const bool enabled = ((rd32(gL3.va, kRegEnable) & 1) != 0) || (rd32(gL3.va, kRegFreqLut) != 0);'),
     ('        if (gL3.va && gMode >= 3 && gL3.voted < 0 && (rd32(gL3.va, kRegEnable) & 1)) voteL3();',
-     '        if (gL3.va && gMode >= 3 && gL3.voted < 0 && ((rd32(gL3.va, kRegEnable) & 1) || rd32(gL3.va, kRegFreqLut) != 0)) voteL3();'),
+     '        if (gL3.va && gMode >= 3 && ((rd32(gL3.va, kRegEnable) & 1) || rd32(gL3.va, kRegFreqLut) != 0)) {\n'
+     '            if (!l3Ready) {\n'
+     '                buildL3Levels();\n'
+     '                if (gL3Levels.count) {\n'
+     '                    l3Cur = panelOffLoop ? 0u : (gL3Levels.count - 1u);\n'
+     '                    setL3Level(l3Cur);\n'
+     '                    l3Ready = true;\n'
+     '                } else if (gL3.voted < 0) {\n'
+     '                    voteL3();\n'
+     '                }\n'
+     '            } else if (gL3Levels.count) {\n'
+     '                unsigned wantL3 = 0u;\n'
+     '                if (!panelOffLoop) {\n'
+     '                    if (boost || framing || busy[2] >= 500 || busy[1] >= 500) wantL3 = gL3Levels.count - 1u;\n'
+     '                    else if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 400) wantL3 = gL3Levels.count / 2u;\n'
+     '                }\n'
+     '                if (wantL3 > l3Cur) {\n'
+     '                    l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur);\n'
+     '                } else if (wantL3 < l3Cur) {\n'
+     '                    l3DownNs += ns;\n'
+     '                    if (panelOffLoop || l3DownNs >= 128000000ull) {\n'
+     '                        l3Cur = wantL3; l3DownNs = 0; setL3Level(l3Cur);\n'
+     '                    }\n'
+     '                } else {\n'
+     '                    l3DownNs = 0;\n'
+     '                }\n'
+     '            }\n'
+     '        }'),
     ('    const char *const cpus[] = {"0-2", "3-6", "7"}, *const cores[] = {"A510/E", "A715+A710/M", "X3/P"};',
      '    const char *const cpus[] = {"0-3", "4-6", "7"}, *const cores[] = {"A510/E", "A710/M", "X2/P"};'),
     ('        if (w.va && wanted && w.voted < 0 && (rd32(w.va, kRegEnable) & 1)) voteDomain(d);',
@@ -79,7 +132,40 @@ CF_REPLS = [
     ('    bool fastPoll = false;',
      '    bool fastPoll = false;\n'
      '    bool quietPoll = false;\n'
-     '    bool lastMemPanelOff = false;'),
+     '    bool lastMemPanelOff = false;\n'
+     '    bool l3Ready = false;\n'
+     '    unsigned l3Cur = 0u;\n'
+     '    uint64_t l3DownNs = 0ull;\n'
+     '    uint64_t panelOffQuietNs = 0ull;'),
+    ('            if (d > 0) {\n'
+     '                quietNs[d] = busy[d] < 100 ? quietNs[d] + ns : 0;\n'
+     '                if (boost) want = nonTurboMax;\n'
+     '                else if (quietNs[d] < 192000000ull)\n'
+     '                    while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;',
+     '            if (d > 0) {\n'
+     '                quietNs[d] = (panelOffLoop || busy[d] < 100) ? quietNs[d] + ns : 0;\n'
+     '                if (!panelOffLoop && boost) want = nonTurboMax;\n'
+     '                else if (!panelOffLoop && quietNs[d] < 192000000ull)\n'
+     '                    while (want + 1 < l.count && l.khz[want] * 2 < l.khz[nonTurboMax]) ++want;'),
+    ('        if (wantRecMask != curRecMask && &sched_perfcontrol_update_recommended_cores && armInitDone) {\n'
+     '            sched_perfcontrol_update_recommended_cores(wantRecMask);\n'
+     '            curRecMask = wantRecMask;\n'
+     '            __atomic_store_n(&gAppliedRecMask, curRecMask, __ATOMIC_RELEASE);\n'
+     '        }',
+     '        if (panelOffLoop) {\n'
+     '            if (panelOffQuietNs < 1000000000ull) panelOffQuietNs += ns;\n'
+     '        } else {\n'
+     '            panelOffQuietNs = 0ull;\n'
+     '        }\n'
+     '        // SM8475 4+3+1: shed big cores (cpu4..7) after 1.0 s of panel_off -> keep A510 E-cores (0x0f);\n'
+     '        // instant 0 ms restore to wantRecMask (0xff) the moment the display wakes.\n'
+     '        const uint32_t effectiveRecMask = (panelOffLoop && panelOffQuietNs >= 1000000000ull && schedReady)\n'
+     '            ? 0x0fu : wantRecMask;\n'
+     '        if (effectiveRecMask != curRecMask && &sched_perfcontrol_update_recommended_cores && armInitDone) {\n'
+     '            sched_perfcontrol_update_recommended_cores(effectiveRecMask);\n'
+     '            curRecMask = effectiveRecMask;\n'
+     '            __atomic_store_n(&gAppliedRecMask, curRecMask, __ATOMIC_RELEASE);\n'
+     '        }'),
     ('    for (;;) {\n'
      '        IOSleep(fastPoll ? 8 : 16);',
      '    for (;;) {\n'

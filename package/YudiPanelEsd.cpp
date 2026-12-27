@@ -8,7 +8,10 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
+#include <mach/mach_time.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
@@ -21,10 +24,14 @@
 extern "C" int yudi_backlight_set(uint32_t level, int kick_en) __attribute__((weak_import));
 extern "C" int yudi_backlight_pwm_read(uint32_t *pwm_a, uint32_t *pwm_b, uint32_t *cfg_a, uint32_t *cfg_b) __attribute__((weak_import));
 extern "C" int yudi_backlight_is_asleep(void) __attribute__((weak_import));
+extern "C" void sheng_backlight_display(bool on) __attribute__((weak_import));
 extern "C" void yudi_touch_request_reload(void) __attribute__((weak_import));
 extern "C" void yudi_touch_check_alive(void) __attribute__((weak_import));
 extern "C" void yudi_dpu_vblank_suspend(bool suspend) __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_system_sleeping = 0u;
+// [0] state (0=awake,1=sleeping,2=asleep,3=waking,4=faulted), [1] sleeps, [2] wakes, [3] fails, [4] enabled, [5] last_err
+extern "C" volatile uint32_t yudi_panel_standby_stats[6] = {};
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 
 namespace {
@@ -458,6 +465,220 @@ int doRecover() {
     return rc;
 }
 
+enum PanelStandbyState : uint32_t {
+    kStandbyAwake = 0u,
+    kStandbySleeping = 1u,
+    kStandbyAsleep = 2u,
+    kStandbyWaking = 3u,
+    kStandbyFaulted = 4u,
+};
+
+static volatile uint32_t gDisplayStandbyOff = 0u;
+static volatile uint32_t gDisplayStandbySleep = 0u;
+static volatile uint32_t gStandbyEnabled = 1u;
+static volatile uint32_t gStandbyState = kStandbyAwake;
+static volatile uint32_t gStandbyWorkEv = 0u;
+static volatile uint32_t gStandbyAwakeEv = 0u;
+static uint32_t gStandbySavedIntf1 = 1u;
+static uint32_t gStandbySavedIntf2 = 1u;
+static uint32_t gStandbyConsecFail = 0u;
+
+static inline void setStandbyState(uint32_t st) {
+    __atomic_store_n(&gStandbyState, st, __ATOMIC_RELEASE);
+    yudi_panel_standby_stats[0] = st;
+}
+
+static bool sendDsiVideoBllpDcs(uint8_t cmd) {
+    if (!gPanel.dsi0.va || !gPanel.dsi1.va || !gPanel.dmaBuf.va) return false;
+    volatile uint32_t *dsis[2] = {gPanel.dsi0.va, gPanel.dsi1.va};
+    uint32_t savedCtrl[2] = {}, savedDma[2] = {};
+    for (unsigned i = 0; i < 2; ++i) {
+        savedCtrl[i] = rd32(dsis[i], kDsiCtrl);
+        savedDma[i] = rd32(dsis[i], kDsiDmaCtrl);
+        wr32(dsis[i], kDsiCtrl, savedCtrl[i] | kCtrlEn | kCtrlCmdEn);
+        const uint32_t ic = rd32(dsis[i], kDsiIntCtrl);
+        wr32(dsis[i], kDsiIntCtrl, (ic & ~kIntDmaMask) | kIntDmaDone | (1u << 16));
+    }
+    if (rd32(dsis[0], kDsiStatus) & kStatusVidBsy) {
+        for (unsigned wait = 0; wait < 200u; ++wait) {
+            if (rd32(dsis[0], kDsiIntCtrl) & (1u << 16)) break;
+            IODelay(100);
+        }
+    }
+    const bool ok = sendDsiBroadcastCmd(0x05u, &cmd, 1u);
+    for (unsigned i = 0; i < 2; ++i) {
+        wr32(dsis[i], kDsiDmaCtrl, savedDma[i]);
+        wr32(dsis[i], kDsiCtrl, savedCtrl[i]);
+    }
+    return ok;
+}
+
+static bool enterPanelStandby() {
+    if (!gPanel.dsi0.va || !gPanel.dsi1.va || !gPanel.intf1.va || !gPanel.intf2.va || !gPanel.dmaBuf.va) {
+        yudi_panel_standby_stats[5] = 1u;
+        return false;
+    }
+    if (__atomic_exchange_n(&gPanel.recovering, 1u, __ATOMIC_ACQ_REL)) return false;
+    setStandbyState(kStandbySleeping);
+
+    // 1. Extinguish KTZ8866 backlight (BRT=0 + BL_EN off) before pausing panel timing.
+    if (sheng_backlight_display) sheng_backlight_display(false);
+    IOSleep(35);
+    if (__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) == 0u) {
+        setStandbyState(kStandbyAwake);
+        __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+        if (sheng_backlight_display) sheng_backlight_display(true);
+        return false;
+    }
+
+    if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(true);
+
+    // 2. Dual-DSI LP DCS 0x28 (DISPLAY_OFF) -> 50 ms -> 0x10 (SLEEP_IN) -> 120 ms (never touches GPIO 0 reset or AVDD/AVEE).
+    if (!sendDsiVideoBllpDcs(0x28u)) {
+        yudi_panel_standby_stats[3] = yudi_panel_standby_stats[3] + 1u;
+        yudi_panel_standby_stats[5] = 2u;
+        if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
+        setStandbyState(kStandbyAwake);
+        __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+        return false;
+    }
+    IOSleep(50);
+
+    if (!sendDsiVideoBllpDcs(0x10u)) {
+        (void)sendDsiVideoBllpDcs(0x29u);
+        yudi_panel_standby_stats[3] = yudi_panel_standby_stats[3] + 1u;
+        yudi_panel_standby_stats[5] = 3u;
+        if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
+        setStandbyState(kStandbyAwake);
+        __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+        return false;
+    }
+    IOSleep(120);
+
+    // 3. Stop DPU INTF_1 & INTF_2 timing engines and wait for frame end (INTF_STATUS bit 0 == 0).
+    gStandbySavedIntf1 = rd32(gPanel.intf1.va, 0u);
+    gStandbySavedIntf2 = rd32(gPanel.intf2.va, 0u);
+    wr32(gPanel.intf1.va, 0u, 0u);
+    wr32(gPanel.intf2.va, 0u, 0u);
+    bool stopped = false;
+    for (unsigned ms = 0; ms < 35u; ++ms) {
+        const uint32_t s1 = rd32(gPanel.intf1.va, kIntfStatus);
+        const uint32_t s2 = rd32(gPanel.intf2.va, kIntfStatus);
+        if (((s1 | s2) & 1u) == 0u) { stopped = true; break; }
+        IOSleep(1);
+    }
+    if (!stopped) {
+        wr32(gPanel.intf1.va, 0u, gStandbySavedIntf1 ? gStandbySavedIntf1 : 1u);
+        wr32(gPanel.intf2.va, 0u, gStandbySavedIntf2 ? gStandbySavedIntf2 : 1u);
+        (void)sendDsiVideoBllpDcs(0x11u);
+        IOSleep(120);
+        (void)sendDsiVideoBllpDcs(0x29u);
+        yudi_panel_standby_stats[3] = yudi_panel_standby_stats[3] + 1u;
+        yudi_panel_standby_stats[5] = 4u;
+        if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
+        setStandbyState(kStandbyAwake);
+        __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+        return false;
+    }
+
+    // 4. Pause Dual-DSI video/cmd engines and soft-reset FSMs so CMD engine is ready for LP wake.
+    volatile uint32_t *dsis[2] = {gPanel.dsi0.va, gPanel.dsi1.va};
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t baseCtrl = gPanel.bootCtrl[i] ? gPanel.bootCtrl[i] : rd32(dsis[i], kDsiCtrl);
+        wr32(dsis[i], kDsiCtrl, baseCtrl & ~(kCtrlEn | kCtrlVidEn | kCtrlCmdEn));
+        const uint32_t baseClk = gPanel.bootClkCtrl[i] ? gPanel.bootClkCtrl[i] : rd32(dsis[i], kDsiClkCtrl);
+        wr32(dsis[i], kDsiClkCtrl, baseClk | kClkDmaOn);
+        wr32(dsis[i], kDsiReset, 1u);
+        IOSleep(5);
+        wr32(dsis[i], kDsiReset, 0u);
+    }
+
+    gStandbyConsecFail = 0u;
+    yudi_panel_standby_stats[1] = yudi_panel_standby_stats[1] + 1u;
+    yudi_panel_standby_stats[5] = 0u;
+    setStandbyState(kStandbyAsleep);
+    __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
+    IOLog("[YUDI-PANEL] Stage 1C standby entered (DCS 0x28/0x10 + INTF/DSI paused, sleeps=%u)\n",
+          yudi_panel_standby_stats[1]);
+    return true;
+}
+
+static void exitPanelStandby() {
+    if (__atomic_exchange_n(&gPanel.recovering, 1u, __ATOMIC_ACQ_REL)) return;
+    setStandbyState(kStandbyWaking);
+
+    dsiEnterCmdMode(gPanel.dsi0.va, 0u);
+    dsiEnterCmdMode(gPanel.dsi1.va, 1u);
+
+    const uint8_t sleepOut[1] = {0x11u};
+    const uint8_t dispOn[1] = {0x29u};
+    bool ok = sendDsiBroadcastCmd(0x39u, sleepOut, 1u);
+    if (ok) {
+        IOSleep(120);
+        ok = sendDsiBroadcastCmd(0x39u, dispOn, 1u);
+    }
+    if (ok) {
+        IOSleep(20);
+        ok = sendDsiBroadcastCmd(0x0au, kYudiM80DscPps, sizeof(kYudiM80DscPps));
+        if (ok) IOSleep(10);
+    }
+
+    if (ok) {
+        dsiRestoreVideoMode();
+        wr32(gPanel.intf1.va, 0u, gStandbySavedIntf1 ? gStandbySavedIntf1 : 1u);
+        wr32(gPanel.intf2.va, 0u, gStandbySavedIntf2 ? gStandbySavedIntf2 : 1u);
+        bool active = false;
+        for (unsigned ms = 0; ms < 40u; ++ms) {
+            const uint32_t s1 = rd32(gPanel.intf1.va, kIntfStatus);
+            const uint32_t s2 = rd32(gPanel.intf2.va, kIntfStatus);
+            if ((s1 & 1u) && (s2 & 1u)) { active = true; break; }
+            IOSleep(1);
+        }
+        if (!active) ok = false;
+        for (unsigned ms = 0; ok && ms < 60u; ++ms) {
+            if ((rd32(gPanel.dsi0.va, kDsiIntCtrl) & (1u << 16)) != 0u &&
+                gpioIn(kPinEsd0) == 0u && gpioIn(kPinEsd1) == 0u) {
+                break;
+            }
+            IOSleep(1);
+        }
+        clearEsdLatch(kPinEsd0);
+        clearEsdLatch(kPinEsd1);
+        if (gPanel.mdp.va) {
+            const uint32_t st = rd32(gPanel.mdp.va, kMdpIntrStat);
+            if (st) wr32(gPanel.mdp.va, kMdpIntrClr, st);
+        }
+        if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
+    }
+
+    __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
+
+    if (!ok) {
+        yudi_panel_standby_stats[3] = yudi_panel_standby_stats[3] + 1u;
+        yudi_panel_standby_stats[5] = 5u;
+        ++gStandbyConsecFail;
+        IOLog("[YUDI-PANEL] Stage 1C wake failed -> fallback cold doRecover() (consec=%u)\n", gStandbyConsecFail);
+        (void)doRecover();
+        if (gStandbyConsecFail >= 3u) {
+            setStandbyState(kStandbyFaulted);
+        } else {
+            setStandbyState(kStandbyAwake);
+        }
+    } else {
+        gStandbyConsecFail = 0u;
+        yudi_panel_standby_stats[2] = yudi_panel_standby_stats[2] + 1u;
+        yudi_panel_standby_stats[5] = 0u;
+        setStandbyState(kStandbyAwake);
+    }
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+    if (sheng_backlight_display) sheng_backlight_display(true);
+    if (yudi_touch_check_alive) yudi_touch_check_alive();
+}
+
 void panelEsdWorker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "yudi-panel-esd");
     unsigned highStreak = 0;
@@ -466,8 +687,48 @@ void panelEsdWorker(void *, wait_result_t) {
     unsigned pwmZeroStreak = 0;
     unsigned pwmRetryCount = 0;
     int32_t prevBl = -1;
+    unsigned offQuietMs = 0u;
     for (;;) {
-        IOSleep(25);
+        const uint32_t stNow = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
+        const bool wantOff = (__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) != 0u) ||
+                             (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u);
+        if (stNow == kStandbyAsleep) {
+            if (!wantOff) {
+                offQuietMs = 0u;
+                exitPanelStandby();
+                highStreak = 0;
+                pulseMask = 0u;
+                continue;
+            }
+            // Asleep: wait up to 250 ms (4 Hz) or wake immediately on sheng_display_standby_notify(false) / wait_awake().
+            uint64_t dl = 0;
+            clock_interval_to_deadline(250u, NSEC_PER_MSEC, &dl);
+            assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyWorkEv)), THREAD_UNINT, dl);
+            if (__atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE) == 0u &&
+                __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) == 0u) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            } else {
+                thread_block(THREAD_CONTINUE_NULL);
+            }
+            continue;
+        }
+        if (wantOff && gStandbyEnabled && stNow == kStandbyAwake) {
+            const bool panelOffFlag = !&native_legacy_panel_off ||
+                __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u;
+            if (panelOffFlag) {
+                offQuietMs += 25u;
+                if (offQuietMs >= 400u) {
+                    offQuietMs = 0u;
+                    if (!enterPanelStandby()) {
+                        if (++gStandbyConsecFail >= 3u) setStandbyState(kStandbyFaulted);
+                    }
+                    continue;
+                }
+            }
+        } else {
+            offQuietMs = 0u;
+        }
+        IOSleep(wantOff ? 50u : 25u);
         if (__atomic_load_n(&gPanel.recovering, __ATOMIC_ACQUIRE) != 0u) {
             highStreak = 0;
             pulseMask = 0u;
@@ -584,6 +845,10 @@ extern "C" void yudi_panel_esd_start(void) {
     unsigned en = 0; // Read-only ESD monitor by default; panel-esd=1 enables GPIO ESD recovery, panel-esd=2 adds PWM_OUT=0 recovery
     (void)PE_parse_boot_argn("panel-esd", &en, sizeof(en));
     gPanel.enabled = en;
+    unsigned standbyEn = 1u; // Stage 1C Dual-DSI NT36532E standby (DCS 0x28/0x10 + INTF/DSI pause); opt-out via yudi-panel-standby=0
+    (void)PE_parse_boot_argn("yudi-panel-standby", &standbyEn, sizeof(standbyEn));
+    gStandbyEnabled = standbyEn != 0u ? 1u : 0u;
+    yudi_panel_standby_stats[4] = gStandbyEnabled;
     if (!gPanel.tlmm.open(kTlmmPhys, kTlmmSize) ||
         !gPanel.dsi0.open(kDsi0Phys, kDsiSize) ||
         !gPanel.dsi1.open(kDsi1Phys, kDsiSize)) {
@@ -643,25 +908,56 @@ extern "C" size_t yudi_panel_esd_info(char *buf, size_t cap) {
     return n > 0 ? static_cast<size_t>(n) : 0u;
 }
 
-// O-09 Deep Sleep Display Gating (matches upstream ShengDisplayStandby contract):
-// Skips late lockscreen DPU flips cleanly during kIOMessageSystemWillSleep -> HasPoweredOn
-// and suspends/resumes hardware VBlank IRQ cleanly across system sleep transitions.
-static volatile uint32_t gDisplayStandbyOff = 0u;
-static volatile uint32_t gDisplayStandbySleep = 0u;
-
+// O-09 / Stage 138 Display Standby (NT36532E Dual-DSI Stage 1C + KTZ8866 BL_EN gate):
+// Turns backlight off instantaneously on blank/sleep, enters DCS 0x28/0x10 + INTF/DSI pause after
+// 400 ms quiet debounce, and synchronously wakes DSI/INTF before NativeLegacyDisplay's first wake flip.
 extern "C" void sheng_display_standby_notify(bool off) {
     __atomic_store_n(&gDisplayStandbyOff, off ? 1u : 0u, __ATOMIC_RELEASE);
+    if (off) {
+        if (sheng_backlight_display) sheng_backlight_display(false);
+    } else {
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyWorkEv)));
+        const uint32_t st = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
+        if (st == kStandbyAwake || st == kStandbyFaulted) {
+            if (sheng_backlight_display) sheng_backlight_display(true);
+        }
+    }
 }
 
 extern "C" void sheng_display_standby_wait_awake(void) {
-    // Non-blocking guard: sleep quiesce pauses ESD & VBlank without deadlocking WindowServer.
-    (void)__atomic_load_n(&gDisplayStandbySleep, __ATOMIC_ACQUIRE);
-    (void)__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE);
+    const uint32_t st0 = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
+    if (st0 == kStandbyAwake || st0 == kStandbyFaulted) return;
+    if (__atomic_load_n(&gDisplayStandbySleep, __ATOMIC_ACQUIRE) != 0u ||
+        __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
+    __atomic_store_n(&gDisplayStandbyOff, 0u, __ATOMIC_RELEASE);
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyWorkEv)));
+    uint64_t endDl = 0;
+    clock_interval_to_deadline(2000u, NSEC_PER_MSEC, &endDl);
+    for (;;) {
+        const uint32_t st = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
+        if (st == kStandbyAwake || st == kStandbyFaulted) break;
+        const uint64_t now = mach_absolute_time();
+        if (now >= endDl) break;
+        uint64_t stepDl = 0;
+        clock_interval_to_deadline(50u, NSEC_PER_MSEC, &stepDl);
+        if (stepDl > endDl) stepDl = endDl;
+        assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)), THREAD_UNINT, stepDl);
+        const uint32_t st2 = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
+        if (st2 == kStandbyAwake || st2 == kStandbyFaulted) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            break;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    }
 }
 
 extern "C" void sheng_display_standby_sleep_quiesce(void) {
     __atomic_store_n(&gDisplayStandbySleep, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDisplayStandbyOff, 1u, __ATOMIC_RELEASE);
+    if (sheng_backlight_display) sheng_backlight_display(false);
     if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(true);
 }
 
@@ -669,6 +965,11 @@ extern "C" void sheng_display_standby_wake_async(void) {
     __atomic_store_n(&gDisplayStandbySleep, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDisplayStandbyOff, 0u, __ATOMIC_RELEASE);
-    if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
-    if (yudi_touch_check_alive) yudi_touch_check_alive();
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyWorkEv)));
+    const uint32_t st = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
+    if (st == kStandbyAwake || st == kStandbyFaulted) {
+        if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
+        if (sheng_backlight_display) sheng_backlight_display(true);
+        if (yudi_touch_check_alive) yudi_touch_check_alive();
+    }
 }

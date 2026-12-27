@@ -657,6 +657,11 @@ extern volatile int32_t yudi_dpu81_stats[8] __attribute__((weak_import));
 extern volatile uint32_t yudi_dpu81_ubwc_diag[10] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern _Bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
+extern volatile uint32_t yudi_panel_standby_stats[6] __attribute__((weak_import));
+extern volatile int32_t native_yudi_wifi_stats[10] __attribute__((weak_import));
 
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
@@ -684,21 +689,41 @@ SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout, CTLTYPE_INT | CTLFLAG_RW | C
 
 static int yudi_telemetry SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char *buf = IOMallocData(2048);
+  const size_t cap = 3072;
+  char *buf = IOMallocData(cap);
   if (!buf) return ENOMEM;
   size_t off = 0;
   if (&native_vmm_hide_hits) {
-    int n = snprintf(buf + off, 2048 - off, "vmm_hide_hits=%u\\n",
+    int n = snprintf(buf + off, cap - off, "vmm_hide_hits=%u\\n",
                      __atomic_load_n(&native_vmm_hide_hits, __ATOMIC_RELAXED));
-    if (n > 0 && (size_t)n < 2048 - off) off += (size_t)n;
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
+  }
+  {
+    const uint32_t poff = &native_legacy_panel_off ? __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) : 0u;
+    const int32_t bl = &native_backlight_stats ? native_backlight_stats[2] : -1;
+    const int32_t bst = &native_buttons_stats ? native_buttons_stats[0] : -1;
+    const int32_t brep = &native_buttons_stats ? native_buttons_stats[2] : 0;
+    const int32_t bmask = &native_buttons_stats ? native_buttons_stats[3] : 0;
+    const int32_t bwake = &native_buttons_stats ? native_buttons_stats[6] : 0;
+    const int32_t bslp = &native_buttons_stats ? native_buttons_stats[9] : 0;
+    const uint32_t sst = &yudi_panel_standby_stats ? yudi_panel_standby_stats[0] : 0u;
+    const uint32_t sslp = &yudi_panel_standby_stats ? yudi_panel_standby_stats[1] : 0u;
+    const uint32_t swk = &yudi_panel_standby_stats ? yudi_panel_standby_stats[2] : 0u;
+    const uint32_t sfl = &yudi_panel_standby_stats ? yudi_panel_standby_stats[3] : 0u;
+    const int32_t wst = &native_yudi_wifi_stats ? native_yudi_wifi_stats[0] : -1;
+    const int32_t wmsi = &native_yudi_wifi_stats ? native_yudi_wifi_stats[4] : 0;
+    int n = snprintf(buf + off, cap - off,
+                     "pm panel_off=%u bl=%d buttons=(st=%d rep=%d mask=0x%x wk=%d slp=%d) standby=(st=%u slp=%u wk=%u fail=%u) wifi=(st=%d msi=%d)\\n",
+                     poff, bl, bst, brep, (unsigned)bmask, bwake, bslp, sst, sslp, swk, sfl, wst, wmsi);
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&native_thermal_now && &native_thermal_info) {
-    int n = snprintf(buf + off, 2048 - off,
+    int n = snprintf(buf + off, cap - off,
                      "thermal st=%u samp=%u d0=%d d1=%d d2=%d cpuss=%d gpu=%d other=%d\\n",
                      native_thermal_info[0], native_thermal_info[1],
                      native_thermal_now[0], native_thermal_now[1], native_thermal_now[2],
                      native_thermal_now[3], native_thermal_now[4], native_thermal_now[6]);
-    if (n > 0 && (size_t)n < 2048 - off) off += (size_t)n;
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&native_gpu_perf_vote) {
     static const uint32_t kMHz[12] = {0, 220, 317, 439, 515, 580, 645, 710, 765, 815, 862, 900};
@@ -707,14 +732,14 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
     const uint32_t dcvs_lvl = &native_gpu_dcvs ? native_gpu_dcvs[1] : opp;
     const uint32_t dcvs_busy = &native_gpu_dcvs ? native_gpu_dcvs[4] : 0u;
     const uint32_t mhz = (dcvs_lvl < 12u) ? kMHz[dcvs_lvl] : 0u;
-    int n = snprintf(buf + off, 2048 - off,
+    int n = snprintf(buf + off, cap - off,
                      "gpu opp=%u bw=%u dcvs_on=%u dcvs_lvl=%u mhz=%u busy=%u\\n",
                      opp, native_gpu_perf_vote[1], dcvs_on, dcvs_lvl, mhz, dcvs_busy);
-    if (n > 0 && (size_t)n < 2048 - off) off += (size_t)n;
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&yudi_dpu81_stats && &yudi_dpu81_ubwc_diag) {
     const int32_t mode = &native_dpu9_ubwc_mode ? __atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE) : 0;
-    int n = snprintf(buf + off, 2048 - off,
+    int n = snprintf(buf + off, cap - off,
                      "dpu81 reg=%d pres=%d fast=%d full=%d lat=%d ml=%d ubwc_rdy=%u mode=%d dec=0x%x m144=0x%x c2=%u pr=%u hbb=%u fl=%u err=%u ent=%u\\n",
                      yudi_dpu81_stats[0], yudi_dpu81_stats[1], yudi_dpu81_stats[2],
                      yudi_dpu81_stats[3], yudi_dpu81_stats[4], yudi_dpu81_stats[7],
@@ -722,18 +747,18 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
                      yudi_dpu81_ubwc_diag[2], yudi_dpu81_ubwc_diag[3], yudi_dpu81_ubwc_diag[4],
                      yudi_dpu81_ubwc_diag[9], yudi_dpu81_ubwc_diag[5], yudi_dpu81_ubwc_diag[6],
                      yudi_dpu81_ubwc_diag[8]);
-    if (n > 0 && (size_t)n < 2048 - off) off += (size_t)n;
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&sheng_cpufreq_snapshot_text) {
-    int n = sheng_cpufreq_snapshot_text(buf + off, 2048 - off);
+    int n = sheng_cpufreq_snapshot_text(buf + off, cap - off);
     if (n > 0) {
       size_t used = strlen(buf + off);
       off += used;
     }
   }
-  buf[off < 2048 ? off : 2047] = 0;
+  buf[off < cap ? off : cap - 1] = 0;
   int err = SYSCTL_OUT(req, buf, off + 1);
-  IOFreeData(buf, 2048);
+  IOFreeData(buf, cap);
   return err;
 }
 SYSCTL_PROC(_kern, OID_AUTO, yudi_telemetry, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, yudi_telemetry, "A",

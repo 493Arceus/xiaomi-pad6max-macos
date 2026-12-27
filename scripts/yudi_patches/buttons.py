@@ -5,12 +5,17 @@
 2. SM8475 PDC v2.7 (0x20700) crash-proof pure-poll mode: do NOT unmask PDC pin 1 or attach
    level-triggered hard-IRQ SPI 481 (which caused TZ/non-owned APID XPU aborts & unmaskable
    PDC v2.7 IRQ storms on physical Volume Up/Down press -> watchdog reset to fastboot). Instead,
-   keep PDC pin 1 masked and poll read-only observer kRtSts cleanly every 20 ms (50 Hz) in
-   buttonsThread, and make sheng_buttons_sleep_check() strictly read-only on gPon (kRtSts).
-3. Lock-screen Power button display-off toggle: on macOS, loginwindow ignores short HID Consumer
-   Power presses when already at the Lock Screen (yudi_aks_screen_locked == 1). Detecting a clean
-   short Power button press-and-release (< 2.0 s) while awake at the Lock Screen triggers
-   IOPMrootDomain::receivePowerNotification(kIOPMSleepNow) so the tablet screen turns off immediately.
+   keep PDC pin 1 masked and poll read-only observer kRtSts cleanly in buttonsThread (20 ms active,
+   50 ms screen-on idle, 100 ms screen-off standby), and make sheng_buttons_sleep_check() strictly
+   read-only on gPon (kRtSts).
+3. Stage 138 unified Power button display toggle (desktop + lock screen + screen-off wake):
+   - When the display is off (native_legacy_panel_off != 0 or backlight == 0), a physical Power press
+     immediately calls IOPMrootDomain::requestUserActive(root, "sheng power key") and swallows
+     kReportPower so macOS never re-sleeps the waking display.
+   - When the display is on (BOTH unlocked desktop and Lock Screen, at any brightness), a clean short
+     Power press-and-release (< 2.0 s, past the 800 ms wake guard) triggers IODisplayWrangler
+     IORequestIdle = true (identical to pmset displaysleepnow). Holding >= 2.0 s passes kReportPower
+     through to macOS so long-press shutdown still works.
 """
 
 BTN_REPLS = [
@@ -32,6 +37,7 @@ BTN_REPLS = [
         '#include <IOKit/pwr_mgt/RootDomain.h>\n'
         'extern "C" {\n'
         'extern volatile uint32_t yudi_aks_screen_locked __attribute__((weak_import));\n'
+        'extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
         'extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));\n'
         'extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));\n'
         'extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));\n'
@@ -84,7 +90,7 @@ BTN_REPLS = [
         '    if (rc) {fail(6, rc); return false;}\n'
         '    native_buttons_stats[0] = 3;\n'
         '    return true;',
-        '    // SM8475 (yudi): keep PDC pin 1 masked and drive Power/Vol+/Vol- via clean 20 ms\n'
+        '    // SM8475 (yudi): keep PDC pin 1 masked and drive Power/Vol+/Vol- via clean\n'
         '    // read-only observer polls (kRtSts). Attaching level-triggered SPI 481 on PDC v2.7\n'
         '    // (0x20700) triggered TZ XPU aborts / unmaskable hard-IRQ storms on physical volume press.\n'
         '    (void)&armPeripheral;\n'
@@ -108,10 +114,11 @@ BTN_REPLS = [
         '    nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);\n'
         '#endif',
         '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
-        '    // macOS loginwindow ignores a power button press shorter than its 350 ms debounce; hold a brief tap to 420 ms so a short press sleeps.\n'
+        '    // macOS unified display-sleep/wake power toggle (< 2.0 s short press toggles IODisplayWrangler / requestUserActive;\n'
+        '    // >= 2.0 s long press passes HID Consumer Power through to macOS).\n'
         '    uint64_t powerHoldUntil = 0, powerHoldDelta = 0, lockSleepMaxDelta = 0, wakeGuardDelta = 0;\n'
         '    uint64_t powerDownAbs = 0, lastWakeAbs = 0;\n'
-        '    bool prevPhysicalPower = false, powerDownWhileLocked = false;\n'
+        '    bool prevPhysicalPower = false, powerDownForSleep = false, powerWakeSwallow = false;\n'
         '    nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);\n'
         '    nanoseconds_to_absolutetime(2000ull * NSEC_PER_MSEC, &lockSleepMaxDelta);\n'
         '    nanoseconds_to_absolutetime(800ull * NSEC_PER_MSEC, &wakeGuardDelta);\n'
@@ -128,7 +135,8 @@ BTN_REPLS = [
         '        const bool physicalPower = (mask & kReportPower) != 0;\n'
         '        if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {\n'
         '            lastWakeAbs = mach_absolute_time();\n'
-        '            powerDownWhileLocked = false;\n'
+        '            powerDownForSleep = false;\n'
+        '            powerWakeSwallow = false;\n'
         '            if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");\n'
         '        }\n'
         '#endif',
@@ -148,26 +156,51 @@ BTN_REPLS = [
         '#endif',
         '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
         '        const uint64_t nowAbs = mach_absolute_time();\n'
-        '        bool triggerLockScreenSleep = false;\n'
+        '        const bool panelOffNow = (&native_legacy_panel_off &&\n'
+        '            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);\n'
+        '        bool triggerDisplaySleep = false;\n'
+        '        bool triggerDisplayWake = false;\n'
         '        if (swallow) {\n'
-        '            powerDownWhileLocked = false;\n'
+        '            powerDownForSleep = false;\n'
+        '            powerWakeSwallow = false;\n'
         '        } else {\n'
         '            if (physicalPower && !prevPhysicalPower) {\n'
-        '                const bool screenLit = !&native_backlight_stats || native_backlight_stats[2] >= 100;\n'
+        '                const bool blZero = (&native_backlight_stats && native_backlight_stats[0] >= 3 && native_backlight_stats[2] == 0);\n'
         '                const bool notSleeping = !&sheng_system_sleeping || __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) == 0u;\n'
-        '                const bool isLocked = &yudi_aks_screen_locked && __atomic_load_n(&yudi_aks_screen_locked, __ATOMIC_ACQUIRE) != 0u;\n'
         '                const bool pastWakeGuard = (lastWakeAbs == 0) || (nowAbs > lastWakeAbs && (nowAbs - lastWakeAbs) > wakeGuardDelta);\n'
-        '                powerDownWhileLocked = screenLit && notSleeping && isLocked && pastWakeGuard;\n'
         '                powerDownAbs = nowAbs;\n'
-        '            } else if (!physicalPower && prevPhysicalPower && powerDownWhileLocked) {\n'
-        '                powerDownWhileLocked = false;\n'
-        '                if (nowAbs >= powerDownAbs && (nowAbs - powerDownAbs) < lockSleepMaxDelta) {\n'
-        '                    triggerLockScreenSleep = true;\n'
-        '                    powerHoldUntil = 0;\n'
-        '                    mask &= ~kReportPower;\n'
+        '                if (panelOffNow || blZero) {\n'
+        '                    // Display is off: wake immediately and swallow HID Power for this press+release.\n'
+        '                    triggerDisplayWake = true;\n'
+        '                    powerWakeSwallow = true;\n'
+        '                    powerDownForSleep = false;\n'
+        '                    lastWakeAbs = nowAbs;\n'
+        '                } else if (notSleeping && pastWakeGuard) {\n'
+        '                    // Display is on (desktop or lock screen): arm short-tap display sleep toggle.\n'
+        '                    powerDownForSleep = true;\n'
+        '                    powerWakeSwallow = false;\n'
+        '                } else {\n'
+        '                    // Inside wake debounce guard: swallow accidental bounce.\n'
+        '                    powerWakeSwallow = true;\n'
+        '                    powerDownForSleep = false;\n'
         '                }\n'
+        '            } else if (physicalPower && powerDownForSleep && nowAbs >= powerDownAbs && (nowAbs - powerDownAbs) >= lockSleepMaxDelta) {\n'
+        '                // Long press (>= 2.0 s): release interception so macOS shutdown/sleep UI sees HID Power.\n'
+        '                powerDownForSleep = false;\n'
+        '            } else if (!physicalPower && prevPhysicalPower) {\n'
+        '                if (powerDownForSleep) {\n'
+        '                    powerDownForSleep = false;\n'
+        '                    if (nowAbs >= powerDownAbs && (nowAbs - powerDownAbs) < lockSleepMaxDelta) {\n'
+        '                        triggerDisplaySleep = true;\n'
+        '                        powerHoldUntil = 0;\n'
+        '                    }\n'
+        '                }\n'
+        '                powerWakeSwallow = false;\n'
         '            }\n'
-        '            if (!triggerLockScreenSleep && !powerDownWhileLocked) {\n'
+        '            if (triggerDisplayWake || triggerDisplaySleep || powerDownForSleep || powerWakeSwallow) {\n'
+        '                mask &= ~kReportPower;\n'
+        '                powerHoldUntil = 0;\n'
+        '            } else {\n'
         '                if ((mask & kReportPower) && !(last & kReportPower)) {\n'
         '                    powerHoldUntil = nowAbs + powerHoldDelta;\n'
         '                } else if (!(mask & kReportPower) && (last & kReportPower) && powerHoldUntil && nowAbs < powerHoldUntil) {\n'
@@ -175,12 +208,16 @@ BTN_REPLS = [
         '                } else if (!(mask & kReportPower) || nowAbs >= powerHoldUntil) {\n'
         '                    if (!(mask & kReportPower)) powerHoldUntil = 0;\n'
         '                }\n'
-        '            } else if (powerDownWhileLocked) {\n'
-        '                mask &= ~kReportPower;\n'
         '            }\n'
         '        }\n'
         '        prevPhysicalPower = physicalPower;\n'
-        '        if (triggerLockScreenSleep) {\n'
+        '        if (triggerDisplayWake) {\n'
+        '            native_buttons_stats[6] = native_buttons_stats[6] + 1;\n'
+        '            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {\n'
+        '                root->requestUserActive(root, "sheng power key");\n'
+        '            }\n'
+        '        } else if (triggerDisplaySleep) {\n'
+        '            native_buttons_stats[9] = native_buttons_stats[9] + 1;\n'
         '            // SM8475 PDC pin 1 is masked (pure-poll mode), so full Software Sleep cannot wake\n'
         '            // from the power button. Always use safe IODisplayWrangler display-off sleep.\n'
         '            if (OSDictionary *match = IOService::serviceMatching("IODisplayWrangler")) {\n'
@@ -199,7 +236,9 @@ BTN_REPLS = [
         '        }',
         '        } else {\n'
         '            uint64_t pollDelta = 0;\n'
-        '            const uint64_t pollMs = (mask || last) ? 20ull : 50ull;\n'
+        '            const bool pOff = (&native_legacy_panel_off &&\n'
+        '                __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);\n'
+        '            const uint64_t pollMs = (mask || last || physicalPower) ? 20ull : (pOff ? 100ull : 50ull);\n'
         '            nanoseconds_to_absolutetime(pollMs * NSEC_PER_MSEC, &pollDelta);\n'
         '            assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, mach_absolute_time() + pollDelta);\n'
         '        }',

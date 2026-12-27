@@ -1563,6 +1563,13 @@ static bool pollEvents() {
                 case 2u:
                     gPacket = ((gCore.r(kDsts) & 7u) == 0u) ? 512u : 64u;
                     break;
+                case 3u: {
+                    const uint32_t linkState = (ev >> 16) & 0xfu;
+                    if (linkState == 3u || linkState == 4u || linkState == 5u) {
+                        gDtr[0] = gDtr[1] = false;
+                    }
+                    break;
+                }
                 default: break;
             }
         }
@@ -2004,20 +2011,18 @@ extern "C" void yudi_usb_cdc_run(void) {
             if (!a && !b && !c) break;
             ++burst;
         }
+        const bool panelOff = (&native_legacy_panel_off &&
+                               __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
         const bool activeDtr = gConfigured && (gDtr[0] || gDtr[1]);
-        if (burst > 0u || activeDtr) {
-            idleSpins = 0;
+        if (burst > 0u || (activeDtr && !panelOff && idleSpins < 500u)) {
+            if (burst > 0u) idleSpins = 0;
+            else ++idleSpins;
             IOSleep(1u);
         } else {
             if (idleSpins < 200u) ++idleSpins;
-            const bool panelOff = (&native_legacy_panel_off &&
-                                   __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
             unsigned sleepMs = 5u;
-            if (idleSpins >= 200u) {
-                if (panelOff) sleepMs = 250u;
-                else if (!gConfigured) sleepMs = 100u;
-                else sleepMs = 25u;
-            }
+            if (panelOff) sleepMs = 250u;
+            else if (idleSpins >= 200u) sleepMs = gConfigured ? 25u : 100u;
             IOSleep(sleepMs);
         }
     }
