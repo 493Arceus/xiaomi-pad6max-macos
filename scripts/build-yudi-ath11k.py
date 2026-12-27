@@ -346,7 +346,11 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
 
     rx_8023_old = '      if (skb->len >= 14 && !(skb->data[12] == 0x88 && skb->data[13] == 0x8e) && C.state >= NW_STA_KEYS && nw_events.rx) nw_events.rx(skb->data, skb->len);'
     rx_8023_new = (
-        '      if (skb->len >= 14 && !(skb->data[12] == 0x88 && skb->data[13] == 0x8e) && C.state >= NW_STA_KEYS && nw_events.rx) {\n'
+        '      if (skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {\n'
+        '        if (C.secure && C.state >= NW_STA_KEYS) handle_eapol(skb->data + 14, skb->len - 14);\n'
+        '        return;\n'
+        '      }\n'
+        '      if (skb->len >= 14 && C.state >= NW_STA_KEYS && nw_events.rx) {\n'
         '        g_yudi_rx_csum_valid = (skb->ip_summed == CHECKSUM_UNNECESSARY);\n'
         '        nw_events.rx(skb->data, skb->len);\n'
         '        g_yudi_rx_csum_valid = 0;\n'
@@ -516,28 +520,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     assert teardown_ps_old in sta, 'nw_sta.c missing teardown assoc anchor for 802.11 PS'
     sta = sta.replace(teardown_ps_old, teardown_ps_new, 1)
 
-    # Stage 138b: Fix 802.3 hardware-decap EAPOL drop (WPA2 GTK group-key rekey every 15-30 min).
-    # Without passing 0x888e frames from the RX_FLAG_8023 path to handle_eapol(), the STA stays
-    # associated ("Wi-Fi connected") while silently failing to decrypt broadcast ARP after GTK rotation.
-    eapol8023_old = (
-        '    if (rs->flag & RX_FLAG_8023) {   /* the hardware already made an Ethernet frame of it */\n'
-        '      nw_wifi_stats.frames++;\n'
-        '      if (skb->len >= 14 && !(skb->data[12] == 0x88 && skb->data[13] == 0x8e) && C.state >= NW_STA_KEYS && nw_events.rx) nw_events.rx(skb->data, skb->len);\n'
-        '      return; } }'
-    )
-    eapol8023_new = (
-        '    if (rs->flag & RX_FLAG_8023) {   /* the hardware already made an Ethernet frame of it */\n'
-        '      nw_wifi_stats.frames++;\n'
-        '      if (skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {\n'
-        '        if (C.secure && C.state >= NW_STA_KEYS) handle_eapol(skb->data + 14, skb->len - 14);\n'
-        '        return;\n'
-        '      }\n'
-        '      if (skb->len >= 14 && C.state >= NW_STA_KEYS && nw_events.rx) nw_events.rx(skb->data, skb->len);\n'
-        '      return; } }'
-    )
-    assert eapol8023_old in sta, 'nw_sta.c missing RX_FLAG_8023 EAPOL anchor'
-    sta = sta.replace(eapol8023_old, eapol8023_new, 1)
-
+    # Stage 138b: clean up previous GTK/PTK key slot on WPA2 rekey (paired with RX_FLAG_8023 EAPOL above).
     gtk_rekey_old = '  if (pairwise) { C.ptk_key = kc; } else { C.gtk_key = kc; }'
     gtk_rekey_new = (
         '  if (pairwise) {\n'
