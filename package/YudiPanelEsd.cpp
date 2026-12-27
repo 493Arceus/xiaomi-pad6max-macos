@@ -80,6 +80,8 @@ constexpr size_t   kCmdDmaSize   = 0x1000u;
 
 constexpr unsigned kPinReset     = 0u;
 constexpr unsigned kPinEsd0      = 20u;
+constexpr unsigned kPinVsnAvee   = 53u; // yudi-dtbo.dts fragment@97/101: display_panel_vsn (-5.5V AVEE / KTZ8866 ENN)
+constexpr unsigned kPinVspAvdd   = 66u; // yudi-dtbo.dts fragment@97/101: display_panel_vsp (+5.5V AVDD / KTZ8866 ENP)
 constexpr unsigned kPinEsd1      = 116u;
 
 // SM8475 TLMM per-pin interrupt latch registers (INTR_ENABLE=0 & INTR_TARGET_PROC=7 [NONE],
@@ -184,6 +186,13 @@ inline void gpioOut(unsigned pin, bool high) {
     cfg = (cfg & ~0x3cu) | (1u << 9); // func=0 (GPIO), OE=1
     wr32(gPanel.tlmm.va, pin * 0x1000u, cfg);
     wr32(gPanel.tlmm.va, pin * 0x1000u + 4u, high ? 2u : 0u);
+}
+
+inline bool gpioIsOutputHigh(unsigned pin) {
+    if (!gPanel.tlmm.va) return false;
+    const uint32_t cfg = rd32(gPanel.tlmm.va, pin * 0x1000u);
+    const uint32_t io  = rd32(gPanel.tlmm.va, pin * 0x1000u + 4u);
+    return (((cfg >> 2) & 0xfu) == 0u) && ((cfg & (1u << 9)) != 0u) && ((io & 2u) != 0u);
 }
 
 inline void clearEsdLatch(unsigned pin) {
@@ -356,6 +365,7 @@ int doProbe() {
 }
 
 static bool ungateDispCcClocks();
+static volatile uint32_t gRecoverSkipBacklight = 0u;
 
 int doRecover() {
     if (!gPanel.tlmm.va || !gPanel.dsi0.va || !gPanel.dsi1.va || !gPanel.dmaBuf.va)
@@ -477,7 +487,8 @@ int doRecover() {
     if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
 
     // 5. Kick KTZ8866 backlight at previous brightness (clamped >= 100 so screen is always visible)
-    if (yudi_backlight_set) {
+    const bool kickBacklight = (__atomic_exchange_n(&gRecoverSkipBacklight, 0u, __ATOMIC_ACQ_REL) == 0u);
+    if (kickBacklight && yudi_backlight_set) {
         uint32_t lvl = 1500u;
         if (&native_backlight_stats && native_backlight_stats[2] >= 100 && native_backlight_stats[2] <= 2047)
             lvl = static_cast<uint32_t>(native_backlight_stats[2]);
@@ -515,6 +526,8 @@ static uint32_t gStandbyConsecFail = 0u;
 static uint32_t gDispCcSavedMask = 0u;
 static bool     gDispCcMaskCaptured = false;
 static bool     gDispCcClocksGated = false;
+static bool     gBiasPinsReady = false;
+static bool     gBiasCut = false;
 
 static bool ungateDispCcClocks() {
     if (!gDispCcClocksGated || !gPanel.dispCc.va) {
@@ -707,19 +720,63 @@ static bool enterPanelStandby() {
         gatedOk = gateDispCcClocks();
     }
 
+    // 6. Stage 1E (yudi-panel-standby >= 3): cut KTZ8866 +/-5.5V LCD bias (VSN GPIO 53 -> VSP GPIO 66)
+    //    after asserting panel reset low (matches yudi-dtbo.dts fragment@96/97 & upstream ShengPanelPower.cpp).
+    //    Leaves IOVDD (1.8V), DVDD (1.3V), and KTZ8866 HWEN (GPIO 6) powered.
+    bool biasCutOk = false;
+    if (gStandbyEnabled >= 3u && gatedOk && gBiasPinsReady) {
+        gpioOut(kPinReset, false);
+        IOSleep(2);
+        gpioOut(kPinVsnAvee, false);
+        IOSleep(2);
+        gpioOut(kPinVspAvdd, false);
+        IOSleep(2);
+        gBiasCut = true;
+        biasCutOk = true;
+    }
+
     gStandbyConsecFail = 0u;
     yudi_panel_standby_stats[1] = yudi_panel_standby_stats[1] + 1u;
     if (gatedOk || gStandbyEnabled < 2u) yudi_panel_standby_stats[5] = 0u;
     setStandbyState(kStandbyAsleep);
     __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
-    IOLog("[YUDI-PANEL] Stage %s standby entered (sleeps=%u gated_clks=%u)\n",
-          gatedOk ? "1D" : "1C", yudi_panel_standby_stats[1], yudi_panel_standby_stats[6]);
+    IOLog("[YUDI-PANEL] Stage %s standby entered (sleeps=%u gated_clks=%u bias_cut=%u)\n",
+          biasCutOk ? "1E" : (gatedOk ? "1D" : "1C"),
+          yudi_panel_standby_stats[1], yudi_panel_standby_stats[6], biasCutOk ? 1u : 0u);
     return true;
 }
 
 static void exitPanelStandby() {
     if (__atomic_exchange_n(&gPanel.recovering, 1u, __ATOMIC_ACQ_REL)) return;
     setStandbyState(kStandbyWaking);
+
+    if (gBiasCut) {
+        // Stage 1E cold wake: restore VSP (+5.5V AVDD) -> 3 ms -> VSN (-5.5V AVEE) -> 3 ms,
+        // then run proven M80 factory 116-cmd + DSC PPS cold init via doRecover() + touch FW reload.
+        gpioOut(kPinVspAvdd, true);
+        IOSleep(3);
+        gpioOut(kPinVsnAvee, true);
+        IOSleep(3);
+        gBiasCut = false;
+        __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gRecoverSkipBacklight, 1u, __ATOMIC_RELEASE);
+        const int rc = doRecover();
+        if (rc == 0) {
+            gStandbyConsecFail = 0u;
+            yudi_panel_standby_stats[2] = yudi_panel_standby_stats[2] + 1u;
+            yudi_panel_standby_stats[5] = 0u;
+            setStandbyState(kStandbyAwake);
+        } else {
+            yudi_panel_standby_stats[3] = yudi_panel_standby_stats[3] + 1u;
+            yudi_panel_standby_stats[5] = 6u;
+            if (++gStandbyConsecFail >= 3u) setStandbyState(kStandbyFaulted);
+            else setStandbyState(kStandbyAwake);
+            IOLog("[YUDI-PANEL] Stage 1E cold wake failed rc=%d (consec=%u)\n", rc, gStandbyConsecFail);
+        }
+        thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyAwakeEv)));
+        if (sheng_backlight_display) sheng_backlight_display(true);
+        return;
+    }
 
     // 1. Stage 1D wake: ungate DISP_CC branch clocks in reverse order BEFORE touching DSI/MDP MMIO.
     const bool clksOk = ungateDispCcClocks();
@@ -958,15 +1015,19 @@ extern "C" void yudi_panel_esd_start(void) {
     unsigned en = 0; // Read-only ESD monitor by default; panel-esd=1 enables GPIO ESD recovery, panel-esd=2 adds PWM_OUT=0 recovery
     (void)PE_parse_boot_argn("panel-esd", &en, sizeof(en));
     gPanel.enabled = en;
-    unsigned standbyEn = 2u; // 0=off, 1=Stage 1C soft standby, 2=Stage 1D + SM8475 DISP_CC CBCR clock gating
+    unsigned standbyEn = 3u; // 0=off, 1=Stage 1C soft standby, 2=Stage 1D DISP_CC gating, 3=Stage 1E + KTZ8866 VSP/VSN bias cut
     (void)PE_parse_boot_argn("yudi-panel-standby", &standbyEn, sizeof(standbyEn));
-    gStandbyEnabled = standbyEn > 2u ? 2u : standbyEn;
+    gStandbyEnabled = standbyEn > 3u ? 3u : standbyEn;
     yudi_panel_standby_stats[4] = gStandbyEnabled;
     if (!gPanel.tlmm.open(kTlmmPhys, kTlmmSize) ||
         !gPanel.dsi0.open(kDsi0Phys, kDsiSize) ||
         !gPanel.dsi1.open(kDsi1Phys, kDsiSize)) {
         gPanel.lastRc = -10;
         return;
+    }
+    gBiasPinsReady = gpioIsOutputHigh(kPinVspAvdd) && gpioIsOutputHigh(kPinVsnAvee);
+    if (gStandbyEnabled >= 3u && !gBiasPinsReady) {
+        IOLog("[YUDI-PANEL] VSP(66)/VSN(53) not boot GPIO outputs -> staying in Stage 1D\n");
     }
     (void)gPanel.mdp.open(kMdpPhys, kMdpSize);
     (void)gPanel.intf1.open(kIntf1Phys, kIntfSize);

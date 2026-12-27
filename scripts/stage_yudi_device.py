@@ -202,6 +202,68 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "for (unsigned l = 1; l <= kGpuTop; ++l) {if (l <= 8) native_gpu_dcvs[4 + l] = (uint32_t)(atLevel[l] * 100 / winNs); atLevel[l] = 0;}",
     ),
     (
+        "extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));",
+        "extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));\n"
+        "extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));",
+    ),
+    (
+        "bool gpuVote(unsigned level) {\n"
+        "    unsigned bw = 1;\n"
+        "    level = ShengGmuPerfVote ? ShengGmuPerfVote(level, &bw) : level;\n"
+        "    const uint32_t vote[3] = {1, level, bw};",
+        "bool gpuVote(unsigned level, bool zeroBw = false) {\n"
+        "    unsigned bw = 1;\n"
+        "    level = ShengGmuPerfVote ? ShengGmuPerfVote(level, &bw) : level;\n"
+        "    if (zeroBw) bw = 0;\n"
+        "    const uint32_t vote[3] = {1, level, bw};",
+    ),
+    (
+        "    bool idle = false;\n"
+        "    const bool tracePerf=bootArg(\"gpu-perf\",0)==1;unsigned perfTick=0;\n"
+        "    for (;;) {\n"
+        "        IOSleep(16);",
+        "    bool idle = false;\n"
+        "    bool zeroBwActive = false;\n"
+        "    const bool tracePerf=bootArg(\"gpu-perf\",0)==1;unsigned perfTick=0;\n"
+        "    for (;;) {\n"
+        "        const bool panelOff = (&native_legacy_panel_off &&\n"
+        "            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n"
+        "        IOSleep(panelOff ? 200 : 16);",
+    ),
+    (
+        "        if (want != cur) {\n"
+        "            const bool voted = gpuVote(want);\n"
+        "            const uint32_t slot = native_gpu_dcvs_log_count & 255;\n"
+        "            uint64_t tns = 0;\n"
+        "            absolutetime_to_nanoseconds(t, &tns);\n"
+        "            native_gpu_dcvs_log[slot][0] = tns / 1000;\n"
+        "            native_gpu_dcvs_log[slot][1] = (uint64_t)cur << 56 | (uint64_t)want << 48 | (uint64_t)(voted ? reason : 8) << 40 |\n"
+        "                                           (uint64_t)(sumBusy * 100 / sumNs) << 32 | (uint32_t)need;\n"
+        "            boot_latency_record(4,cur,want,voted?reason:8,sumBusy*100/sumNs,need,voted?want:cur);\n"
+        "            native_gpu_dcvs_log_count = native_gpu_dcvs_log_count + 1;\n"
+        "            native_gpu_dcvs_reasons[voted ? reason : 8] = native_gpu_dcvs_reasons[voted ? reason : 8] + 1;\n"
+        "            if (voted) {hold = want > cur; cur = want; native_gpu_dcvs[1] = cur; native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;}\n"
+        "            else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;\n"
+        "            down = 0;\n"
+        "        }",
+        "        const bool wantZeroBw = panelOff && !active && !lightActive && (want <= 1u);\n"
+        "        if (want != cur || wantZeroBw != zeroBwActive) {\n"
+        "            const bool voted = gpuVote(want, wantZeroBw);\n"
+        "            const uint32_t slot = native_gpu_dcvs_log_count & 255;\n"
+        "            uint64_t tns = 0;\n"
+        "            absolutetime_to_nanoseconds(t, &tns);\n"
+        "            native_gpu_dcvs_log[slot][0] = tns / 1000;\n"
+        "            native_gpu_dcvs_log[slot][1] = (uint64_t)cur << 56 | (uint64_t)want << 48 | (uint64_t)(voted ? reason : 8) << 40 |\n"
+        "                                           (uint64_t)(sumBusy * 100 / sumNs) << 32 | (uint32_t)need;\n"
+        "            boot_latency_record(4,cur,want,voted?reason:8,sumBusy*100/sumNs,need,voted?want:cur);\n"
+        "            native_gpu_dcvs_log_count = native_gpu_dcvs_log_count + 1;\n"
+        "            native_gpu_dcvs_reasons[voted ? reason : 8] = native_gpu_dcvs_reasons[voted ? reason : 8] + 1;\n"
+        "            if (voted) {hold = want > cur; cur = want; zeroBwActive = wantZeroBw; native_gpu_dcvs[1] = cur; native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;}\n"
+        "            else native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1;\n"
+        "            down = 0;\n"
+        "        }",
+    ),
+    (
         "void setRow(unsigned slot, const char *text) {\n",
         "void setRow(unsigned slot, const char *text) {\n"
         "    static int yGpuLog = -1;\n"

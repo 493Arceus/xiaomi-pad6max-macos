@@ -95,9 +95,9 @@ CF_REPLS = [
     ('    // Drop the levels under the floor, keeping at least the highest.\n'
      '    unsigned first = 0;\n'
      '    while (first + 1 < l.count && l.khz[first] < gFloorKHz) ++first;',
-     '    // Keep true hw min in d0 (307.2 MHz) and d1 (633.6 MHz) LUTs so panel_off can drop to hw min\n'
+     '    // Keep true hw min in d0 (300.0 MHz) and d1 (633.6 MHz) LUTs so panel_off can drop to hw min\n'
      '    // while screen-on enforces gEFloorKHz / gFloorKHz.\n'
-     '    const uint32_t domFloor = (d == 0) ? 307200u : ((d == 1) ? 633600u : gFloorKHz);\n'
+     '    const uint32_t domFloor = (d == 0) ? 300000u : ((d == 1) ? 633600u : gFloorKHz);\n'
      '    unsigned first = 0;\n'
      '    while (first + 1 < l.count && l.khz[first] < domFloor) ++first;'),
     ('    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;',
