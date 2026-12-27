@@ -1218,11 +1218,9 @@ void wifiWorker(void *arg, wait_result_t) {
             } else if (idleMs < 500ULL) {
                 waitUs = 1000u;
             } else if (panelOff && idleMs >= 1000ULL) {
-                waitUs = 50000u;
-            } else if (idleMs < 3000ULL) {
-                waitUs = 5000u;
+                waitUs = 8000u;
             } else {
-                waitUs = 15000u;
+                waitUs = 4000u;
             }
             waitWorker(waitUs);
         }

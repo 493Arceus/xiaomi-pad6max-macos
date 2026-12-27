@@ -39,7 +39,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         parts = re.findall(r'"([^"]*)"', m.group(1))
         args = "".join(parts)
         self.assertLessEqual(len(args), 990, f"DEFAULT_KERNEL_ARGS too long: {len(args)}B")
-        for req in ("panel-esd=1", "dpu-vblank=0", "ir3-debug=noaliastex", "vsync=120", "platform-sleep=0", "cpufreq-mem-bcm=1", "gpu-dcvs=1", "slpi=1", "cdsp=1", "cam=1"):
+        for req in ("panel-esd=1", "dpu-vblank=0", "ir3-debug=noaliastex", "vsync=120", "platform-sleep=0", "cpufreq-mem-bcm=0", "gpu-dcvs=1", "slpi=1", "cdsp=1", "cam=1"):
             self.assertIn(req, args)
         self.assertNotIn("-v", args.split(), "pure graphical boot: no console text overlay on sleep/wake")
         self.assertNotIn("vc-text=1", args)
@@ -544,7 +544,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         wifi = (REPO / "package/YudiWifiPlatform.cpp").read_text(encoding="utf-8")
         self.assertIn("if (burst < 1023u)", wifi)
         self.assertIn("waitUs = 10u;", wifi)
-        self.assertIn("waitUs = 50000u;", wifi)
+        self.assertIn("waitUs = 8000u;", wifi)
         self.assertIn("nw_wifi_set_ps", wifi)
 
         patcher = (REPO / "scripts/patch_unixnu_sm8475.py").read_text(encoding="utf-8")

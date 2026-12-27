@@ -19,7 +19,7 @@ CF_REPLS = [
      'extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));\n'
      'extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));'),
     ('unsigned gGoldShedMode = 1u;',
-     'unsigned gGoldShedMode = 1u;'),
+     'unsigned gGoldShedMode = 0u;'),
     ('        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;',
      '        for (unsigned c = 4; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;'),
     ('            if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {',
@@ -47,7 +47,7 @@ CF_REPLS = [
      '    unsigned first = 0;\n'
      '    while (first + 1 < l.count && l.khz[first] < domFloor) ++first;'),
     ('    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;',
-     '    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 0, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;'),
+     '    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 0, thermalLegacy = 0, eShedEn = 1, goldShedEn = 0, d2ShedTurbo = 0;'),
     ('    if (cachedSnap) {\n'
      '        if (!cachedValid) {\n'
      '            gBoostThermalLatched[d] = true;\n'

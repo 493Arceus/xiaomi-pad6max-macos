@@ -384,27 +384,6 @@ VTHOST_VPU2_REPLS = [
         '    return offered != 0;\n'
         '}',
     ),
-    # macOS 27.3 (26C5035r) IOSurfaceRootUserClient::SurfaceLookup returns kIOReturnBadArgument (-536870206)
-    # when a non-global XPC encoder IOSurface belongs to VTEncoderXPCService's own client (s->holder).
-    # Fall through to s->holder (SurfaceCreatePort + SurfaceLookupFromPort) on BOTH NotPermitted and BadArgument.
-    (
-        '    } else if (holder || status != kIOReturnNotPermitted) {\n'
-        '        failed(41, status);\n'
-        '    }',
-        '    } else if (holder || (status != kIOReturnNotPermitted && status != kIOReturnBadArgument)) {\n'
-        '        failed(41, status);\n'
-        '    }',
-    ),
-    (
-        '        if (!surface && s->surfaces && lookupErr == kIOReturnNotPermitted) {\n'
-        '            if (!s->holder) s->holder = processSurfaceClient(s->client->pid);\n'
-        '            surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);\n'
-        '        }',
-        '        if (!surface && s->surfaces && (lookupErr == kIOReturnNotPermitted || lookupErr == kIOReturnBadArgument)) {\n'
-        '            if (!s->holder) s->holder = processSurfaceClient(s->client->pid);\n'
-        '            surface = s->holder && lookupSurface(s->surfaces, surfaces[0], view, s->holder);\n'
-        '        }',
-    ),
 ]
 
 

@@ -82,7 +82,7 @@ class TestWave4Turbo(unittest.TestCase):
         self.assertIn("devctlOff = gWifi.pcieCap + 8u;", plat)
         self.assertIn("burst < 1023u", plat)
         self.assertIn("waitUs = 10u;", plat)
-        self.assertIn("waitUs = 50000u;", plat)
+        self.assertIn("waitUs = 8000u;", plat)
         self.assertIn("nw_wifi_set_ps", plat)
         self.assertIn("gWifi.arena->map(kIOMapAnywhere | kIOMapWriteCombineCache)", plat)
 
