@@ -12,12 +12,17 @@ CF_REPLS = [
     ('constexpr int kCpuDomain[] = {0, 0, 0, 1, 1, 1, 1, 2};',
      'constexpr int kCpuDomain[] = {0, 0, 0, 0, 1, 1, 1, 2};'),
     ('bool gMemBcmEnabled = true;',
-     'bool gMemBcmEnabled = false;\nbool gMemBcmPin = false;'),
+     'bool gMemBcmEnabled = false;\nbool gMemBcmPin = false;\nbool gSleepRailsEnabled = true;'),
     ('    gMemBcmEnabled = (memBcmEn != 0);',
-     '    gMemBcmEnabled = (memBcmEn != 0);\n    gMemBcmPin = (memBcmEn >= 2u);'),
+     '    gMemBcmEnabled = (memBcmEn != 0);\n'
+     '    gMemBcmPin = (memBcmEn >= 2u);\n'
+     '    unsigned sleepRails = 1u;\n'
+     '    PE_parse_boot_argn("sleep-rails", &sleepRails, sizeof sleepRails);\n'
+     '    gSleepRailsEnabled = (sleepRails != 0u);'),
     ('extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));',
      'extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));\n'
-     'extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));'),
+     'extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
+     'extern volatile uint32_t yudi_panel_standby_stats[8] __attribute__((weak_import));'),
     ('unsigned gGoldShedMode = 1u;',
      'unsigned gGoldShedMode = 0u;'),
     ('        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;',
@@ -223,11 +228,12 @@ CF_REPLS = [
      '        if (gMemBcm.ready && armInitDone) {\n'
      '            reclaimMemBcmInFlight();\n'
      '            memTier = gMemBcm.tier;\n'
-     '            // Screen-ON: keep full Tier 2 (MC0/SH0/MM0/MM1 max) so DPU81/GPU/UFS/DSPs never hit DDR/MM starvation.\n'
-     '            // Screen-OFF (Stage 1D DISP_CC gated): after 500 ms settle, drop cleanly to Tier 0 on dedicated Active TCS 3.\n'
+     '            // Screen-ON: restore CX/MXC/MX/MMCX rails immediately + full Tier 2 (MC0/SH0/MM0/MM1 max).\n'
+     '            // Screen-OFF (Stage 1D/1E DISP_CC gated): after 1000 ms settle, drop to Tier 0 + MIN_SVS rails on TCS 3.\n'
      '            const uint32_t wantTier = (gMemBcmPin || !panelOffLoop) ? 2u : 0u;\n'
      '            if (wantTier > memTier) {\n'
      '                memDownNs = 0;\n'
+     '                if (gMemBcm.railsSleep) (void)sendSleepRails(false);\n'
      '                if (applyMemBcmTier(wantTier)) memTier = wantTier;\n'
      '            } else if (wantTier < memTier) {\n'
      '                memDownNs += ns;\n'
@@ -237,6 +243,14 @@ CF_REPLS = [
      '            } else {\n'
      '                memDownNs = 0;\n'
      '                if (gMemBcm.inFlight) reclaimMemBcmInFlight();\n'
+     '            }\n'
+     '            const bool panelAsleep = panelOffLoop && (!&yudi_panel_standby_stats || yudi_panel_standby_stats[0] == 2u);\n'
+     '            if (gSleepRailsEnabled && gMemBcm.arcCount > 0u) {\n'
+     '                if (wantTier == 0u && memTier == 0u && panelAsleep && !gMemBcm.railsSleep) {\n'
+     '                    (void)sendSleepRails(true);\n'
+     '                } else if ((!panelOffLoop || wantTier > 0u) && gMemBcm.railsSleep) {\n'
+     '                    (void)sendSleepRails(false);\n'
+     '                }\n'
      '            }\n'
      '        }'),
     # Stage 94/95 root-cause fix for NT36532E DSC FIFO underrun flash & App Store blackout:
@@ -250,6 +264,9 @@ CF_REPLS = [
      '    uint32_t pendingTier, pendingMc0, pendingSh0, pendingAcv;\n'
      '    uint32_t tier, mc0Vote, sh0Vote, acvVote, sends;',
      '    BcmInfo mc0, sh0, mm0, mm1, acv;\n'
+     '    uint32_t arcAddr[4], arcAwake[4], arcSleep[4];\n'
+     '    unsigned arcCount;\n'
+     '    bool railsSleep;\n'
      '    bool ready;\n'
      '    bool inFlight;\n'
      '    unsigned inFlightCmds;\n'
@@ -259,7 +276,7 @@ CF_REPLS = [
      '    uint32_t enabled, ready, tier, mc0Vote, sh0Vote, acvVote, mc0Unit, sh0Unit, sends;\n'
      '};',
      'struct MemBcmSnapshot {\n'
-     '    uint32_t enabled, ready, tier, mc0Vote, sh0Vote, mm0Vote, mm1Vote, acvVote, mc0Unit, sh0Unit, sends;\n'
+     '    uint32_t enabled, ready, tier, mc0Vote, sh0Vote, mm0Vote, mm1Vote, acvVote, mc0Unit, sh0Unit, sends, railsSleep;\n'
      '};'),
     ('    s.mc0Vote = gMemBcm.mc0Vote;\n'
      '    s.sh0Vote = gMemBcm.sh0Vote;\n'
@@ -268,7 +285,8 @@ CF_REPLS = [
      '    s.sh0Vote = gMemBcm.sh0Vote;\n'
      '    s.mm0Vote = gMemBcm.mm0Vote;\n'
      '    s.mm1Vote = gMemBcm.mm1Vote;\n'
-     '    s.acvVote = gMemBcm.acvVote;'),
+     '    s.acvVote = gMemBcm.acvVote;\n'
+     '    s.railsSleep = gMemBcm.railsSleep ? 1u : 0u;'),
     ('    const bool okMc0 = findCmdDbBcm(dbVa, kCmdDbSize, "MC0", gMemBcm.mc0);\n'
      '    const bool okSh0 = findCmdDbBcm(dbVa, kCmdDbSize, "SH0", gMemBcm.sh0);\n'
      '    (void)findCmdDbBcm(dbVa, kCmdDbSize, "ACV", gMemBcm.acv);\n'
@@ -286,6 +304,32 @@ CF_REPLS = [
      '    const bool okMm0 = findCmdDbBcm(dbVa, kCmdDbSize, "MM0", gMemBcm.mm0);\n'
      '    const bool okMm1 = findCmdDbBcm(dbVa, kCmdDbSize, "MM1", gMemBcm.mm1);\n'
      '    (void)findCmdDbBcm(dbVa, kCmdDbSize, "ACV", gMemBcm.acv);\n'
+     '    if (uint8_t *dbCopy = static_cast<uint8_t *>(IOMallocData(kCmdDbSize))) {\n'
+     '        for (size_t off = 0; off < kCmdDbSize; off += 4u) {\n'
+     '            const uint32_t w = mmioLe32(dbVa, off);\n'
+     '            memcpy(dbCopy + off, &w, 4u);\n'
+     '        }\n'
+     '        static const struct { const char *name; uint32_t awake; uint32_t sleep; } kArcs[4] = {\n'
+     '            {"cx.lvl",   0x180u, 0x40u},\n'
+     '            {"mxc.lvl",  0x180u, 0x40u},\n'
+     '            {"mx.lvl",   0x100u, 0x40u},\n'
+     '            {"mmcx.lvl", 0x100u, 0x40u},\n'
+     '        };\n'
+     '        gMemBcm.arcCount = 0u;\n'
+     '        for (unsigned i = 0; i < 4u; ++i) {\n'
+     '            QcomRpmhResource r = {};\n'
+     '            uint32_t aIdx = 0, sIdx = 0;\n'
+     '            if (!qcom_cmd_db_find(dbCopy, kCmdDbSize, kArcs[i].name, &r) &&\n'
+     '                !qcom_rpmh_level_index(&r, kArcs[i].awake, &aIdx) &&\n'
+     '                !qcom_rpmh_level_index(&r, kArcs[i].sleep, &sIdx)) {\n'
+     '                const unsigned idx = gMemBcm.arcCount++;\n'
+     '                gMemBcm.arcAddr[idx]  = r.address;\n'
+     '                gMemBcm.arcAwake[idx] = aIdx;\n'
+     '                gMemBcm.arcSleep[idx] = sIdx;\n'
+     '            }\n'
+     '        }\n'
+     '        IOFreeData(dbCopy, kCmdDbSize);\n'
+     '    }\n'
      '    dbMap->release();\n'
      '    if (!okMc0 && !okSh0 && !okMm0 && !okMm1) return;\n'
      '    IODeviceMemory *rscMem = IODeviceMemory::withRange(kRscBase, kRscSize);\n'
@@ -295,10 +339,10 @@ CF_REPLS = [
      '    gMemBcm.rscVa = static_cast<uintptr_t>(gMemBcm.rscMap->getVirtualAddress());\n'
      '    gMemBcm.layout = qcom_rsc_layout(rd32(gMemBcm.rscVa, 0));\n'
      '    gMemBcm.ready = true;\n'
-     '    IOLog("[YUDI-BCM] ready mc0=0x%x(vcd=%u) sh0=0x%x(vcd=%u) mm0=0x%x(vcd=%u) mm1=0x%x(vcd=%u) acv=0x%x(vcd=%u)\\n",\n'
+     '    IOLog("[YUDI-BCM] ready mc0=0x%x(vcd=%u) sh0=0x%x(vcd=%u) mm0=0x%x(vcd=%u) mm1=0x%x(vcd=%u) acv=0x%x(vcd=%u) arcs=%u\\n",\n'
      '          gMemBcm.mc0.address, gMemBcm.mc0.vcd, gMemBcm.sh0.address, gMemBcm.sh0.vcd,\n'
      '          gMemBcm.mm0.address, gMemBcm.mm0.vcd, gMemBcm.mm1.address, gMemBcm.mm1.vcd,\n'
-     '          gMemBcm.acv.address, gMemBcm.acv.vcd);'),
+     '          gMemBcm.acv.address, gMemBcm.acv.vcd, gMemBcm.arcCount);'),
     ('    gMemBcm.tier = gMemBcm.pendingTier;\n'
      '    gMemBcm.mc0Vote = gMemBcm.pendingMc0;\n'
      '    gMemBcm.sh0Vote = gMemBcm.pendingSh0;\n'
@@ -456,14 +500,60 @@ CF_REPLS = [
      '    gMemBcm.acvVote = acvVote;\n'
      '    ++gMemBcm.sends;\n'
      '    return true;'),
+    ('bool applyMemBcmTier(uint32_t tier) {',
+     'bool sendSleepRails(bool sleep) {\n'
+     '    if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.arcCount) return false;\n'
+     '    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return false;\n'
+     '    AppsSmmuLock tcsOwner;\n'
+     '    if (!tcsOwner.acquire()) return false;\n'
+     '    const uint32_t tcsBit = 1u << kRscSharedTcs;\n'
+     '    const uint32_t tcsBase = gMemBcm.layout.tcs_stride * kRscSharedTcs;\n'
+     '    wr32(gMemBcm.rscVa, kRscTcsOffset + 0u, rd32(gMemBcm.rscVa, kRscTcsOffset + 0u) & ~tcsBit);\n'
+     '    wr32(gMemBcm.rscVa, kRscTcsOffset + tcsBase + gMemBcm.layout.control,\n'
+     '         rd32(gMemBcm.rscVa, kRscTcsOffset + tcsBase + gMemBcm.layout.control) & ~((1u << 24) | (1u << 16)));\n'
+     '    wr32(gMemBcm.rscVa, kRscTcsOffset + tcsBase + gMemBcm.layout.cmd_enable, 0u);\n'
+     '    wr32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_clear, tcsBit);\n'
+     '    for (unsigned w = 0; w < 20 && (rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit); ++w) IOSleep(1);\n'
+     '    if ((rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit) ||\n'
+     '        !(rd32(gMemBcm.rscVa, kRscTcsOffset + tcsBase + gMemBcm.layout.status) & 1u)) return false;\n'
+     '    uint32_t vals[4] = {};\n'
+     '    for (unsigned i = 0; i < gMemBcm.arcCount; ++i) vals[i] = sleep ? gMemBcm.arcSleep[i] : gMemBcm.arcAwake[i];\n'
+     '    QcomRpmhWrite writes[24];\n'
+     '    const unsigned n = qcom_rpmh_active_request(&gMemBcm.layout, kRscSharedTcs, gMemBcm.arcAddr, vals, gMemBcm.arcCount, writes, 24);\n'
+     '    if (!n) return false;\n'
+     '    for (unsigned i = 0; i < n; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);\n'
+     '    (void)rd32(gMemBcm.rscVa, kRscTcsOffset + tcsBase + gMemBcm.layout.control);\n'
+     '    const uint32_t cmdStatusOff = gMemBcm.layout.cmd_data + 4u;\n'
+     '    bool progressed = false, done = false;\n'
+     '    for (unsigned w = 0; w < 1040 && !done; ++w) {\n'
+     '        const bool irqHit = (rd32(gMemBcm.rscVa, kRscTcsOffset + gMemBcm.layout.irq_status) & tcsBit) != 0;\n'
+     '        const bool idle = (rd32(gMemBcm.rscVa, kRscTcsOffset + tcsBase + gMemBcm.layout.status) & 1u) != 0;\n'
+     '        bool allCompl = true;\n'
+     '        for (unsigned c = 0; c < gMemBcm.arcCount; ++c) {\n'
+     '            const uint32_t cmdBase = tcsBase + gMemBcm.layout.cmd_stride * c;\n'
+     '            if ((rd32(gMemBcm.rscVa, kRscTcsOffset + cmdBase + cmdStatusOff) & 0x10100u) != 0x10100u) { allCompl = false; break; }\n'
+     '        }\n'
+     '        if (!idle || !allCompl) progressed = true;\n'
+     '        if (idle && (irqHit || (progressed && allCompl))) { done = true; break; }\n'
+     '        if (w < 1000) IODelay(10); else IOSleep(1);\n'
+     '    }\n'
+     '    if (!done) return false;\n'
+     '    QcomRpmhWrite fin[16];\n'
+     '    const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, fin, 16);\n'
+     '    for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + fin[i].offset, fin[i].value);\n'
+     '    gMemBcm.railsSleep = sleep;\n'
+     '    ++gMemBcm.sends;\n'
+     '    return true;\n'
+     '}\n'
+     'bool applyMemBcmTier(uint32_t tier) {'),
     ('    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,\n'
      '        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u\\n",\n'
      '        s.memBcm.enabled, s.memBcm.ready, s.memBcm.tier, s.memBcm.mc0Vote, s.memBcm.sh0Vote, s.memBcm.acvVote,\n'
      '        s.memBcm.mc0Unit, s.memBcm.sh0Unit, s.memBcm.sends);',
      '    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,\n'
-     '        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u mm0_vote=%u mm1_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u\\n",\n'
+     '        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u mm0_vote=%u mm1_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u rails_sleep=%u\\n",\n'
      '        s.memBcm.enabled, s.memBcm.ready, s.memBcm.tier, s.memBcm.mc0Vote, s.memBcm.sh0Vote, s.memBcm.mm0Vote, s.memBcm.mm1Vote, s.memBcm.acvVote,\n'
-     '        s.memBcm.mc0Unit, s.memBcm.sh0Unit, s.memBcm.sends);'),
+     '        s.memBcm.mc0Unit, s.memBcm.sh0Unit, s.memBcm.sends, s.memBcm.railsSleep);'),
 ]
 
 TH_HREPLS = [

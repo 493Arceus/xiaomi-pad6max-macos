@@ -99,6 +99,17 @@ static bool                gCdspAutoChecked = false;
 static unsigned            gCdspAutoMode = 0;
 static uint64_t            gCdspAutoBaseNs = 0;
 static bool                gCdspServiceStarted = false;
+static uint64_t            gCdspReadyNs = 0;
+static bool                gCdspProxyUnvoted = false;
+static uint32_t            gCdspNspAddr = 0;
+static uint32_t            gCdspCo0Addr = 0;
+static uint32_t            gCdspCe0Addr = 0;
+static uint32_t            gCdspCxAddr = 0;
+static uint32_t            gCdspMxcAddr = 0;
+static uint32_t            gCdspCxMinLvl = 0;
+static uint32_t            gCdspMxcMinLvl = 0;
+static bool                gCdspCxMinOk = false;
+static bool                gCdspMxcMinOk = false;
 
 static QcomSmemPartition   gCdspPart = {};
 static QcomSmp2p           gCdspP2p = {};
@@ -702,6 +713,50 @@ static int cdspSetLoadState(bool on) {
     return 0;
 }
 
+static int cdspSendTcs4(uint32_t addr, uint32_t val) {
+    bool locked = false;
+    for (unsigned w = 0; w < 200 && !locked; ++w) {
+        if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) { locked = true; break; }
+        if (sm8550_apps_smmu_lock()) { locked = true; break; }
+        IOSleep(1);
+    }
+    if (!locked) return -16;
+    const uint32_t b = kRscTcs + 4u * 0x2a0u;
+    int r = 0;
+    if (!rd(gRsc, b + 0x18u)) {
+        r = -19;
+    } else {
+        wr(gRsc, kRscTcs + 0u, rd(gRsc, kRscTcs + 0u) & ~(1u << 4));
+        wr(gRsc, b + 0x14u, rd(gRsc, b + 0x14u) & ~((1u << 24) | (1u << 16)));
+        wr(gRsc, b + 0x1cu, 0u);
+        wr(gRsc, kRscTcs + 8u, 1u << 4);
+        for (unsigned w = 0; w < 20 && (rd(gRsc, kRscTcs + 4u) & (1u << 4)); ++w) IOSleep(1);
+        wr(gRsc, b + 0x30u, 0x10108u);
+        wr(gRsc, b + 0x34u, addr);
+        wr(gRsc, b + 0x38u, val);
+        wr(gRsc, b + 0x10u, 1u);
+        wr(gRsc, b + 0x1cu, 1u);
+        wr(gRsc, b + 0x14u, 1u << 16);
+        wr(gRsc, b + 0x14u, (1u << 16) | (1u << 24));
+        bool progressed = false, done = false;
+        for (unsigned w = 0; w < 10000; ++w) {
+            const uint32_t st = rd(gRsc, b + 0x3cu), idle = rd(gRsc, b + 0x18u);
+            if ((st & 0x10100u) != 0x10100u || !idle) progressed = true;
+            if ((st & 0x10100u) == 0x10100u && idle && (progressed || (rd(gRsc, kRscTcs + 4u) & (1u << 4)))) {
+                done = true;
+                break;
+            }
+            IODelay(10);
+        }
+        wr(gRsc, b + 0x1cu, 0u);
+        wr(gRsc, kRscTcs + 8u, 1u << 4);
+        wr(gRsc, b + 0x14u, rd(gRsc, b + 0x14u) & ~(1u << 24));
+        if (!done) r = -60;
+    }
+    if (sm8550_apps_smmu_unlock) sm8550_apps_smmu_unlock();
+    return r;
+}
+
 static int cdspVoteRails() {
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
     if (!db) return -12;
@@ -717,57 +772,18 @@ static int cdspVoteRails() {
         if (hasCx && hasMxc &&
             !qcom_rpmh_level_index(&cx, 0x180u, &lcx) &&
             !qcom_rpmh_level_index(&mxc, 0x180u, &lmxc)) {
-            /* Vote xo + cx + mxc (+ optional nsp) on Active TCS 4 under sm8550_apps_smmu_lock */
-            auto sendTcs4 = [](uint32_t addr, uint32_t val) -> int {
-                bool locked = false;
-                for (unsigned w = 0; w < 200 && !locked; ++w) {
-                    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) { locked = true; break; }
-                    if (sm8550_apps_smmu_lock()) { locked = true; break; }
-                    IOSleep(1);
-                }
-                if (!locked) return -16;
-                const uint32_t b = kRscTcs + 4u * 0x2a0u;
-                int r = 0;
-                if (!rd(gRsc, b + 0x18u)) {
-                    r = -19;
-                } else {
-                    wr(gRsc, kRscTcs + 0u, rd(gRsc, kRscTcs + 0u) & ~(1u << 4));
-                    wr(gRsc, b + 0x14u, rd(gRsc, b + 0x14u) & ~((1u << 24) | (1u << 16)));
-                    wr(gRsc, b + 0x1cu, 0u);
-                    wr(gRsc, kRscTcs + 8u, 1u << 4);
-                    for (unsigned w = 0; w < 20 && (rd(gRsc, kRscTcs + 4u) & (1u << 4)); ++w) IOSleep(1);
-                    wr(gRsc, b + 0x30u, 0x10108u);
-                    wr(gRsc, b + 0x34u, addr);
-                    wr(gRsc, b + 0x38u, val);
-                    wr(gRsc, b + 0x10u, 1u);
-                    wr(gRsc, b + 0x1cu, 1u);
-                    wr(gRsc, b + 0x14u, 1u << 16);
-                    wr(gRsc, b + 0x14u, (1u << 16) | (1u << 24));
-                    bool progressed = false, done = false;
-                    for (unsigned w = 0; w < 10000; ++w) {
-                        const uint32_t st = rd(gRsc, b + 0x3cu), idle = rd(gRsc, b + 0x18u);
-                        if ((st & 0x10100u) != 0x10100u || !idle) progressed = true;
-                        if ((st & 0x10100u) == 0x10100u && idle && (progressed || (rd(gRsc, kRscTcs + 4u) & (1u << 4)))) {
-                            done = true;
-                            break;
-                        }
-                        IODelay(10);
-                    }
-                    wr(gRsc, b + 0x1cu, 0u);
-                    wr(gRsc, kRscTcs + 8u, 1u << 4);
-                    wr(gRsc, b + 0x14u, rd(gRsc, b + 0x14u) & ~(1u << 24));
-                    if (!done) r = -60;
-                }
-                if (sm8550_apps_smmu_unlock) sm8550_apps_smmu_unlock();
-                return r;
-            };
+            gCdspCxAddr = cx.address;
+            gCdspMxcAddr = mxc.address;
+            gCdspCxMinOk = !qcom_rpmh_level_index(&cx, 0x40u, &gCdspCxMinLvl);
+            gCdspMxcMinOk = !qcom_rpmh_level_index(&mxc, 0x40u, &gCdspMxcMinLvl);
             if (hasXo && !qcom_rpmh_level_index(&xo, 0x3u, &lxo)) {
-                (void)sendTcs4(xo.address, lxo);
+                (void)cdspSendTcs4(xo.address, lxo);
             }
-            rc = sendTcs4(cx.address, lcx);
-            if (!rc) rc = sendTcs4(mxc.address, lmxc);
+            rc = cdspSendTcs4(cx.address, lcx);
+            if (!rc) rc = cdspSendTcs4(mxc.address, lmxc);
             if (!rc && hasNsp && !qcom_rpmh_level_index(&nsp, 0x180u, &lnsp)) {
-                (void)sendTcs4(nsp.address, lnsp);
+                gCdspNspAddr = nsp.address;
+                (void)cdspSendTcs4(nsp.address, lnsp);
             }
             /* Vote waipio-nsp_noc ("CO0", rproc_ddr) + aggre2_noc ("CE0", crypto_ddr) BCMs
              * per capep.dts remoteproc-cdsp interconnects = "rproc_ddr", "crypto_ddr" so
@@ -787,8 +803,10 @@ static int cdspVoteRails() {
                         if (strncmp(reinterpret_cast<const char *>(e), bcmName, 8) != 0) continue;
                         const uint32_t addr = u32(e + 16);
                         if (!addr) return -2;
+                        if (strcmp(bcmName, "CO0") == 0) gCdspCo0Addr = addr;
+                        else if (strcmp(bcmName, "CE0") == 0) gCdspCe0Addr = addr;
                         const uint32_t word = (1u << 30) | (1u << 29) | ((xy & 0x3fffu) << 14) | (xy & 0x3fffu);
-                        const int br = sendTcs4(addr, word);
+                        const int br = cdspSendTcs4(addr, word);
                         IOLog("[YUDI-CDSP] bcm %s addr=0x%x word=0x%x rc=%d\n", bcmName, addr, word, br);
                         return br;
                     }
@@ -797,11 +815,31 @@ static int cdspVoteRails() {
             };
             (void)voteBcm("CO0", 0x2000u);
             (void)voteBcm("CE0", 0x1000u);
-            IOLog("[YUDI-CDSP] rails rc=%d cx=0x%x(%u) mxc=0x%x(%u)\n", rc, cx.address, lcx, mxc.address, lmxc);
+            IOLog("[YUDI-CDSP] rails rc=%d cx=0x%x(%u) mxc=0x%x(%u) nsp=0x%x\n",
+                  rc, cx.address, lcx, mxc.address, lmxc, gCdspNspAddr);
         }
     }
     IOFreeData(db, kCmdDbSize);
     return rc;
+}
+
+static void cdspProxyUnvote() {
+    if (gCdspProxyUnvoted) return;
+    gCdspProxyUnvoted = true;
+    int rn = 0, rco = 0, rce = 0;
+    /* Mainline Linux qcom_q6v5_pas.c proxy_unvote: CDSP owns its own RPMh DRV once ready.
+     * Release nsp.lvl (0), CO0 (rproc_ddr BCM zero-vote 0x40000000), and CE0 (crypto_ddr BCM zero-vote). */
+    if (gCdspNspAddr) rn  = cdspSendTcs4(gCdspNspAddr, 0u);
+    if (gCdspCo0Addr) rco = cdspSendTcs4(gCdspCo0Addr, 0x40000000u);
+    if (gCdspCe0Addr) rce = cdspSendTcs4(gCdspCe0Addr, 0x40000000u);
+    const bool panelOff = (&native_legacy_panel_off &&
+        __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+    if (panelOff) {
+        if (gCdspCxAddr && gCdspCxMinOk) (void)cdspSendTcs4(gCdspCxAddr, gCdspCxMinLvl);
+        if (gCdspMxcAddr && gCdspMxcMinOk) (void)cdspSendTcs4(gCdspMxcAddr, gCdspMxcMinLvl);
+    }
+    IOLog("[YUDI-CDSP] proxy unvote done (nsp_rc=%d co0_rc=%d ce0_rc=%d panel_off=%u)\n",
+          rn, rco, rce, panelOff ? 1u : 0u);
 }
 
 static void cdspBringUp() {
@@ -1017,6 +1055,7 @@ static void cdspBringUp() {
     gCdspFrpcCh = qcom_glink_channel(&gCdspGlink, "fastrpcglink-apps-dsp", 256u, 4u,
                                      gCdspFrpcRxBuf, &kFrpcGlue, nullptr, 1);
     gCdspGlinkStarted = true;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &gCdspReadyNs);
     cdspServiceGlink();
     cdspNote("booted: ", "Hexagon v69 CDSP GLink up");
     IOLog("[YUDI-CDSP] Hexagon v69 CDSP READY in %d ms! slave=0x%x cb1=%d cb2=%d\n",
@@ -1056,6 +1095,13 @@ static void yudi_cdsp_tick() {
     if (gCdspBooted && native_cdsp_stats[0] >= 7) {
         cdspServiceSmp2p();
         cdspServiceGlink();
+        if (!gCdspProxyUnvoted && gCdspReadyNs) {
+            uint64_t nowNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+            if ((gCdspSlave & kHandover) || (nowNs - gCdspReadyNs) >= 5000000000ULL) {
+                cdspProxyUnvote();
+            }
+        }
     }
 }
 

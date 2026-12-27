@@ -63,6 +63,8 @@ static bool gSlpiAutoChecked = false;
 static unsigned gSlpiAutoMode = 0;
 static uint64_t gSlpiAutoBaseNs = 0;
 static uint64_t gSlpiAutoLastProbeNs = 0;
+static uint64_t gSlpiReadyNs = 0;
+static bool gSlpiProxyUnvoted = false;
 static uint64_t gSlpiLastPubNs = 0;
 static int32_t gSlpiPubCache[8] = {-999, -1, -1, 0, 0, 0, -999, -1};
 struct SlpiTxSlot { uint32_t len; uint8_t data[512]; };
@@ -747,6 +749,7 @@ static void slpiBringUp() {
     gSlpiIpcrtr = qcom_glink_channel(&gSlpiGlink, "IPCRTR", 0x4400u, 4u, gSlpiRxBuf, &kGlue, nullptr, 1);
     slpiFrpcInitAndAttach();
     gSlpiGlinkStarted = true;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &gSlpiReadyNs);
     slpiServiceGlink();
     IOLog("[YUDI-SLPI] READY in %d ms! slave=0x%x glink_ver=%d\n",
           native_slpi_stats[5], gSlpiSlave, gSlpiGlink.version_agreed);
@@ -785,6 +788,15 @@ static void yudi_slpi_tick() {
         slpiFlushQrtrTx();
         slpiFrpcTick();
         slpiPublishRegistry();
+        if (!gSlpiProxyUnvoted && gSlpiReadyNs) {
+            uint64_t nowNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+            if ((gSlpiSlave & kHandover) || (nowNs - gSlpiReadyNs) >= 5000000000ULL) {
+                gSlpiProxyUnvoted = true;
+                const int rc = vote(0, 0);
+                IOLog("[YUDI-SLPI] LPASS proxy unvote (lcx=0 lmx=0) rc=%d\n", rc);
+            }
+        }
     }
 }
 

@@ -37,12 +37,13 @@ ADSP_REPLS = [
      '    native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | lmx << 8 | (done ? 0 : 1u << 15));\n'
      '    return 0;\n'
      '}',
+     'static bool gLcxDedicated = false, gLmxDedicated = false;\n'
      'int vote(uint32_t lcx, uint32_t lmx) {\n'
      '    // SM8475 (yudi): TCS 0..2 are WAKE TCSs; TCS 3..4 are ACTIVE TCSs.\n'
      '    // Exact PongPlatformResources rawVote sequence on Active TCS 4 (one rail at a time,\n'
      '    // waiting for cmd_status 0x10100 + idle + progressed under sm8550_apps_smmu_lock).\n'
-     '    // Never send handover zero vote into shared cx/mx rails.\n'
-     '    if (!lcx && !lmx) return 0;\n'
+     '    // Allow handover zero vote ONLY when dedicated lcx.lvl + lmx.lvl resolved (never shared cx/mx).\n'
+     '    if (!lcx && !lmx && (!gLcxDedicated || !gLmxDedicated)) return 0;\n'
      '    gTcs = 4;\n'
      '    gRscIrqBits = 1u << gTcs;\n'
      '    auto rawVote = [](uint32_t addr, uint32_t value) -> int {\n'
@@ -187,9 +188,10 @@ ADSP_REPLS = [
      '        fail(StFirmware, -114); release(dtb); release(adsp); return false;\n'
      '    }'),
     ('    if (!db || !readCmdDb(db) || qcom_cmd_db_find(db, kCmdDbSize, "lcx.lvl", &gLcx) || qcom_cmd_db_find(db, kCmdDbSize, "lmx.lvl", &gLmx) ||',
+     '    gLcxDedicated = false; gLmxDedicated = false;\n'
      '    if (!db || !readCmdDb(db) ||\n'
-     '        (qcom_cmd_db_find(db, kCmdDbSize, "lcx.lvl", &gLcx) && qcom_cmd_db_find(db, kCmdDbSize, "cx.lvl", &gLcx)) ||\n'
-     '        (qcom_cmd_db_find(db, kCmdDbSize, "lmx.lvl", &gLmx) && qcom_cmd_db_find(db, kCmdDbSize, "mx.lvl", &gLmx)) ||'),
+     '        (!(gLcxDedicated = !qcom_cmd_db_find(db, kCmdDbSize, "lcx.lvl", &gLcx)) && qcom_cmd_db_find(db, kCmdDbSize, "cx.lvl", &gLcx)) ||\n'
+     '        (!(gLmxDedicated = !qcom_cmd_db_find(db, kCmdDbSize, "lmx.lvl", &gLmx)) && qcom_cmd_db_find(db, kCmdDbSize, "mx.lvl", &gLmx)) ||'),
     ('    // The DSP\'s devicetree image first, as its own authenticated image, then the DSP image.\n'
      '    if ((rc = authenticateHeader(dtb, kPasDtb, kDtbBase)) || (rc = loadSegments(dtb, kDtbBase, kDtbSize)) ||\n'
      '        (rc = scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasDtb, 0, 0)) ? 0 : -3)) {\n'
