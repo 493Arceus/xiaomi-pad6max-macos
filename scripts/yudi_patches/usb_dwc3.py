@@ -593,6 +593,11 @@ DWC_REPLS = [
      '    }\n'
      '}'),
     ('#include <kern/thread.h>\n', '#include <kern/thread.h>\n#include <kern/task.h>\n#include <kern/debug.h>\n#include <pexpert/pexpert.h>\n'),
+    # SharkyWoA UCSI 1.2/2.0 parity (QcomDwc3 @ 7c13943): do not report cable status until UCSI PPM init finishes.
+    ('extern "C" bool qcom_ucsi_connection(uint32_t *generation, uint32_t *status) {\n'
+     '    if (!gUcsi.status_valid || gUcsi.state == kUcsiFailed) return false;',
+     'extern "C" bool qcom_ucsi_connection(uint32_t *generation, uint32_t *status) {\n'
+     '    if (!gUcsi.status_valid || !gUcsi.ready || gUcsi.state == kUcsiFailed) return false;'),
     # yudi maps no TCSR window (the SM8550 TCSR writes were dropped from clocksAndResets), so drop the now-unused Region.
     ('Region gGcc, gScratch, gPhy, gTcsrMap;',
      'Region gGcc, gScratch, gPhy;'),

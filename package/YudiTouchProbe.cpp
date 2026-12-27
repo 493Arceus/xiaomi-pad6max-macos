@@ -23,6 +23,7 @@ extern const uint8_t native_touch_firmware[];
 extern const uint32_t native_touch_firmware_size;
 extern int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 
 char native_touch_rows[4][120];
 char native_touch_trace[8][120];
@@ -196,7 +197,7 @@ uint32_t gSpanX = 28800, gSpanY = 18000; // yudi NT36532 FW reports 28800 x 1800
 uint32_t gRot = 1;                        // 1: landscape X=sy (0..28799), Y=17999-sx (0..17999)
 int32_t gOffX = 0, gOffY = 0;             // optional pixel offsets (touch-x-off / touch-y-off)
 uint32_t gScaleX = 1000, gScaleY = 1000;  // optional per-mille scales (touch-x-scale / touch-y-scale)
-uint32_t gPollMs = 4, gIdleMs = 8;        // 250 Hz active (above 120 Hz vsync, lift-debounced), 125 Hz idle
+uint32_t gPollMs = 4, gIdleMs = 20;       // 250 Hz active (above 120 Hz vsync), 50 Hz idle (snaps to 4 ms on first touch)
 uint8_t gFwInfo[16];
 uint8_t *gTxBuf, *gRxBuf;
 
@@ -754,7 +755,7 @@ void touchThread(void *, wait_result_t) {
     if (gScaleX < 500u || gScaleX > 1500u) gScaleX = 1000u;
     if (gScaleY < 500u || gScaleY > 1500u) gScaleY = 1000u;
     if (gPollMs < 2u || gPollMs > 20u) gPollMs = 4u;
-    if (gIdleMs < gPollMs || gIdleMs > 50u) gIdleMs = 8u;
+    if (gIdleMs < gPollMs || gIdleMs > 50u) gIdleMs = 20u;
 
     gTxBuf = static_cast<uint8_t *>(IOMallocData(kNvtChunk + 8));
     gRxBuf = static_cast<uint8_t *>(IOMallocData(kNvtChunk + 8));
@@ -821,6 +822,12 @@ void touchThread(void *, wait_result_t) {
             deadStreak = 0;
             healthTicks = 0;
             idleLoops = 0;
+            continue;
+        }
+        if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) {
+            if (prevDown) { publishFingers(0, nullptr, nullptr, nullptr); prevDown = false; lastPubCount = 0; }
+            idleLoops = 300u;
+            IOSleep(200);
             continue;
         }
         if (irqArmed) {

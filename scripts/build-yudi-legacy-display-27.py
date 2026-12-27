@@ -1189,6 +1189,9 @@ xhci_header += f'}};\nstatic_assert(sizeof(AppleUSBXHCI)=={xhci_abi["instance_si
 (USB_OUT / 'OriginalUsbXhciABI.h').write_text(xhci_header)
 
 # Patch QcomDwc3.cpp for SM8475 (yudi): cmd-db 0x80860000, SID 0x00, TCS 4, SM8475 rails/GCC/NXP repeater@4f/eUSB2 PHY/safe SMMU bank
+# Overlay upgraded SharkyWoA-aligned QcomUcsi.h (7c13943) into USB_OUT (searched before USB_SRC) for reliable MiPPS DR_Swap.
+if (KITS / 'QcomUcsi.h').is_file():
+    shutil.copy2(KITS / 'QcomUcsi.h', USB_OUT / 'QcomUcsi.h')
 dwc_src = USB_OUT / 'QcomDwc3.cpp'
 dwc_txt = (USB_SRC / 'QcomDwc3.cpp').read_text()
 dwc_txt = apply_replacements(dwc_txt, DWC_REPLS, 'QcomDwc3.cpp')

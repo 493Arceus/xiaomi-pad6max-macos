@@ -81,7 +81,9 @@ class TestWave4Turbo(unittest.TestCase):
         self.assertIn("kDmaCacheMax = 512u;", plat)
         self.assertIn("devctlOff = gWifi.pcieCap + 8u;", plat)
         self.assertIn("burst < 1023u", plat)
-        self.assertIn("warm ? 10u : 1000u", plat)
+        self.assertIn("waitUs = 10u;", plat)
+        self.assertIn("waitUs = 50000u;", plat)
+        self.assertIn("nw_wifi_set_ps", plat)
         self.assertIn("gWifi.arena->map(kIOMapAnywhere | kIOMapWriteCombineCache)", plat)
 
         stage = (ROOT / "scripts" / "stage_yudi_device.py").read_text(encoding="utf-8")

@@ -43,6 +43,7 @@ void sm8550_apps_smmu_unlock(void) __attribute__((weak_import));
 int boot_reset_probe(char *, unsigned) __attribute__((weak_import));
 int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
 int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 int reboot_kernel(int, char *) __attribute__((weak_import));
 size_t sheng_cpufreq_snapshot_text(char *, size_t) __attribute__((weak_import));
 extern uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
@@ -1993,6 +1994,7 @@ extern "C" void yudi_usb_cdc_run(void) {
         return;
     }
     if (yudi_panel_esd_start) yudi_panel_esd_start();
+    unsigned idleSpins = 0;
     while (!gFailed) {
         unsigned burst = 0;
         while (!gFailed && burst < 32u) {
@@ -2002,7 +2004,22 @@ extern "C" void yudi_usb_cdc_run(void) {
             if (!a && !b && !c) break;
             ++burst;
         }
-        IOSleep((gConfigured && (gDtr[0] || gDtr[1])) ? 1u : 5u);
+        const bool activeDtr = gConfigured && (gDtr[0] || gDtr[1]);
+        if (burst > 0u || activeDtr) {
+            idleSpins = 0;
+            IOSleep(1u);
+        } else {
+            if (idleSpins < 200u) ++idleSpins;
+            const bool panelOff = (&native_legacy_panel_off &&
+                                   __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+            unsigned sleepMs = 5u;
+            if (idleSpins >= 200u) {
+                if (panelOff) sleepMs = 250u;
+                else if (!gConfigured) sleepMs = 100u;
+                else sleepMs = 25u;
+            }
+            IOSleep(sleepMs);
+        }
     }
     gCore.w(kDctl, gCore.r(kDctl) & ~kDctlRunStop);
     sshClose(false);

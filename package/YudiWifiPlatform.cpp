@@ -57,9 +57,11 @@ unsigned int pmap_cache_attributes(ppnum_t);
 kern_return_t clear_wait(thread_t, wait_result_t);
 int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 int yudi_modem_read_file(const char *relpath, uint8_t **data, size_t *size) __attribute__((weak_import));
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 void sheng_fp_wifi_mac(uint64_t chip, uint8_t out[6]);
 #if defined(YUDI_WIFI_ATH11K_LINKED) && YUDI_WIFI_ATH11K_LINKED
 int nw_wifi_firmware_error(void);
+void nw_wifi_set_ps(int enable) __attribute__((weak_import));
 void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 void sheng_wifi_net_start(const uint8_t mac[6]);
 #endif
@@ -1099,6 +1101,11 @@ void wifiWorker(void *arg, wait_result_t) {
 
     gWifi.initDeadline = nowMs() + 90000ULL;
     native_yudi_wifi_stats[0] = 60;
+    {
+        unsigned wifiPs = 1u;
+        (void)PE_parse_boot_argn("wifi-ps", &wifiPs, sizeof wifiPs);
+        if (&nw_wifi_set_ps) nw_wifi_set_ps(wifiPs != 0u ? 1 : 0);
+    }
     int r = nw_wifi_start(&platform, &board);
     if (r) {
         native_yudi_wifi_stats[9] = r;
@@ -1200,8 +1207,24 @@ void wifiWorker(void *arg, wait_result_t) {
         }
         burst = 0;
         if (!msiNow) {
-            const bool warm = lastTrafficMs && (nowMs() - lastTrafficMs) < 50ULL;
-            waitWorker(irqLive ? (active ? 100u : 25000u) : (warm ? 10u : 1000u));
+            const uint64_t idleMs = lastTrafficMs ? (nowMs() - lastTrafficMs) : 10000ULL;
+            const bool panelOff = (&native_legacy_panel_off &&
+                                   __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+            uint32_t waitUs;
+            if (irqLive) {
+                waitUs = active ? 100u : (panelOff ? 500000u : 200000u);
+            } else if (idleMs < 50ULL) {
+                waitUs = 10u;
+            } else if (idleMs < 500ULL) {
+                waitUs = 1000u;
+            } else if (panelOff && idleMs >= 1000ULL) {
+                waitUs = 50000u;
+            } else if (idleMs < 3000ULL) {
+                waitUs = 5000u;
+            } else {
+                waitUs = 15000u;
+            }
+            waitWorker(waitUs);
         }
     }
 #else

@@ -1132,6 +1132,12 @@ def stage_device(
         "LaunchdJobLists.h",
         "ShengVirtualUvc.cpp",
         "ShengUvcProto.h",
+        "QcomUcsi.h",
+        "ShengBattmgr.h",
+        "ShengBattmgr.c",
+        "ShengChargeAuth.h",
+        "ShengChargeAuth.c",
+        "ShengChargeThermal.h",
     ):
         shutil.copy2(pkg_src / extra, yudi_dev / "package" / extra)
 

@@ -480,6 +480,42 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     )
     assert addba_anchor in sta, 'nw_sta.c missing deauth/disassoc anchor for ADDBA'
     sta = sta.replace(addba_anchor, addba_handler + addba_anchor, 1)
+
+    # Stage 133: WCN6855 hardware 802.11 Dynamic Power Save (200 ms inactivity -> DTIM radio sleep;
+    # wakes in <1 ms on TX/RX, zero throughput penalty, saves ~0.4-0.6 W idle; opt-out via wifi-ps=0).
+    ps_ctrl = (
+        'static int g_yudi_wifi_ps = 1;\n'
+        'void nw_wifi_set_ps(int enable) {\n'
+        '  g_yudi_wifi_ps = enable ? 1 : 0;\n'
+        '  if (C.state == NW_STA_UP && g_hw && g_vif) {\n'
+        '    g_hw->conf.dynamic_ps_timeout = 200;\n'
+        '    g_vif->cfg.ps = g_yudi_wifi_ps != 0;\n'
+        '    yudi_vif_cfg_changed(g_hw, g_vif, BSS_CHANGED_PS);\n'
+        '  }\n'
+        '}\n'
+    )
+    finish_old = '  lx_log(6, "wifi: connected"); connect_done(NW_RES_OK); }'
+    finish_new = (
+        '  if (g_yudi_wifi_ps && g_hw && g_vif) {\n'
+        '    g_hw->conf.dynamic_ps_timeout = 200;\n'
+        '    g_vif->cfg.ps = true;\n'
+        '    yudi_vif_cfg_changed(g_hw, g_vif, BSS_CHANGED_PS);\n'
+        '    lx_log(6, "wifi: 802.11 dynamic PS enabled (200 ms)");\n'
+        '  }\n'
+        '  lx_log(6, "wifi: connected"); connect_done(NW_RES_OK); }'
+    )
+    assert finish_old in sta, 'nw_sta.c missing finish_authorized anchor for 802.11 PS'
+    sta = sta.replace('static void finish_authorized(void) {', ps_ctrl + 'static void finish_authorized(void) {', 1)
+    sta = sta.replace(finish_old, finish_new, 1)
+
+    teardown_ps_old = 'if (g_vif->cfg.assoc) { g_vif->cfg.assoc = false; g_vif->cfg.aid = 0; yudi_vif_cfg_changed(g_hw, g_vif, BSS_CHANGED_ASSOC); }'
+    teardown_ps_new = (
+        'if (g_vif->cfg.ps) { g_vif->cfg.ps = false; yudi_vif_cfg_changed(g_hw, g_vif, BSS_CHANGED_PS); }\n'
+        '    if (g_vif->cfg.assoc) { g_vif->cfg.assoc = false; g_vif->cfg.aid = 0; yudi_vif_cfg_changed(g_hw, g_vif, BSS_CHANGED_ASSOC); }'
+    )
+    assert teardown_ps_old in sta, 'nw_sta.c missing teardown assoc anchor for 802.11 PS'
+    sta = sta.replace(teardown_ps_old, teardown_ps_new, 1)
+
     (out / 'nw_sta_yudi.c').write_text(sta)
 
     # Boost lx_rt.c per-pump timer/hrtimer/work budgets (64 -> 256) so heavy RX/TX NAPI + CE

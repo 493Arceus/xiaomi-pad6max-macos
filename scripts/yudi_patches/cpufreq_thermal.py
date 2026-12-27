@@ -15,8 +15,6 @@ CF_REPLS = [
      'bool gMemBcmEnabled = false;\nbool gMemBcmPin = false;'),
     ('    gMemBcmEnabled = (memBcmEn != 0);',
      '    gMemBcmEnabled = (memBcmEn != 0);\n    gMemBcmPin = (memBcmEn >= 2u);'),
-    ('            if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;',
-     '            if (gMemBcmPin || framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;'),
     ('extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));',
      'extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));\n'
      'extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));'),
@@ -44,8 +42,8 @@ CF_REPLS = [
     ('    // Drop the levels under the floor, keeping at least the highest.\n'
      '    unsigned first = 0;\n'
      '    while (first + 1 < l.count && l.khz[first] < gFloorKHz) ++first;',
-     '    // Drop the levels under the floor (E-floor for d0, P-floor for d1/d2), keeping at least the highest.\n'
-     '    const uint32_t domFloor = (d == 0) ? gEFloorKHz : gFloorKHz;\n'
+     '    // Keep 307.2 MHz in d0 LUT so panel_off can drop to true hw min while screen-on enforces gEFloorKHz.\n'
+     '    const uint32_t domFloor = (d == 0) ? 307200u : gFloorKHz;\n'
      '    unsigned first = 0;\n'
      '    while (first + 1 < l.count && l.khz[first] < domFloor) ++first;'),
     ('    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;',
@@ -78,17 +76,73 @@ CF_REPLS = [
     # while touch/HID boost still hits 2.02 / 2.75 / 3.19 GHz in a single 8-16 ms window).
     ('            if (busy[d] < 750) {',
      '            if (busy[d] < 550) {'),
+    ('    bool fastPoll = false;',
+     '    bool fastPoll = false;\n'
+     '    bool quietPoll = false;\n'
+     '    bool lastMemPanelOff = false;'),
+    ('    for (;;) {\n'
+     '        IOSleep(fastPoll ? 8 : 16);',
+     '    for (;;) {\n'
+     '        const bool panelOffLoop = (&native_legacy_panel_off &&\n'
+     '            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n'
+     '        IOSleep(panelOffLoop ? 100 : (fastPoll ? 8 : (quietPoll ? 32 : 16)));'),
     ('            } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {\n'
      '                // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.\n'
      '                while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;\n'
      '            }',
      '            } else {\n'
      '                if (boost) want = nonTurboMax;\n'
-     '                else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {\n'
-     '                    // Keep CPU0-3 (A510/E, which services default GIC SPIs) above floor to avoid spinlock timeouts.\n'
+     '                else if (!panelOffLoop && gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {\n'
+     '                    // Keep CPU0-3 (A510/E) above floor while display is ON; allow true 307 MHz lut[0] when panel_off.\n'
      '                    while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;\n'
      '                }\n'
      '            }'),
+    ('        fastPoll = framing || boost || busy[1] >= 350 || busy[2] >= 350;\n'
+     '        if (gMemBcm.ready) {\n'
+     '            reclaimMemBcmInFlight();\n'
+     '            memTier = gMemBcm.tier;\n'
+     '            uint32_t sumBusy = 0;\n'
+     '            for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];\n'
+     '            uint32_t wantTier = 0;\n'
+     '            if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;\n'
+     '            else if (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusy >= 1500) wantTier = 1;\n'
+     '            if (wantTier > memTier) {\n'
+     '                memDownNs = 0;\n'
+     '                if (applyMemBcmTier(wantTier)) memTier = wantTier;\n'
+     '            } else if (wantTier < memTier) {\n'
+     '                memDownNs += ns;\n'
+     '                if (memDownNs >= 960000000ull) {\n'
+     '                    if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; }\n'
+     '                }\n'
+     '            } else {\n'
+     '                memDownNs = 0;\n'
+     '                if (gMemBcm.inFlight) reclaimMemBcmInFlight();\n'
+     '            }\n'
+     '        }',
+     '        fastPoll = !panelOffLoop && (framing || boost || busy[1] >= 350 || busy[2] >= 350);\n'
+     '        quietPoll = !fastPoll && !boost && !framing && busy[0] < 150 && busy[1] < 100 && busy[2] < 100;\n'
+     '        if (gMemBcm.ready) {\n'
+     '            reclaimMemBcmInFlight();\n'
+     '            memTier = gMemBcm.tier;\n'
+     '            uint32_t sumBusy = 0;\n'
+     '            for (unsigned c = 0; c < kCpus; ++c) sumBusy += cpuBusy[c];\n'
+     '            uint32_t wantTier = 0;\n'
+     '            if (gMemBcmPin || (!panelOffLoop && (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000))) wantTier = 2;\n'
+     '            else if (!panelOffLoop && (busy[2] >= 200 || busy[1] >= 200 || busy[0] >= 500 || sumBusy >= 1500)) wantTier = 1;\n'
+     '            const bool panelEdge = (panelOffLoop != lastMemPanelOff);\n'
+     '            if (panelEdge || wantTier > memTier) {\n'
+     '                memDownNs = 0;\n'
+     '                if (applyMemBcmTier(wantTier)) { memTier = wantTier; lastMemPanelOff = panelOffLoop; }\n'
+     '            } else if (wantTier < memTier) {\n'
+     '                memDownNs += ns;\n'
+     '                if (memDownNs >= 960000000ull) {\n'
+     '                    if (applyMemBcmTier(wantTier)) { memTier = wantTier; memDownNs = 0; lastMemPanelOff = panelOffLoop; }\n'
+     '                }\n'
+     '            } else {\n'
+     '                memDownNs = 0;\n'
+     '                if (gMemBcm.inFlight) reclaimMemBcmInFlight();\n'
+     '            }\n'
+     '        }'),
     # Stage 94/95 root-cause fix for NT36532E DSC FIFO underrun flash & App Store blackout:
     # Vote BOTH SM8475 MM0 (MNOC_HF Display High-Frequency NoC BCM) and MM1 (MNOC_SF Multimedia NoC BCM)
     # to max 0x3fff (16383) alongside SH0 and MC0 (4 active-TCS commands <= QcomRpmh 4-cmd/TCS hardware limit),
