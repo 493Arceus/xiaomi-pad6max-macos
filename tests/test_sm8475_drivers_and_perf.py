@@ -854,6 +854,9 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("fb_persistent_1x_ok A730 parity", nm)
         self.assertIn("a740_high_tile_color_demote A730 parity", nm)
         self.assertIn("a730_compact_linear_fb_keep_gmem", nm)
+        self.assertIn("a730_ui_clear_ubwc", nm)
+        self.assertIn("NATIVE_METAL_DISABLE_A730_UI_GMEM", nm)
+        self.assertIn("Adreno730", nm)
         self.assertIn("(pass_draw_count <= 16u)", nm)
         self.assertNotIn("a730_linear_present_keep_gmem", nm)
         # Stage 135 anti-freeze guards: never re-introduce WS event-wait offload / ca-free-wakeup default / A730 scheduled present

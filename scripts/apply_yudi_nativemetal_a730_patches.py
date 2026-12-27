@@ -338,6 +338,8 @@ def main() -> None:
         "    const bool clean_uche = a730_inv_uche && has_dirty_uche();\n"
         "    const bool inv_depth = clean_depth;\n"
         "    const bool inv_color = color_cleared || (a730_inv_uche && dirty_color);\n"
+        "    // Preserve full A730 STENCIL8/UCHE/blit/CP coherency while avoiding needless UCHE invalidates on clean color-only clears.\n"
+        "    const bool inv_uche = a730_inv_uche && (clean_depth || clean_uche || clean_blit || cp_mem_dirty);\n"
         "    NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);\n"
         "    if (st != NM_EMIT_OK) return st;\n"
         "    if (clean_depth) {\n"
@@ -371,7 +373,7 @@ def main() -> None:
         "        st = emit_ev(CCU_INVALIDATE_COLOR);\n"
         "        if (st != NM_EMIT_OK) return st;\n"
         "    }\n"
-        "    if (a730_inv_uche) {\n"
+        "    if (inv_uche) {\n"
         "        st = emit_ev(CACHE_INVALIDATE7);\n"
         "        if (st != NM_EMIT_OK) return st;\n"
         "    }\n"
@@ -410,8 +412,8 @@ def main() -> None:
         "    if (barrier_color_ccu_invalidated_ && barrier_depth_ccu_invalidated_) {\n"
         "        barrier_ccu_invalidated_ = true;\n"
         "    }\n"
-        "    barrier_uche_invalidated_ = a730_inv_uche;\n"
-        "    if (a730_inv_uche) {\n"
+        "    barrier_uche_invalidated_ = inv_uche;\n"
+        "    if (inv_uche) {\n"
         "        barrier_cche_invalidated_ = true;\n"
         "    }\n"
         "    barrier_wfi_done_ = true;",
@@ -447,10 +449,32 @@ def main() -> None:
         ),
         (
             "                                const bool a740_gmem_clear_ubwc =\n"
-            "                                    (limits.chip_id == NM_ADRENO740_CHIP_ID) &&",
+            "                                    (limits.chip_id == NM_ADRENO740_CHIP_ID) &&\n"
+            "                                    a740_gmem_clear_ubwc_enabled() &&\n"
+            "                                    has_tiled_or_ubwc && !has_stored_linear_color &&\n"
+            "                                    any_clear && !any_load && !has_indirect_draw &&\n"
+            "                                    ((plan.total_tiles <= 4u && early_draw_count <= 2048u) ||\n"
+            "                                     (early_draw_count <= 8u));",
+            "                                static const bool sDisableA730UiGmem = []() {\n"
+            "                                    const char *e = getenv(\"NATIVE_METAL_DISABLE_A730_UI_GMEM\");\n"
+            "                                    return e && e[0] != '\\0' && e[0] != '0';\n"
+            "                                }();\n"
+            "                                // A730 2 MiB on-chip GMEM UI Blend optimization: keep 1x color-only\n"
+            "                                // clear-without-load UBWC/TILE6_3 compositing passes (<=16 tiles, <=128\n"
+            "                                // draws, e.g. 2880x1800 WindowServer/UI blend) in >300 GB/s GMEM SRAM.\n"
+            "                                const bool a730_ui_clear_ubwc =\n"
+            "                                    (limits.chip_id == NM_ADRENO730_CHIP_ID) && !sDisableA730UiGmem &&\n"
+            "                                    !rp.has_depth_stencil && (rp.color_count == 1u) &&\n"
+            "                                    (plan.total_tiles <= 16u) && (early_draw_count <= 128u);\n"
             "                                const bool a740_gmem_clear_ubwc =\n"
-            "                                    (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO730_CHIP_ID) &&",
-            "emitter.cpp a740_gmem_clear_ubwc A730 parity",
+            "                                    (limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO730_CHIP_ID) &&\n"
+            "                                    a740_gmem_clear_ubwc_enabled() &&\n"
+            "                                    has_tiled_or_ubwc && !has_stored_linear_color &&\n"
+            "                                    any_clear && !any_load && !has_indirect_draw &&\n"
+            "                                    ((plan.total_tiles <= 4u && early_draw_count <= 2048u) ||\n"
+            "                                     (early_draw_count <= 8u) ||\n"
+            "                                     a730_ui_clear_ubwc);",
+            "emitter.cpp a740_gmem_clear_ubwc A730 parity + 2 MiB GMEM UI blend",
         ),
         (
             "                                const bool a740_high_tile_color_early =\n"
@@ -488,6 +512,28 @@ def main() -> None:
             "                        if ((limits.chip_id == NM_ADRENO740_CHIP_ID || limits.chip_id == NM_ADRENO730_CHIP_ID) &&\n"
             "                            a740_gmem_clear_ubwc_enabled() &&",
             "emitter.cpp post_a740_gmem_clear_ubwc A730 parity",
+        ),
+        (
+            "                            post_a740_gmem_clear_ubwc =\n"
+            "                                p_has_tiled_or_ubwc && !p_has_stored_linear_color &&\n"
+            "                                p_any_clear && !p_any_load &&\n"
+            "                                ((gmem_active_tiles <= 4u && pass_draw_count <= 2048u) ||\n"
+            "                                 (pass_draw_count <= 8u));",
+            "                            static const bool sDisableA730UiGmemPost = []() {\n"
+            "                                const char *e = getenv(\"NATIVE_METAL_DISABLE_A730_UI_GMEM\");\n"
+            "                                return e && e[0] != '\\0' && e[0] != '0';\n"
+            "                            }();\n"
+            "                            const bool a730_ui_clear_ubwc_post =\n"
+            "                                (limits.chip_id == NM_ADRENO730_CHIP_ID) && !sDisableA730UiGmemPost &&\n"
+            "                                !rp.has_depth_stencil && (rp.color_count == 1u) &&\n"
+            "                                (gmem_active_tiles <= 16u) && (pass_draw_count <= 128u);\n"
+            "                            post_a740_gmem_clear_ubwc =\n"
+            "                                p_has_tiled_or_ubwc && !p_has_stored_linear_color &&\n"
+            "                                p_any_clear && !p_any_load &&\n"
+            "                                ((gmem_active_tiles <= 4u && pass_draw_count <= 2048u) ||\n"
+            "                                 (pass_draw_count <= 8u) ||\n"
+            "                                 a730_ui_clear_ubwc_post);",
+            "emitter.cpp post_a740_gmem_clear_ubwc A730 2 MiB GMEM UI blend",
         ),
         (
             "                        const bool a740_linear_mrt_ls_demote =\n"
@@ -572,10 +618,45 @@ def main() -> None:
     )
     patch_replace(
         objc_mm,
-        "    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);\n}",
+        "static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {\n"
+        "    static const int sEnv = []() -> int {\n"
+        "        const char *e = getenv(\"NATIVE_METAL_DISABLE_TILED_MIPS\");\n"
+        "        if (e != nullptr && e[0] != '\\0') return (strcmp(e, \"0\") == 0) ? 1 : 0;\n"
+        "        return -1;\n"
+        "    }();\n"
+        "    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);\n"
+        "}",
+        "static inline BOOL nm_v2_tiled63_mips_enabled(uint32_t chipId) {\n"
+        "    static const int sEnv = []() -> int {\n"
+        "        const char *e = getenv(\"NATIVE_METAL_DISABLE_TILED_MIPS\");\n"
+        "        if (e != nullptr && e[0] != '\\0') return (strcmp(e, \"0\") == 0) ? 1 : 0;\n"
+        "        return -1;\n"
+        "    }();\n"
         "    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO)\n"
-        "                       : ((chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO730_CHIP_ID) ? YES : NO);\n}",
+        "                       : ((chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO730_CHIP_ID) ? YES : NO);\n"
+        "}",
         "NativeAdrenoMetalV2.mm enable TILE6_3 macrotiled mipmaps on A730",
+    )
+    patch_replace(
+        objc_mm,
+        "static inline BOOL nm_v2_small_cs_tile63_enabled(uint32_t chipId) {\n"
+        "    static const int sEnv = []() -> int {\n"
+        "        const char *e = getenv(\"NM_A750_SMALL_CS_TILE63\");\n"
+        "        if (e != nullptr && e[0] != '\\0') return (strcmp(e, \"0\") != 0) ? 1 : 0;\n"
+        "        return -1;\n"
+        "    }();\n"
+        "    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);\n"
+        "}",
+        "static inline BOOL nm_v2_small_cs_tile63_enabled(uint32_t chipId) {\n"
+        "    static const int sEnv = []() -> int {\n"
+        "        const char *e = getenv(\"NM_A750_SMALL_CS_TILE63\");\n"
+        "        if (e != nullptr && e[0] != '\\0') return (strcmp(e, \"0\") != 0) ? 1 : 0;\n"
+        "        return -1;\n"
+        "    }();\n"
+        "    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO)\n"
+        "                       : ((chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO730_CHIP_ID) ? YES : NO);\n"
+        "}",
+        "NativeAdrenoMetalV2.mm enable small CS TILE6_3 macrotiling on A730",
     )
     patch_replace(
         objc_mm,
@@ -610,6 +691,19 @@ def main() -> None:
         "        : @\"Qualcomm Adreno 740\";\n"
         "}",
         "NativeAdrenoMetalV2.mm A730 productName",
+    )
+    patch_replace(
+        objc_mm,
+        "- (NSString *)familyName {\n"
+        "    NMV2DeviceState *st = nm_v2_state(self);\n"
+        "    return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @\"Adreno750\" : @\"Adreno740\";\n"
+        "}",
+        "- (NSString *)familyName {\n"
+        "    NMV2DeviceState *st = nm_v2_state(self);\n"
+        "    if (st && st->_devInfo.chip_id == NM_ADRENO730_CHIP_ID) return @\"Adreno730\";\n"
+        "    return (st && st->_devInfo.chip_id == NM_ADRENO750_CHIP_ID) ? @\"Adreno750\" : @\"Adreno740\";\n"
+        "}",
+        "NativeAdrenoMetalV2.mm A730 familyName",
     )
 
     # 6. Register yudi A730 Mesa ir3 errata patch (QCTDD07824087) if running in full CI workspace
