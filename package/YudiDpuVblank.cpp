@@ -230,10 +230,18 @@ extern "C" void sheng_dpu_vblank_arm(bool enable) {
     if (__atomic_load_n(&gVb.initState, __ATOMIC_ACQUIRE) != 2u) return;
     const uint32_t want = enable ? 1u : 0u;
     const uint32_t prev = __atomic_exchange_n(&gVb.wanted, want, __ATOMIC_ACQ_REL);
-    if (prev == want) return;
-    if (__atomic_load_n(&gVb.suspended, __ATOMIC_ACQUIRE) == 0u) {
-        vblankApplyHw(enable);
+    if (__atomic_load_n(&gVb.suspended, __ATOMIC_ACQUIRE) != 0u) return;
+    if (prev == want) {
+        // Self-heal (aligned with upstream ShengDisplayStandby 4913bab): if MDP_INTR_EN bit 27
+        // was silently cleared by a display mode/ESD reset while wanted==1, re-arm it.
+        if (enable && gVb.mdpVa && __atomic_load_n(&gVb.faulted, __ATOMIC_ACQUIRE) == 0u) {
+            if ((rd32(gVb.mdpVa, kMdpIntrEn) & kMdpIrqIntf1Vsync) == 0u) {
+                vblankApplyHw(true);
+            }
+        }
+        return;
     }
+    vblankApplyHw(enable);
 }
 
 extern "C" uint64_t sheng_dpu_vblank_last_abs(void) {

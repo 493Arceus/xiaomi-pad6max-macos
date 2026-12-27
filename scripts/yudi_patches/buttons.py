@@ -34,6 +34,7 @@ BTN_REPLS = [
         'extern volatile uint32_t yudi_aks_screen_locked __attribute__((weak_import));\n'
         'extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));\n'
         'extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));\n'
+        'extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));\n'
         '}\n'
         '#endif',
     ),
@@ -180,8 +181,17 @@ BTN_REPLS = [
         '        }\n'
         '        prevPhysicalPower = physicalPower;\n'
         '        if (triggerLockScreenSleep) {\n'
-        '            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {\n'
-        '                root->receivePowerNotification(kIOPMSleepNow);\n'
+        '            const bool platformSleepReady = &sheng_sleep_stats && sheng_sleep_stats[0] == 2;\n'
+        '            if (platformSleepReady) {\n'
+        '                if (IOPMrootDomain *root = IOService::getPMRootDomain()) {\n'
+        '                    root->receivePowerNotification(kIOPMSleepNow);\n'
+        '                }\n'
+        '            } else if (OSDictionary *match = IOService::serviceMatching("IODisplayWrangler")) {\n'
+        '                if (IOService *wrangler = IOService::copyMatchingService(match)) {\n'
+        '                    wrangler->setProperty("IORequestIdle", kOSBooleanTrue);\n'
+        '                    wrangler->release();\n'
+        '                }\n'
+        '                match->release();\n'
         '            }\n'
         '        }\n'
         '#endif',

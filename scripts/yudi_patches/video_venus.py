@@ -284,6 +284,25 @@ IRIS_SESSION_VPU2_REPLS = [
         '        if (s->sub_state & QcomIrisSubOutputPause) {clear |= QcomIrisSubOutputPause;}\n'
         '    } else {',
     ),
+    # SM8475 VPU 2.0 (msm_venc.c line 925 -> venus_hfi_session_command): encoder HFI_CMD_DRAIN matches decoder flags
+    (
+        'int qcom_iris_encoder_drain(struct qcom_iris_session *s)\n'
+        '{\n'
+        '    if (!s->encoder || !input_streaming(s) || (s->sub_state & QcomIrisSubDrain)) return -EINVAL_;\n'
+        '    const int r = command(s, HFI_CMD_DRAIN, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_NON_DISCARDABLE,\n'
+        '                          port_of(s, true), HFI_PAYLOAD_NONE, NULL, 0);\n'
+        '    if (!r) change_sub_state(s, 0, QcomIrisSubDrain);\n'
+        '    return r;\n'
+        '}',
+        'int qcom_iris_encoder_drain(struct qcom_iris_session *s)\n'
+        '{\n'
+        '    if (!s->encoder || !input_streaming(s) || (s->sub_state & QcomIrisSubDrain)) return -EINVAL_;\n'
+        '    const int r = command(s, HFI_CMD_DRAIN, HFI_HOST_FLAGS_RESPONSE_REQUIRED | HFI_HOST_FLAGS_INTR_REQUIRED,\n'
+        '                          port_of(s, true), HFI_PAYLOAD_NONE, NULL, 0);\n'
+        '    if (!r) change_sub_state(s, 0, QcomIrisSubDrain);\n'
+        '    return r;\n'
+        '}',
+    ),
 ]
 
 VTHOST_VPU2_REPLS = [
@@ -354,6 +373,7 @@ def build_video_venus(
         '-Os',
         '-Wno-unused-parameter',
         '-DQCOM_IRIS_HEAP_TABLES=1',
+        '-DQCOM_IRIS_ENABLE_ENCODER=1',
         '-I', str(iris_dir / 'include'),
         '-I', str(iris_dir / 'src'),
         '-I', str(iris_dir / 'shim'),
@@ -406,6 +426,7 @@ def build_video_venus(
         '-Os',
         '-DXNU_TARGET_OS_OSX=1',
         '-DQCOM_IRIS_HEAP_TABLES=1',
+        '-DQCOM_IRIS_ENABLE_ENCODER=1',
         '-Wno-unused-function',
         '-I', str(kits_dir),
         '-I', str(iris_dir / 'include'),
