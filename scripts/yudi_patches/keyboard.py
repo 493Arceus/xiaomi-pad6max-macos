@@ -2,7 +2,7 @@
 
 KBP_REPLS = [
     ('extern "C" const uint8_t native_keyboard_firmware[];\nextern "C" const uint32_t native_keyboard_firmware_size;',
-     'extern "C" { volatile uint8_t native_keyboard_last_frame[16]; volatile uint32_t native_keyboard_diag[12]; volatile uint8_t native_keyboard_tp_multi[36]; }\n'
+     'extern "C" { volatile uint8_t native_keyboard_last_frame[16]; volatile uint32_t native_keyboard_diag[12]; volatile uint8_t native_keyboard_tp_multi[36]; extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import)); }\n'
      'static unsigned gKbdUseHall = 0;\n'
      'static bool gKbdProbed = false;\n'
      'static uint64_t gKbdLastInputMs = 0;\n'
@@ -254,6 +254,9 @@ KBP_REPLS = [
      '        // 1 ms active cadence (120+ Hz gestures) for 300 ms, relaxing to 5 ms idle.\n'
      '        static uint64_t lastFallbackMs = 0;\n'
      '        static unsigned highDrain = 0;\n'
+     '        const bool panelOff = (&native_legacy_panel_off &&\n'
+     '            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);\n'
+     '        const uint64_t fallbackMs = panelOff ? 1000u : 50u;\n'
      '        const bool edge = (rd32(pin(PinIrq), kIntrStatus) & 1u) != 0;\n'
      '        const bool pinHigh = (rd32(pin(PinIrq), kIo) & 1u) != 0;\n'
      '        const uint64_t pollNow = nowMs();\n'
@@ -268,7 +271,7 @@ KBP_REPLS = [
      '            __atomic_fetch_add(&kb->mcuIrqs, 1, __ATOMIC_RELEASE);\n'
      '            gKbdLastInputMs = pollNow;\n'
      '            lastFallbackMs = pollNow;\n'
-     '        } else if (pollNow - lastFallbackMs >= 50u) {\n'
+     '        } else if (pollNow - lastFallbackMs >= fallbackMs) {\n'
      '            lastFallbackMs = pollNow;\n'
      '            highDrain = 0;\n'
      '            __atomic_fetch_add(&kb->mcuIrqs, 1, __ATOMIC_RELEASE);\n'
@@ -278,7 +281,8 @@ KBP_REPLS = [
      '        kb->service.step(io);\n'
      '        if ((rd32(pin(PinIrq), kIntrStatus) & 1u) || ((rd32(pin(PinIrq), kIo) & 1u) && highDrain < 4u)) continue;\n'
      '        const bool active = gKbdLastInputMs && (nowMs() - gKbdLastInputMs < 300u);\n'
-     '        IOSleep(active ? 1 : 5);'),
+     '        if (panelOff && !active) IOSleep(100);\n'
+     '        else IOSleep(active ? 1 : 5);'),
     ('bool powerOn() {\n'
      '    setOutput(PinSleep, false);\n'
      '    setOutput(PinReset, false);\n'

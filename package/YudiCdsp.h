@@ -1023,6 +1023,10 @@ static void cdspBringUp() {
           native_cdsp_stats[5], gCdspSlave, gCdspCb1Bank, gCdspCb2Bank);
 }
 
+static bool yudi_cdsp_sync_busy() {
+    return __atomic_load_n(&gCdspSyncState, __ATOMIC_ACQUIRE) != 0u;
+}
+
 static void yudi_cdsp_tick() {
     if (!gCdspServiceStarted && native_adsp_stats[0] >= 12) {
         gCdspServiceStarted = true;

@@ -426,6 +426,8 @@ static void slpiSetIoregI64(IOPlatformExpert *pe, const char *key, int64_t val) 
 }
 
 static void slpiPublishRegistry() {
+    if (&native_legacy_panel_off &&
+        __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) return;
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
     if (gSlpiLastPubNs && (nowNs - gSlpiLastPubNs) < 250000000ULL) return; /* <= 4 Hz */

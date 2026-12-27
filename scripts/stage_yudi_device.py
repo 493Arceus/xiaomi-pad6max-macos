@@ -661,7 +661,7 @@ extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern volatile uint32_t yudi_panel_standby_stats[8] __attribute__((weak_import));
-extern volatile int32_t native_yudi_wifi_stats[10] __attribute__((weak_import));
+extern volatile int32_t native_yudi_wifi_stats[16] __attribute__((weak_import));
 extern volatile uint32_t yudi_cdc_stats[4] __attribute__((weak_import));
 
 static int unixnu_require_root(const struct sysctl_req *req) {
@@ -714,13 +714,14 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
     const uint32_t sclk = &yudi_panel_standby_stats ? yudi_panel_standby_stats[6] : 0u;
     const int32_t wst = &native_yudi_wifi_stats ? native_yudi_wifi_stats[0] : -1;
     const int32_t wmsi = &native_yudi_wifi_stats ? native_yudi_wifi_stats[4] : 0;
+    const int32_t wps = &native_yudi_wifi_stats ? native_yudi_wifi_stats[10] : 0;
     const uint32_t ccfg = &yudi_cdc_stats ? yudi_cdc_stats[0] : 0u;
     const uint32_t cev = &yudi_cdc_stats ? yudi_cdc_stats[1] : 0u;
     const uint32_t cdtr = &yudi_cdc_stats ? yudi_cdc_stats[2] : 0u;
     const uint32_t clnk = &yudi_cdc_stats ? yudi_cdc_stats[3] : 0u;
     int n = snprintf(buf + off, cap - off,
-                     "pm panel_off=%u bl=%d buttons=(st=%d rep=%d mask=0x%x wk=%d slp=%d) standby=(st=%u slp=%u wk=%u fail=%u clk=%u) wifi=(st=%d msi=%d) cdc=(cfg=%u ev=%u dtr=0x%x lnk=%u)\\n",
-                     poff, bl, bst, brep, (unsigned)bmask, bwake, bslp, sst, sslp, swk, sfl, sclk, wst, wmsi, ccfg, cev, cdtr, clnk);
+                     "pm panel_off=%u bl=%d buttons=(st=%d rep=%d mask=0x%x wk=%d slp=%d) standby=(st=%u slp=%u wk=%u fail=%u clk=%u) wifi=(st=%d msi=%d ps=%d) cdc=(cfg=%u ev=%u dtr=0x%x lnk=%u)\\n",
+                     poff, bl, bst, brep, (unsigned)bmask, bwake, bslp, sst, sslp, swk, sfl, sclk, wst, wmsi, wps, ccfg, cev, cdtr, clnk);
     if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&native_thermal_now && &native_thermal_info) {

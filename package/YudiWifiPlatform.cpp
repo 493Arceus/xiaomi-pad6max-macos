@@ -1101,11 +1101,11 @@ void wifiWorker(void *arg, wait_result_t) {
 
     gWifi.initDeadline = nowMs() + 90000ULL;
     native_yudi_wifi_stats[0] = 60;
-    {
-        unsigned wifiPs = 0u;
-        (void)PE_parse_boot_argn("wifi-ps", &wifiPs, sizeof wifiPs);
-        if (&nw_wifi_set_ps) nw_wifi_set_ps(wifiPs != 0u ? 1 : 0);
-    }
+    unsigned wifiPs = 0u;
+    unsigned wifiStandbyPs = 1u;
+    (void)PE_parse_boot_argn("wifi-ps", &wifiPs, sizeof wifiPs);
+    (void)PE_parse_boot_argn("wifi-standby-ps", &wifiStandbyPs, sizeof wifiStandbyPs);
+    if (&nw_wifi_set_ps) nw_wifi_set_ps(wifiPs != 0u ? 1 : 0);
     int r = nw_wifi_start(&platform, &board);
     if (r) {
         native_yudi_wifi_stats[9] = r;
@@ -1127,6 +1127,8 @@ void wifiWorker(void *arg, wait_result_t) {
     bool netUp = false;
     unsigned burst = 0;
     uint64_t lastTrafficMs = 0;
+    uint64_t panelOffSinceMs = 0;
+    int psApplied = 0;
     for (;;) {
         const unsigned framesBefore = nw_wifi_stats.frames;
         pollWorker();
@@ -1201,6 +1203,33 @@ void wifiWorker(void *arg, wait_result_t) {
         const int active = trafficMoved || busy > 0;
         if (polled != 0) {
             lastTrafficMs = nowMs();
+        }
+        // Top-level WCN6855 802.11 Dynamic Power Save toggle (strictly outside pollWorker/nw_wifi_step):
+        // engage 100 ms dynamic PS after 2 s of screen-off standby while associated, and restore CAM immediately on wake.
+        {
+            const bool panelOffPs = (&native_legacy_panel_off &&
+                                     __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+            if (st.state == NW_STA_UP) {
+                const uint64_t tNow = nowMs();
+                int wantPs = (wifiPs != 0u) ? 1 : 0;
+                if (panelOffPs) {
+                    if (!panelOffSinceMs) panelOffSinceMs = tNow ? tNow : 1ULL;
+                    if (wifiStandbyPs != 0u && (tNow - panelOffSinceMs) >= 2000ULL) wantPs = 1;
+                } else {
+                    panelOffSinceMs = 0;
+                }
+                if (wantPs != psApplied && &nw_wifi_set_ps) {
+                    nw_wifi_set_ps(wantPs);
+                    psApplied = wantPs;
+                    native_yudi_wifi_stats[10] = psApplied;
+                }
+            } else {
+                panelOffSinceMs = 0;
+                if (psApplied) {
+                    psApplied = 0;
+                    native_yudi_wifi_stats[10] = 0;
+                }
+            }
         }
         if (active) {
             if (burst < 1023u) {

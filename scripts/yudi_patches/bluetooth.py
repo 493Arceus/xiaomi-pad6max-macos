@@ -114,7 +114,9 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
     ('sheng_bt_firmware_read(', 'yudi_bt_firmware_read('),
     ('sheng_bt_firmware_release(', 'yudi_bt_firmware_release('),
     ('extern "C" volatile uint32_t native_wifi_stats[29];',
-     'extern "C" volatile int32_t native_yudi_wifi_stats[16];'),
+     'extern "C" volatile int32_t native_yudi_wifi_stats[16];\n'
+     'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
+     'static uint64_t gBtLastActivityNs = 0;'),
     ('0x52010', '0x62010'),
     ('0x52018', '0x62018'),
     ('0x1e754', '0x2e610'),
@@ -219,10 +221,21 @@ BT_PROBE_REPLS: tuple[tuple[str, str], ...] = (
      '    if(__atomic_exchange_n(&bt.pending,0u,__ATOMIC_ACQ_REL))return;',
      'void waitUntil(void *,uint64_t deadline) {\n'
      '    if(!bt.serial_irq && bt.powered && !bt.gated) {\n'
-     '        uint64_t pollCap=nowNs(nullptr)+1000000ULL;\n'
+     '        const uint64_t now=nowNs(nullptr);\n'
+     '        const bool panelOff=(&native_legacy_panel_off &&\n'
+     '            __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0u);\n'
+     '        const bool burst=bt.initializing ||\n'
+     '            (gBtLastActivityNs && now>gBtLastActivityNs && (now-gBtLastActivityNs)<500000000ULL);\n'
+     '        const uint64_t capNs=burst ? 1000000ULL : (panelOff ? 50000000ULL : 10000000ULL);\n'
+     '        uint64_t pollCap=now+capNs;\n'
      '        if(deadline>pollCap)deadline=pollCap;\n'
      '    }\n'
      '    if(__atomic_exchange_n(&bt.pending,0u,__ATOMIC_ACQ_REL))return;'),
+    ('    bt.rx_sequence+=n;return qbt_receive(bt.core,bytes,n);',
+     '    if(n)gBtLastActivityNs=nowNs(nullptr);\n'
+     '    bt.rx_sequence+=n;return qbt_receive(bt.core,bytes,n);'),
+    ('size_t writeUart(void *,const uint8_t *p,size_t n){return qbt_geni_write(&bt.geni,p,n);}',
+     'size_t writeUart(void *,const uint8_t *p,size_t n){size_t w=qbt_geni_write(&bt.geni,p,n);if(w)gBtLastActivityNs=nowNs(nullptr);return w;}'),
     ('int clockVote(void *,bool enabled) {\n'
      '    if(enabled) {\n'
      '        if(!bt.gated)return 0;',
