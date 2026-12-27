@@ -104,16 +104,17 @@ fi
 
 echo "=== [GATE 3] Safe RAM-boot transition (Port 0 / ADB -> Fastboot) ==="
 ADB="$SCRATCH/tools/pt35/platform-tools/adb"
-if ! "$FB" devices | grep -q fastboot; then
-  if "$ADB" devices 2>/dev/null | grep -qE $'\t(recovery|device)$'; then
-    echo "Detected ADB/Recovery device; sending 'adb reboot bootloader'..."
-    "$ADB" reboot bootloader || true
+YUDI_SERIAL="400eef14"
+if ! "$FB" devices | grep -q "${YUDI_SERIAL}.*fastboot"; then
+  if "$ADB" devices 2>/dev/null | grep -qE "^${YUDI_SERIAL}\t(recovery|device)$"; then
+    echo "Detected ADB/Recovery device; sending 'adb -s $YUDI_SERIAL reboot bootloader'..."
+    "$ADB" -s "$YUDI_SERIAL" reboot bootloader || true
   else
     python3 - << 'PY'
 import os, termios, time, glob
-ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+ports = [p for p in sorted(glob.glob("/dev/cu.usbmodem*")) if "PIANO" not in p.upper()]
 if not ports:
-    raise SystemExit("ABORT: neither fastboot, adb, nor /dev/cu.usbmodem* found!")
+    raise SystemExit("ABORT: neither fastboot (400eef14), adb, nor yudi /dev/cu.usbmodem* found!")
 fd = os.open(ports[0], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
 attrs = termios.tcgetattr(fd)
 attrs[3] &= ~(termios.ICANON | termios.ECHO)
@@ -125,7 +126,7 @@ print("Sent 'reboot fastboot now' to", ports[0])
 PY
   fi
   for i in $(seq 1 25); do
-    if "$FB" devices | grep -q fastboot; then
+    if "$FB" devices | grep -q "${YUDI_SERIAL}.*fastboot"; then
       echo "Fastboot ready at ${i}s"
       break
     fi
@@ -133,6 +134,6 @@ PY
   done
 fi
 
-"$FB" devices | grep -q fastboot || { echo "ABORT: fastboot did not appear" >&2; exit 1; }
-"$FB" boot "$BOOT_IMG"
-echo "GATE 3 PASS: RAM-booted $BOOT_IMG"
+"$FB" devices | grep -q "${YUDI_SERIAL}.*fastboot" || { echo "ABORT: fastboot (${YUDI_SERIAL}) did not appear" >&2; exit 1; }
+"$FB" -s "$YUDI_SERIAL" boot "$BOOT_IMG"
+echo "GATE 3 PASS: RAM-booted $BOOT_IMG on $YUDI_SERIAL"

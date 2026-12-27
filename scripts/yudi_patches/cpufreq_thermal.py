@@ -17,8 +17,11 @@ CF_REPLS = [
      '    gMemBcmEnabled = (memBcmEn != 0);\n    gMemBcmPin = (memBcmEn >= 2u);'),
     ('            if (framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;',
      '            if (gMemBcmPin || framing || boost || busy[2] >= 500 || busy[1] >= 500 || sumBusy >= 3000) wantTier = 2;'),
+    ('extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));',
+     'extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));\n'
+     'extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));'),
     ('unsigned gGoldShedMode = 1u;',
-     'unsigned gGoldShedMode = 0u;'),
+     'unsigned gGoldShedMode = 1u;'),
     ('        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;',
      '        for (unsigned c = 4; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;'),
     ('            if (!w.va || !(rd32(w.va, kRegEnable) & 1)) {',
@@ -46,7 +49,7 @@ CF_REPLS = [
      '    unsigned first = 0;\n'
      '    while (first + 1 < l.count && l.khz[first] < domFloor) ++first;'),
     ('    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;',
-     '    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 0, thermalLegacy = 0, eShedEn = 1, goldShedEn = 0, d2ShedTurbo = 0;'),
+     '    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 0, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;'),
     ('    if (cachedSnap) {\n'
      '        if (!cachedValid) {\n'
      '            gBoostThermalLatched[d] = true;\n'
@@ -71,11 +74,10 @@ CF_REPLS = [
     ('    gBoostEnabled = (boostEn != 0);',
      '    // SM8475 yudi: ignore PE_builtin_boot_args cpufreq-boost=1 (SM8475 3.19 GHz is already non-turbo); only enable turbo if cpufreq-boost=2.\n'
      '    gBoostEnabled = (boostEn >= 2u) ? boostEn : 0u;'),
-    # Stage 90 CPU instant launch turbo: lower hispeed jump 75% -> 25% and extend HID/touch boost
-    # to d0 (A510 E-cluster) too so app-launch XPC/LaunchServices/WindowServer bursts hit full
-    # 2.02 / 2.75 / 3.19 GHz in a single 8-16 ms window (thermal ceilings still apply after boost).
+    # Stage 132 balanced efficiency + snappy launch: 55% hispeed jump (saves idle/light-load power
+    # while touch/HID boost still hits 2.02 / 2.75 / 3.19 GHz in a single 8-16 ms window).
     ('            if (busy[d] < 750) {',
-     '            if (busy[d] < 250) {'),
+     '            if (busy[d] < 550) {'),
     ('            } else if (gEFloorKHz && l.khz[nonTurboMax] >= 1500000) {\n'
      '                // Keep CPU0-2 (A510/E, which services default GIC SPIs) above 307 MHz to avoid 125 ms spinlock timeouts.\n'
      '                while (want + 1 < l.count && l.khz[want] < gEFloorKHz) ++want;\n'
@@ -209,7 +211,8 @@ CF_REPLS = [
      '        ++count;\n'
      '    }\n'
      '    if (gMemBcm.mm0.found) {\n'
-     '        mm0Vote = kBps ? 0x3fffu : 0u;\n'
+     '        const bool panelOff = (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n'
+     '        mm0Vote = panelOff ? 0u : 0x3fffu;\n'
      '        addrs[count] = gMemBcm.mm0.address;\n'
      '        vcds[count] = gMemBcm.mm0.vcd;\n'
      '        voteX[count] = mm0Vote;\n'
@@ -217,7 +220,7 @@ CF_REPLS = [
      '        ++count;\n'
      '    }\n'
      '    if (gMemBcm.mm1.found && count < 4u) {\n'
-     '        mm1Vote = kBps ? 0x3fffu : 0u;\n'
+     '        mm1Vote = (tier >= 2u) ? 0x3fffu : 0u;\n'
      '        addrs[count] = gMemBcm.mm1.address;\n'
      '        vcds[count] = gMemBcm.mm1.vcd;\n'
      '        voteX[count] = mm1Vote;\n'

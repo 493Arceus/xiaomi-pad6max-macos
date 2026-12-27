@@ -109,6 +109,7 @@ void qcom_camera_idle(void) __attribute__((weak_import));
 void sheng_uvc_start(void) __attribute__((weak_import));
 size_t sheng_uvc_report(char *, size_t) __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile uint64_t native_bluetooth_stats[32] __attribute__((weak_import));
 extern volatile uint32_t native_bluetooth_boot_state[12] __attribute__((weak_import));
@@ -1308,6 +1309,19 @@ static void handleConsoleCmd(const char *cmd) {
                          native_charger_stats[6], native_charger_stats[7], native_charger_stats[8],
                          native_charger_stats[9], native_charger_stats[10], native_charger_stats[11],
                          native_charger_stats[12], native_charger_stats[13]);
+                conPrint(buf);
+            }
+            if (&native_charger_auth_stats) {
+                snprintf(buf, sizeof(buf),
+                         "chg_auth st=%d gen=%d res=%d/%d gv=%d av=%d hr=%d svid=0x%x pdo2=%d wmax=%d fm=%d cp1=%d/%d cp2=%d/%d\r\n",
+                         native_charger_auth_stats[0], native_charger_auth_stats[1],
+                         native_charger_auth_stats[2], native_charger_auth_stats[3],
+                         native_charger_auth_stats[4], native_charger_auth_stats[5],
+                         native_charger_auth_stats[12],
+                         native_charger_auth_stats[14 + 0], native_charger_auth_stats[14 + 1],
+                         native_charger_auth_stats[14 + 4], native_charger_auth_stats[14 + 5],
+                         native_charger_auth_stats[14 + 8], native_charger_auth_stats[14 + 10],
+                         native_charger_auth_stats[14 + 9], native_charger_auth_stats[14 + 11]);
                 conPrint(buf);
             }
         } else {

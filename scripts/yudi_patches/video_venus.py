@@ -225,6 +225,28 @@ VIDEO_PROBE_REPLS = [
         '        cleanToPoc(memory->getBytesNoCopy(), region);\n'
         '        uint32_t iova = 0;',
     ),
+    # Dump VPU 2.0 SFR failure text whenever iris: system error fires (even with log-video=0)
+    (
+        '        IOLog("[video] %s\\n", text);\n'
+        '    }\n'
+        '}',
+        '        IOLog("[video] %s\\n", text);\n'
+        '        if (!strcmp(text, "iris: system error") && v.uc.cpu) {\n'
+        '            volatile uint8_t *sfrBase = static_cast<volatile uint8_t *>(v.uc.cpu) + QCOM_IRIS_QUEUE_BYTES;\n'
+        '            cleanToPoc(sfrBase, 4096);\n'
+        '            char sfrMsg[256];\n'
+        '            size_t si = 0;\n'
+        '            for (; si + 1 < sizeof(sfrMsg); ++si) {\n'
+        '                const uint8_t ch = sfrBase[4 + si];\n'
+        '                if (!ch) break;\n'
+        '                sfrMsg[si] = (ch >= 0x20 && ch < 0x7f) ? static_cast<char>(ch) : \' \';\n'
+        '            }\n'
+        '            sfrMsg[si] = \'\\0\';\n'
+        '            if (si > 0) IOLog("[video-sfr] %s\\n", sfrMsg);\n'
+        '        }\n'
+        '    }\n'
+        '}',
+    ),
 ]
 
 IRIS_CORE_VPU2_REPLS = [
@@ -283,6 +305,41 @@ IRIS_SESSION_VPU2_REPLS = [
         '        if (s->sub_state & QcomIrisSubInputPause) {r = resume(s, true, HFI_CMD_DRAIN); if (r) return r; clear |= QcomIrisSubInputPause;}\n'
         '        if (s->sub_state & QcomIrisSubOutputPause) {clear |= QcomIrisSubOutputPause;}\n'
         '    } else {',
+    ),
+    # SM8475 VPU 2.0 (msm_venc.c lines 22-35): INPUT_PORT must NOT send HFI_PROP_CROP_OFFSETS
+    # (triggers venc_c2SetProperty(4061): Error in SetProperty HFI_PROP_CROP_OFFSETS in vpu20_4v.mbn).
+    (
+        'static const uint32_t enc_in[] = {HFI_PROP_COLOR_FORMAT, HFI_PROP_RAW_RESOLUTION, HFI_PROP_CROP_OFFSETS, HFI_PROP_LINEAR_STRIDE_SCANLINE,\n'
+        '    HFI_PROP_SIGNAL_COLOR_INFO};',
+        'static const uint32_t enc_in[] = {HFI_PROP_COLOR_FORMAT, HFI_PROP_RAW_RESOLUTION, HFI_PROP_LINEAR_STRIDE_SCANLINE,\n'
+        '    HFI_PROP_SIGNAL_COLOR_INFO};',
+    ),
+    # SM8475 VPU 2.0 (msm_venc.c): send HFI_PROP_QUALITY_MODE (HFI_MODE_MAX_QUALITY=1) on BITSTREAM port
+    # and apply encoder caps per-port so OUT-port caps are set only on start_output (after BITSTREAM_RESOLUTION).
+    (
+        'static int set_properties(struct qcom_iris_session *s, bool input)\n'
+        '{\n'
+        '    const int r = config_params(s, input);\n'
+        '    if (r) return r;\n'
+        '    apply_caps(s);\n'
+        '    return 0;\n'
+        '}',
+        'static int set_properties(struct qcom_iris_session *s, bool input)\n'
+        '{\n'
+        '    const int r = config_params(s, input);\n'
+        '    if (r) return r;\n'
+        '    if (s->encoder) {\n'
+        '        if (input) {\n'
+        '            (void)apply_setter(s, QcomIrisCapInputBufHostMaxCount);\n'
+        '        } else {\n'
+        '            apply_caps(s);\n'
+        '            (void)property_u32(s, 0x03000148u /* HFI_PROP_QUALITY_MODE */, HFI_PORT_BITSTREAM, HFI_PAYLOAD_U32_ENUM, 1u);\n'
+        '        }\n'
+        '    } else {\n'
+        '        apply_caps(s);\n'
+        '    }\n'
+        '    return 0;\n'
+        '}',
     ),
     # SM8475 VPU 2.0 (msm_venc.c line 925 -> venus_hfi_session_command): encoder HFI_CMD_DRAIN matches decoder flags
     (

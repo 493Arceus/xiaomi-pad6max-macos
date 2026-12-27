@@ -15,6 +15,7 @@ _sys.path.insert(0, str(Path(__file__).resolve().parent))
 from yudi_patches import apply_replacements
 from yudi_patches.adsp import ADSP_REPLS
 from yudi_patches.backlight import BL_REPLS
+from yudi_patches.battery_fastcharge import build_battery_fastcharge
 from yudi_patches.bluetooth import build_bluetooth
 from yudi_patches.buttons import BTN_REPLS
 from yudi_patches.camera import SMMU_BYPASS_H_REPLS, build_camera
@@ -1436,15 +1437,16 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      ADSP_OUT / 'YudiCdspService.o', cdsp_svc_late])
 print('NPU: compiled SM8475 Hexagon v69 CDSP NPU (PAS 18 + Stage-1 SMMU zero-copy tensors + YudiCdspNpuUserClient)')
 
-# Track 1: SM8475 read-only battery driver (YudiBattmgr + YudiBatteryProbe + YudiBattery.late.o)
-BATT_OUT = OUT / 'yudi-battery'
-BATT_OUT.mkdir(parents=True, exist_ok=True)
-compile_c(KITS / 'YudiBattmgr.c', BATT_OUT / 'YudiBattmgr.o', extra=('-I', str(KITS)))
-compile_cpp(KITS / 'YudiBatteryProbe.cpp', BATT_OUT / 'YudiBatteryProbe.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'))
-compile_cpp(KITS / 'YudiBattery.cpp', BATT_OUT / 'YudiBattery.o', ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Wno-unused-function'))
-batt_late = BATT_OUT / 'YudiBattery.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_YudiBattery.cpp',
-     BATT_OUT / 'YudiBattery.o', batt_late])
+# Track 1: SM8475 Xiaomi MiPPS 40W-67W fast-charging & UCSI battery driver
+batt_objs = build_battery_fastcharge(
+    out_root=OUT,
+    kits_dir=KITS,
+    llvm_dir=llvm,
+    run_fn=run,
+    require_fn=require,
+    compile_c_fn=compile_c,
+    compile_cpp_fn=compile_cpp,
+)
 
 # Track 3: SM8475 8x CS35L43 + 4x DMIC audio stack (YudiAudioProbe + ShengAudioService.late.o)
 AUDIO_OUT = OUT / 'yudi-audio'
@@ -1556,7 +1558,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      USB_OUT / 'QcomRpmh.o', usb_late, USB_OUT / 'usb-bindings.o', USB_OUT / 'usb-addresses.o', USB_OUT / 'YudiUsbCdc.o', USB_OUT / 'UsbProbe.o',
      CF_OUT / 'CpuFreqProbe.o', CF_OUT / 'ThermalProbe.o', CF_OUT / 'DisplayTimingProbe.o', CF_OUT / 'YudiDpuVblank.o', CF_OUT / 'YudiDpu81Backend.o',
      ADSP_OUT / 'AdspProbe.o', ADSP_OUT / 'YudiHwProbe.o', cdsp_svc_late, *adsp_c_objs,
-     BATT_OUT / 'YudiBattmgr.o', BATT_OUT / 'YudiBatteryProbe.o', batt_late,
+     *batt_objs,
      AUDIO_OUT / 'YudiCs35l43.o', AUDIO_OUT / 'YudiAudioReach.o', AUDIO_OUT / 'ShengGpr.o', AUDIO_OUT / 'YudiAudioProbe.o', audio_late,
      *wifi_objs, *bt_objs, *cam_objs, *video_objs])
 

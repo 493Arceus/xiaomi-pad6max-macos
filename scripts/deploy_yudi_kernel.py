@@ -42,13 +42,13 @@ DEFAULT_KERNEL_ARGS = (
     "aks=1 aks-data-identity=2 aks-keybag=1 offline-hid-input=1 offline-hid-home=1 "
     "touch=4 touch-hid=1 touch-poll=1 keyboard=1 keyboard-rails=1 keyboard-hall=1 "
     "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 dpu-vblank=0 "
-    "cpufreq=4 cpufreq-mem-bcm=2 cpufreq-e-min=1200 vsync=120 vsync-fixed=1 "
+    "cpufreq=4 cpufreq-mem-bcm=1 cpufreq-e-min=499 vsync=120 vsync-fixed=1 "
     "gpu-dcvs=1 gpu-import-rw-coherent=1 ir3-debug=noaliastex "
     "yudi-cdc=1 yudi-cdc-smmu=1 "
     "timebase-hz=24000000 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 "
     "data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 "
     "gpu-power=9 gpu-ttbr=1 gpu-metal=1 fb-gpu=1 fb-bgra=1 fb-half=2 gpu-addon=1 "
-    "ci-mps=0 ca-triple-buffer=1 buttons=1 platform-sleep=1 bluetooth=1 slpi=1 cdsp=1 cam=1"
+    "ci-mps=0 ca-triple-buffer=1 buttons=1 platform-sleep=0 bluetooth=1 slpi=1 cdsp=1 cam=1"
 )
 
 
@@ -173,7 +173,7 @@ def capture_port0_bg(log_path: Path, stop_evt: threading.Event) -> threading.Thr
             fd = -1
             while not stop_evt.is_set():
                 if fd < 0:
-                    ports = sorted(glob.glob("/dev/cu.usbmodem*"))
+                    ports = [p for p in sorted(glob.glob("/dev/cu.usbmodem*")) if "PIANO" not in p.upper()]
                     if ports:
                         try:
                             fd = os.open(ports[0], os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
@@ -218,7 +218,7 @@ def capture_port0_bg(log_path: Path, stop_evt: threading.Event) -> threading.Thr
 
 def fastboot_connected() -> bool:
     p = subprocess.run([str(FB_BIN), "devices"], capture_output=True, text=True)
-    return "fastboot" in p.stdout
+    return "400eef14" in p.stdout and "fastboot" in p.stdout
 
 
 def ssh_run(remote_cmd: str, timeout: int = 8) -> subprocess.CompletedProcess:
@@ -269,7 +269,7 @@ def wait_and_verify(stage_name: str, timeout_s: int, fallback_dir: Path, log_pat
         if fallback_dir and (fallback_dir / "boot-yudi-macos-26C5035r.img").is_file():
             print(f"=== AUTO-ROLLBACK TO {fallback_dir.name} ===", flush=True)
             if fastboot_connected():
-                run([str(FB_BIN), "boot", str(fallback_dir / "boot-yudi-macos-26C5035r.img")], check=False)
+                run([str(FB_BIN), "-s", "400eef14", "boot", str(fallback_dir / "boot-yudi-macos-26C5035r.img")], check=False)
             else:
                 run([str(REPO_DIR / "scripts/verify_and_boot_yudi.sh"), str(fallback_dir)], check=False)
         return False
@@ -279,7 +279,7 @@ def wait_and_verify(stage_name: str, timeout_s: int, fallback_dir: Path, log_pat
         "echo '--- UNAME ---'; uname -a; "
         "echo '--- BRAND ---'; sysctl -n machdep.cpu.brand_string; "
         "echo '--- EN0 ---'; ifconfig en0 | grep -E 'inet |status:'; "
-        "echo '--- AKS/METAL/SGX ---'; ioreg -r -c IOService -d 4 | grep -E 'AppleKeyStore|NativeAdrenoMetal|sgx|YudiBattery|ShengWifi' | head -n 15; "
+        "echo '--- AKS/METAL/SGX ---'; ioreg -r -c IOService -d 4 | grep -E 'AppleKeyStore|NativeAdrenoMetal|sgx|ShengBattery|YudiBattery|ShengWifi' | head -n 15; "
         "echo '--- CS_STATS ---'; sysctl vm.cs_native4k_stats; "
         "echo '--- TOP_CPU ---'; ps -Ao pid,pcpu,rss,comm -r | head -n 8",
         timeout=45,

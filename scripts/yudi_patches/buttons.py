@@ -181,12 +181,9 @@ BTN_REPLS = [
         '        }\n'
         '        prevPhysicalPower = physicalPower;\n'
         '        if (triggerLockScreenSleep) {\n'
-        '            const bool platformSleepReady = &sheng_sleep_stats && sheng_sleep_stats[0] == 2;\n'
-        '            if (platformSleepReady) {\n'
-        '                if (IOPMrootDomain *root = IOService::getPMRootDomain()) {\n'
-        '                    root->receivePowerNotification(kIOPMSleepNow);\n'
-        '                }\n'
-        '            } else if (OSDictionary *match = IOService::serviceMatching("IODisplayWrangler")) {\n'
+        '            // SM8475 PDC pin 1 is masked (pure-poll mode), so full Software Sleep cannot wake\n'
+        '            // from the power button. Always use safe IODisplayWrangler display-off sleep.\n'
+        '            if (OSDictionary *match = IOService::serviceMatching("IODisplayWrangler")) {\n'
         '                if (IOService *wrangler = IOService::copyMatchingService(match)) {\n'
         '                    wrangler->setProperty("IORequestIdle", kOSBooleanTrue);\n'
         '                    wrangler->release();\n'
@@ -202,7 +199,8 @@ BTN_REPLS = [
         '        }',
         '        } else {\n'
         '            uint64_t pollDelta = 0;\n'
-        '            nanoseconds_to_absolutetime(20ull * NSEC_PER_MSEC, &pollDelta);\n'
+        '            const uint64_t pollMs = (mask || last) ? 20ull : 50ull;\n'
+        '            nanoseconds_to_absolutetime(pollMs * NSEC_PER_MSEC, &pollDelta);\n'
         '            assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, mach_absolute_time() + pollDelta);\n'
         '        }',
     ),
