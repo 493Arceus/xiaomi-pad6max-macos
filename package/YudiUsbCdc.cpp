@@ -51,6 +51,12 @@ int reboot_kernel(int, char *) __attribute__((weak_import));
 size_t sheng_cpufreq_snapshot_text(char *, size_t) __attribute__((weak_import));
 extern uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_table_switches[8] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_fence_wake[8] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_wptr_fence[4] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_preempt[8] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 size_t yudi_touch_get_info(char *, size_t) __attribute__((weak_import));
@@ -347,6 +353,7 @@ static bool gMsgSynced = false;
 
 // SSH direct TCP bridge port (EP6 OUT / EP7 IN <-> 127.0.0.1:gSshPort)
 static uint16_t gSshPort = 2222u;
+static bool gSshPortExplicit = false;
 static socket_t gSshSock = nullptr;
 static bool gSshConnecting = false;
 static bool gSshConnected = false;
@@ -672,7 +679,47 @@ static int parseIntList(const char *s, int32_t *out, int maxN) {
 static void handleConsoleCmd(const char *cmd) {
     char buf[512];
     if (!strcmp(cmd, "help")) {
-        conPrint("commands: help | stats | clocks | touch | touch cal <rot> <sx> <sy> <ox> <oy> | touch span <sx> <sy> | touch reset | kbd | dpu | panel | backlight [kick|<0..2047>] | adsp | cdsp [check|start|ping] | cam [probe|start|stop] | video | batt | dmesg | reboot fastboot | reboot fastboot now\r\n");
+        conPrint("commands: help | stats | clocks | gpu | touch | touch cal <rot> <sx> <sy> <ox> <oy> | touch span <sx> <sy> | touch reset | kbd | dpu | panel | backlight [kick|<0..2047>] | adsp | cdsp [check|start|ping] | cam [probe|start|stop] | video | batt | dmesg | reboot fastboot | reboot fastboot now\r\n");
+    } else if (!strcmp(cmd, "gpu")) {
+        if (&native_gpu_perf_vote) {
+            const uint32_t dcvsOn = &native_gpu_dcvs ? native_gpu_dcvs[0] : 0u;
+            const uint32_t dcvsLvl = &native_gpu_dcvs ? native_gpu_dcvs[1] : 0u;
+            const uint32_t dcvsBusy = &native_gpu_dcvs ? native_gpu_dcvs[4] : 0u;
+            snprintf(buf, sizeof(buf), "gpu opp=%u bw=%u dcvs_on=%u dcvs_lvl=%u busy=%u%%\r\n",
+                     native_gpu_perf_vote[0], native_gpu_perf_vote[1], dcvsOn, dcvsLvl, dcvsBusy);
+            conPrint(buf);
+        }
+        if (&native_adreno_cp_aperture || &native_adreno_table_switches) {
+            const uint32_t ap0 = &native_adreno_cp_aperture ? native_adreno_cp_aperture[0] : 0u;
+            const uint32_t ap1 = &native_adreno_cp_aperture ? native_adreno_cp_aperture[1] : 0u;
+            const uint32_t ap2 = &native_adreno_cp_aperture ? native_adreno_cp_aperture[2] : 0u;
+            const uint32_t ap3 = &native_adreno_cp_aperture ? native_adreno_cp_aperture[3] : 0u;
+            const uint32_t tsCp = &native_adreno_table_switches ? native_adreno_table_switches[0] : 0u;
+            const uint32_t tsCpu = &native_adreno_table_switches ? native_adreno_table_switches[1] : 0u;
+            const uint32_t tsLive = &native_adreno_table_switches ? native_adreno_table_switches[4] : 0u;
+            const uint32_t prOn = &native_gpu_preempt ? native_gpu_preempt[0] : 0xffu;
+            const uint32_t prIrq = &native_gpu_preempt ? native_gpu_preempt[1] : 0u;
+            snprintf(buf, sizeof(buf),
+                     "gpu_ttbr ap=(0x%x,0x%x,0x%x,mode=%u) sw=(cp=%u,cpu=%u,live=%u) preempt=(on=0x%x,irq=%u)\r\n",
+                     ap0, ap1, ap2, ap3, tsCp, tsCpu, tsLive, prOn, prIrq);
+            conPrint(buf);
+        }
+        if (&native_adreno_submit_us && &native_adreno_fence_wake) {
+            const uint64_t n = native_adreno_submit_us[0];
+            const uint64_t avg = n ? (native_adreno_submit_us[6] / n) : 0ull;
+            const uint32_t wpWr = &native_adreno_wptr_fence ? native_adreno_wptr_fence[0] : 0u;
+            const uint32_t wpDrp = &native_adreno_wptr_fence ? native_adreno_wptr_fence[1] : 0u;
+            snprintf(buf, sizeof(buf),
+                     "gpu_sub n=%llu avg=%lluus (val=%llu wc=%llu mnt=%llu rng=%llu tot=%llu) wake=(irq=%llu cp=%llu woke=%llu sw=%llu) wptr=(%u,drop=%u)\r\n",
+                     (unsigned long long)n, (unsigned long long)avg,
+                     (unsigned long long)native_adreno_submit_us[1], (unsigned long long)native_adreno_submit_us[2],
+                     (unsigned long long)native_adreno_submit_us[3], (unsigned long long)native_adreno_submit_us[5],
+                     (unsigned long long)native_adreno_submit_us[6],
+                     (unsigned long long)native_adreno_fence_wake[0], (unsigned long long)native_adreno_fence_wake[1],
+                     (unsigned long long)native_adreno_fence_wake[3], (unsigned long long)native_adreno_fence_wake[7],
+                     wpWr, wpDrp);
+            conPrint(buf);
+        }
     } else if (!strcmp(cmd, "stats")) {
         const uint32_t gfsr = gSmmu.va ? gSmmu.r(0x48u) : 0u;
         const uint32_t cbfsr = gSmmu.va ? gSmmu.r((gSmmuPages + gSmmuBank) * 4096u + 0x58u) : 0u;
@@ -1689,7 +1736,12 @@ static bool pumpSsh() {
             gSshSock = nullptr;
             gSshConnecting = false;
             ++gStatSshErrs;
-            gSshNextRetryMs = nowMs() + 300ULL;
+            if (!gSshPortExplicit && soerr == ECONNREFUSED) {
+                gSshPort = (gSshPort == 2222u) ? 22u : 2222u;
+                gSshNextRetryMs = nowMs() + 50ULL;
+            } else {
+                gSshNextRetryMs = nowMs() + 300ULL;
+            }
         } else {
             sockaddr_in peer = {};
             int pe = sock_getpeername(gSshSock, reinterpret_cast<struct sockaddr *>(&peer), sizeof(peer));
@@ -1879,8 +1931,10 @@ static bool setupSmmu() {
 
 static bool initHardware() {
     unsigned port = 2222u;
-    PE_parse_boot_argn("yudi-cdc-port", &port, sizeof(port));
-    if (port > 0u && port < 65536u) gSshPort = static_cast<uint16_t>(port);
+    if (PE_parse_boot_argn("yudi-cdc-port", &port, sizeof(port)) && port > 0u && port < 65536u) {
+        gSshPort = static_cast<uint16_t>(port);
+        gSshPortExplicit = true;
+    }
 
     if (!gGcc.open(kGccPa, 0xa0000u) ||
         !gCore.open(kCorePa, 0xe000u) ||

@@ -16,7 +16,7 @@ CF_REPLS = [
     ('    gMemBcmEnabled = (memBcmEn != 0);',
      '    gMemBcmEnabled = (memBcmEn != 0);\n'
      '    gMemBcmPin = (memBcmEn >= 2u);\n'
-     '    unsigned sleepRails = 0u; /* Opt-in only (sleep-rails=1) — never affect default boot */\n'
+     '    unsigned sleepRails = 1u; /* Stage 146 verified default ON (override with sleep-rails=0) */\n'
      '    PE_parse_boot_argn("sleep-rails", &sleepRails, sizeof sleepRails);\n'
      '    gSleepRailsEnabled = (sleepRails != 0u);'),
     ('extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));',

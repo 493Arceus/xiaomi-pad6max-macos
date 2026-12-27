@@ -968,8 +968,8 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn('txt.replace("kDpuSlots = 4,", "kDpuSlots = 12,", 1)', patcher)
 
         wf = (REPO / ".github/workflows/build-yudi-selfhosted.yml").read_text(encoding="utf-8")
-        self.assertIn('GOP_SHA="94af491"', wf)
-        self.assertIn('ADRENO_SHA="f24b2ab"', wf)
+        self.assertIn('GOP_SHA="526b52c"', wf)
+        self.assertIn('ADRENO_SHA="9bf9160"', wf)
 
         sup = (REPO / "scripts/yudi_patches/display_support.py").read_text(encoding="utf-8")
         self.assertNotIn("native_dpu_ubwc_ready(void) { return false; }", sup)
@@ -978,16 +978,28 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("YudiDpu81Backend.cpp", bld)
         self.assertIn("YudiDpu81Backend.o", bld)
         self.assertIn('extern "C" void sheng_dpu9_backend_probe(void);', bld)
+        self.assertIn("display-p3", bld)
+        self.assertIn("44564u", bld)
 
         stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("unixnu_dpu_ubwc_scanout", stg)
         self.assertIn("SYSCTL_DECL(_hw);", stg)
+        self.assertIn("gpu_prof ap=", stg)
 
         bwp = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
         self.assertIn("dpu-ubwc=2", bwp)
 
         cdc = (REPO / "package/YudiUsbCdc.cpp").read_text(encoding="utf-8")
         self.assertIn("dpu81 reg=%d pres=%d", cdc)
+        self.assertIn("gpu_ttbr ap=", cdc)
+
+        cam_probe = (REPO / "package/YudiCameraProbe.cpp").read_text(encoding="utf-8")
+        self.assertIn("cam-lazy", cam_probe)
+        self.assertIn("qcom_camera_prepare_smmu_only()", cam_probe)
+        cam_py = (REPO / "scripts/yudi_patches/camera.py").read_text(encoding="utf-8")
+        self.assertNotIn("CAMCC_TITAN_TOP_GDSCR) | 1U", cam_py)
+        self.assertIn("qcom_camera_prepare_smmu_only", cam_py)
+        self.assertTrue((REPO / "tools/tuning/install_yudi_hidpi.sh").is_file())
 
 
 if __name__ == "__main__":

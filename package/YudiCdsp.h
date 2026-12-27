@@ -826,7 +826,7 @@ static int cdspVoteRails() {
 static void cdspProxyUnvote() {
     if (gCdspProxyUnvoted) return;
     gCdspProxyUnvoted = true;
-    unsigned en = 0u; /* Opt-in only (cdsp-proxy-unvote=1) — never affect default boot */
+    unsigned en = 1u; /* Stage 146 verified default ON (override with cdsp-proxy-unvote=0) */
     PE_parse_boot_argn("cdsp-proxy-unvote", &en, sizeof(en));
     if (!en) return;
     int rn = 0, rco = 0, rce = 0;

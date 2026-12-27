@@ -237,8 +237,12 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
 
     # Upstream Adreno740 PR #43 (7bc4d61c): disable IFPC (CP_SET_MARKER 0x101) at start of emitPrologue
     # before context reset / SMMU table switch / WFI so GMU cannot collapse GX mid-prologue.
+    # Stage 146 opt-in gpu-fast-prologue=1 (default 0): on consecutive same-context submissions (!reset),
+    # keep CACHE_INVALIDATE7 (CPU->GPU coherence) while skipping redundant CACHE_FLUSH7 + CP_WAIT_FOR_IDLE
+    # so back-to-back command buffers pipeline cleanly without draining the entire GPU.
     for ring_cpp in unixnu.rglob("NativeAdrenoRing.cpp"):
         rtxt = ring_cpp.read_text(encoding="utf-8")
+        modified = False
         if "RingPrologueWords = 11," in rtxt and "size_t n=packet(words,0,RingThreadControl,&br,1);" in rtxt:
             rtxt = rtxt.replace("RingPrologueWords = 11,", "RingPrologueWords = 13,", 1)
             rtxt = rtxt.replace(
@@ -255,8 +259,46 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
                 "    if(n)n=packet(words,n,RingThreadControl,&both,1);",
                 1,
             )
+            modified = True
+        fast_anchor_cnt = (
+            "    const uint32_t count=RingPrologueWords+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+(stamps_?RingStampWords:0)+(preempt_?RingPseudoWords:0);"
+        )
+        fast_anchor_fl = (
+            "    const uint32_t flush=RingCacheFlush7,invalidate7=RingCacheInvalidate7;\n"
+            "    if(n)n=packet(words,n,RingFenceOpcode,&flush,1);\n"
+            "    if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);\n"
+            "    if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);"
+        )
+        if "nativeAdrenoFastPrologue" not in rtxt and fast_anchor_cnt in rtxt and fast_anchor_fl in rtxt:
+            rtxt = rtxt.replace(
+                '#include <IOKit/IOLib.h>',
+                '#include <IOKit/IOLib.h>\n'
+                'extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);\n'
+                'static bool nativeAdrenoFastPrologue() {\n'
+                '    static int mode=-1;\n'
+                '    if(mode<0) { uint32_t v=0; PE_parse_boot_argn("gpu-fast-prologue",&v,sizeof v); mode=v?1:0; }\n'
+                '    return mode!=0;\n'
+                '}',
+                1,
+            )
+            rtxt = rtxt.replace(
+                fast_anchor_cnt,
+                "    const bool fastP=!reset && nativeAdrenoFastPrologue();\n"
+                "    const uint32_t count=(RingPrologueWords-(fastP?3u:0u))+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+(stamps_?RingStampWords:0)+(preempt_?RingPseudoWords:0);",
+                1,
+            )
+            rtxt = rtxt.replace(
+                fast_anchor_fl,
+                "    const uint32_t flush=RingCacheFlush7,invalidate7=RingCacheInvalidate7;\n"
+                "    if(!fastP && n)n=packet(words,n,RingFenceOpcode,&flush,1);\n"
+                "    if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);\n"
+                "    if(!fastP && n)n=packet(words,n,RingWaitForIdle,nullptr,0);",
+                1,
+            )
+            modified = True
+        if modified:
             ring_cpp.write_text(rtxt, encoding="utf-8")
-            print(f"Patched {ring_cpp} (Adreno740 PR #43 IFPC-off before prologue)")
+            print(f"Patched {ring_cpp} (PR #43 IFPC-off + opt-in gpu-fast-prologue)")
 
     # Stage 138: throttle gpu-mailbox 1000 Hz poller to 40 Hz (25 ms) while display is off.
     for pub_cpp in unixnu.rglob("NativeAdrenoPublish.cpp"):

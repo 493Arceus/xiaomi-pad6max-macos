@@ -510,6 +510,39 @@ if new_htotal not in nld_txt:
         require(old_v in nld_txt, f'NativeLegacyDisplay.cpp missing edid 120Hz anchor: {old_v[:60]!r}')
         nld_txt = nld_txt.replace(old_v, new_v, 1)
 
+# Stage 146 Native Retina HiDPI + Display P3 Wide Color Gamut (CSOT NT36532E 14.0" 2880x1800@120Hz):
+# Gated by display-p3 (default 1; pass display-p3=0 to revert to legacy sRGB chromaticity).
+old_p3_attr = (
+    '            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||\n'
+    '               !putString(product,"ProductName","UniXNU Display"))break;\n'
+    '            if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||\n'
+    '               !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;'
+)
+new_p3_attr = (
+    '            unsigned p3En=1u;PE_parse_boot_argn("display-p3",&p3En,sizeof(p3En));\n'
+    '            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||\n'
+    '               !putString(product,"ProductName",p3En?"Built-in Retina Display":"UniXNU Display"))break;\n'
+    '            if(!putPoint(chromaticity,"Red",p3En?44564u:41943u,p3En?20972u:21627u) ||\n'
+    '               !putPoint(chromaticity,"Green",p3En?17367u:19661u,p3En?45220u:39322u) ||\n'
+    '               !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;'
+)
+old_p3_edid = (
+    '        static const uint8_t srgb[10]={0xee,0x91,0xa3,0x54,0x4c,0x99,0x26,0x0f,0x50,0x54};\n'
+    '        memcpy(edid+25,srgb,10);'
+)
+new_p3_edid = (
+    '        unsigned p3Edid=1u;PE_parse_boot_argn("display-p3",&p3Edid,sizeof(p3Edid));\n'
+    '        static const uint8_t srgb[10]={0xee,0x91,0xa3,0x54,0x4c,0x99,0x26,0x0f,0x50,0x54};\n'
+    '        static const uint8_t dispP3[10]={0x0f,0x91,0xae,0x52,0x43,0xb0,0x26,0x0f,0x50,0x54};\n'
+    '        memcpy(edid+25,p3Edid?dispP3:srgb,10);'
+)
+if new_p3_attr not in nld_txt:
+    require(old_p3_attr in nld_txt, 'NativeLegacyDisplay.cpp missing DisplayAttributes chromaticity anchor')
+    nld_txt = nld_txt.replace(old_p3_attr, new_p3_attr, 1)
+if new_p3_edid not in nld_txt:
+    require(old_p3_edid in nld_txt, 'NativeLegacyDisplay.cpp missing EDID chromaticity anchor')
+    nld_txt = nld_txt.replace(old_p3_edid, new_p3_edid, 1)
+
 nld_src.write_text(nld_txt)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 

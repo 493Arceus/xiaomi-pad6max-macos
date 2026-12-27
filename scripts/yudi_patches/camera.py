@@ -227,39 +227,12 @@ CAM_HW_H_REPLS: list[tuple[str, str]] = [
     ),
     (
         "void     qcom_cam_hw_power_down_safe(const QcomCamOps *ops);",
-        "void     qcom_cam_set_deep_idle(int en);\n"
         "void     qcom_cam_hw_power_down_safe(const QcomCamOps *ops);",
     ),
 ]
 
 
 CAM_HW_C_REPLS: list[tuple[str, str]] = [
-    (
-        "int qcom_cam_vote_rails(const QcomCamOps *ops, const uint8_t *cmd_db, uint32_t db_sz,\n"
-        "                        uint32_t tcs_idx, QcomCamBringupState *st)\n"
-        "{\n"
-        "    if (!ops || !cmd_db || !st) return -1;",
-        "static struct {\n"
-        "    uint32_t tcs_idx;\n"
-        "    uint32_t idle_addr[4];\n"
-        "    uint32_t idle_cnt;\n"
-        "    uint32_t deep_idle;\n"
-        "    uint32_t deep_idle_en;\n"
-        "} gYudiCamPm = { 0U, { 0U, 0U, 0U, 0U }, 0U, 0U, 1U };\n"
-        "\n"
-        "void qcom_cam_set_deep_idle(int en)\n"
-        "{\n"
-        "    gYudiCamPm.deep_idle_en = en ? 1U : 0U;\n"
-        "}\n"
-        "\n"
-        "int qcom_cam_vote_rails(const QcomCamOps *ops, const uint8_t *cmd_db, uint32_t db_sz,\n"
-        "                        uint32_t tcs_idx, QcomCamBringupState *st)\n"
-        "{\n"
-        "    if (!ops || !cmd_db || !st) return -1;\n"
-        "    gYudiCamPm.tcs_idx = tcs_idx;\n"
-        "    gYudiCamPm.idle_cnt = 0U;\n"
-        "    gYudiCamPm.deep_idle = 0U;",
-    ),
     (
         "    static const struct { const char *name; uint32_t mv; } kRails[] QCOM_CAM_RO_DATA = {\n"
         "        { \"bobb2\", 3296U }, /* parent of ldom3 (OV32D40 AVDD) & ldom4 (S5KJN1 AVDD) */\n"
@@ -274,26 +247,15 @@ CAM_HW_C_REPLS: list[tuple[str, str]] = [
         "        { \"ldom1\", 1200U }, /* OV32D40 DVDD */\n"
         "        { \"ldom3\", 2800U }, /* OV32D40 AVDD */\n"
         "    };",
-        "    static const struct { const char *name; uint32_t mv; uint8_t cam_only; } kRails[] QCOM_CAM_RO_DATA = {\n"
-        "        { \"bobc1\",  3300U, 0U }, /* BOB shared w/ wcd938x-codec: keep enabled */\n"
-        "        { \"smpb12\", 1350U, 1U }, /* S12B camera-only (yudi-dtbo): gate on idle */\n"
-        "        { \"ldob5\",   880U, 0U }, /* L5B shared w/ ufsphy_mem: keep enabled */\n"
-        "        { \"ldoc10\", 1200U, 0U }, /* L10C shared w/ ufsphy_mem: keep enabled */\n"
-        "        { \"ldoc1\",  1800U, 1U }, /* L1C camera-only cam_vio 1.8 V: gate on idle */\n"
-        "        { \"ldoc11\", 2840U, 1U }, /* L11C camera-only cam_vaf 2.84 V: gate on idle */\n"
-        "        { \"ldoc4\",  1800U, 1U }, /* L4C camera-only depth cam_vio 1.8 V: gate on idle */\n"
+        "    static const struct { const char *name; uint32_t mv; } kRails[] QCOM_CAM_RO_DATA = {\n"
+        "        { \"bobc1\",  3300U }, /* BOB shared w/ wcd938x-codec */\n"
+        "        { \"smpb12\", 1350U }, /* S12B camera rail */\n"
+        "        { \"ldob5\",   880U }, /* L5B CSIPHY 0.88 V */\n"
+        "        { \"ldoc10\", 1200U }, /* L10C CSIPLL 1.2 V */\n"
+        "        { \"ldoc1\",  1800U }, /* L1C cam_vio 1.8 V */\n"
+        "        { \"ldoc11\", 2840U }, /* L11C cam_vaf 2.84 V */\n"
+        "        { \"ldoc4\",  1800U }, /* L4C depth cam_vio 1.8 V */\n"
         "    };",
-    ),
-    (
-        "        if (qcom_cam_rpmh_send_tcs(ops, tcs_idx, res.addr + 4U, 1U)) {      /* ENABLE */\n"
-        "            st->rpmh_mask |= (1U << (3U + i));\n"
-        "        }",
-        "        if (qcom_cam_rpmh_send_tcs(ops, tcs_idx, res.addr + 4U, 1U)) {      /* ENABLE */\n"
-        "            st->rpmh_mask |= (1U << (3U + i));\n"
-        "            if (kRails[i].cam_only && gYudiCamPm.idle_cnt < 4U) {\n"
-        "                gYudiCamPm.idle_addr[gYudiCamPm.idle_cnt++] = res.addr;\n"
-        "            }\n"
-        "        }",
     ),
     (
         "    if (qcom_cam_cmd_db_find(cmd_db, db_sz, \"mmcx.lvl\", &res)) {\n"
@@ -534,58 +496,14 @@ CAM_HW_C_REPLS: list[tuple[str, str]] = [
         "void qcom_cam_hw_power_down_safe(const QcomCamOps *ops)\n"
         "{\n"
         "    if (!ops) return;\n"
-        "    /* Stage 145 safe deep idle power-down: assert resets, gate leaf CAMCC clocks while\n"
-        "     * keeping CAMCC_CORE_AHB/SLEEP & HWCG GCC_CAM clocks live so PLL0/GDSCR MMIO never SErrors,\n"
-        "     * park PLL0, collapse TITAN_TOP_GDSCR, cut 5 GPIO LDOs & 4 camera-only PMIC rails. */\n"
+        "    /* Safe sensor parking (Stage 146: NEVER collapse TITAN_TOP_GDSCR after bringup —\n"
+        "     * bisected in Stage 145 as T+5s freeze; standby power is saved by Lazy Bringup instead). */\n"
         "    qcom_cam_tlmm_cfg(ops, SHENG_CAM_GPIO_RST_REAR,  0U, 2U, 0U, 1, 0, 0);\n"
         "    qcom_cam_tlmm_cfg(ops, SHENG_CAM_GPIO_RST_FRONT, 0U, 2U, 0U, 1, 0, 0);\n"
         "    qcom_cam_tlmm_cfg(ops, SHENG_CAM_GPIO_RST_DEPTH, 0U, 2U, 0U, 1, 0, 0);\n"
-        "    if (!gYudiCamPm.deep_idle_en) {\n"
-        "        qcom_cam_disable_cbcr(ops, QCOM_CAM_REG_CAMCC, CAMCC_MCLK1_CBCR);\n"
-        "        qcom_cam_disable_cbcr(ops, QCOM_CAM_REG_CAMCC, CAMCC_MCLK2_CBCR);\n"
-        "        qcom_cam_disable_cbcr(ops, QCOM_CAM_REG_CAMCC, CAMCC_MCLK4_CBCR);\n"
-        "        return;\n"
-        "    }\n"
-        "    static const uint32_t kCamOffCbcrs[] = {\n"
-        "        CAMCC_CSIPHY4_CBCR, CAMCC_CSI4PHYTIMER_CBCR,\n"
-        "        CAMCC_CSIPHY3_CBCR, CAMCC_CSI3PHYTIMER_CBCR,\n"
-        "        CAMCC_IFE_LITE_AHB_CBCR, CAMCC_IFE_LITE_CPHY_RX_CBCR,\n"
-        "        CAMCC_IFE_LITE_CSID_CBCR, CAMCC_CPAS_IFE_LITE_CBCR, CAMCC_IFE_LITE_CBCR,\n"
-        "        CAMCC_CSID_CSIPHY_RX_CBCR, CAMCC_CSID_CBCR,\n"
-        "        CAMCC_MCLK4_CBCR, CAMCC_MCLK2_CBCR, CAMCC_MCLK1_CBCR,\n"
-        "        CAMCC_CCI1_CBCR, CAMCC_CCI0_CBCR,\n"
-        "        CAMCC_CAMNOC_AXI_CBCR, CAMCC_CPAS_FAST_AHB_CBCR, CAMCC_CPAS_AHB_CBCR,\n"
-        "        CAMCC_CAMNOC_DCD_XO_CBCR,\n"
-        "    };\n"
-        "    for (uint32_t i = 0U; i < (uint32_t)(sizeof(kCamOffCbcrs) / sizeof(kCamOffCbcrs[0])); i++) {\n"
-        "        qcom_cam_disable_cbcr(ops, QCOM_CAM_REG_CAMCC, kCamOffCbcrs[i]);\n"
-        "    }\n"
-        "    /* Park 1200 MHz Lucid OLE CAMCC_PLL0 into standby (CAMCC_CORE_AHB still ON) */\n"
-        "    wr32(ops, QCOM_CAM_REG_CAMCC, CAMCC_PLL0_BASE + CAMCC_PLL_MODE,\n"
-        "         rd32(ops, QCOM_CAM_REG_CAMCC, CAMCC_PLL0_BASE + CAMCC_PLL_MODE) & ~1U);\n"
-        "    wr32(ops, QCOM_CAM_REG_CAMCC, CAMCC_PLL0_BASE + CAMCC_PLL_OPMODE, 0U);\n"
-        "    wr32(ops, QCOM_CAM_REG_CAMCC, CAMCC_PLL0_BASE + CAMCC_PLL_USER_CTL,\n"
-        "         rd32(ops, QCOM_CAM_REG_CAMCC, CAMCC_PLL0_BASE + CAMCC_PLL_USER_CTL) & ~0x07U);\n"
-        "    /* Power-collapse Titan 680 ISP/CSID/VFE GDSC domain (SW_COLLAPSE = 1) */\n"
-        "    wr32(ops, QCOM_CAM_REG_CAMCC, CAMCC_TITAN_TOP_GDSCR,\n"
-        "         rd32(ops, QCOM_CAM_REG_CAMCC, CAMCC_TITAN_TOP_GDSCR) | 1U);\n"
-        "    for (uint32_t i = 0U; i < 2000U; i++) {\n"
-        "        if ((rd32(ops, QCOM_CAM_REG_CAMCC, CAMCC_TITAN_TOP_GDSCR) & 0x80000000U) == 0U) break;\n"
-        "        uwait(ops, 1U);\n"
-        "    }\n"
-        "    /* Cut all 5 external camera sensor GPIO LDOs */\n"
-        "    qcom_cam_tlmm_cfg(ops, YUDI_CAM_GPIO_FRONT_AVDD, 0U, 2U, 0U, 1, 0, 0);\n"
-        "    qcom_cam_tlmm_cfg(ops, YUDI_CAM_GPIO_FRONT_DVDD, 0U, 2U, 0U, 1, 0, 0);\n"
-        "    qcom_cam_tlmm_cfg(ops, YUDI_CAM_GPIO_REAR_AVDD,  0U, 2U, 0U, 1, 0, 0);\n"
-        "    qcom_cam_tlmm_cfg(ops, YUDI_CAM_GPIO_REAR_DVDD,  0U, 2U, 0U, 1, 0, 0);\n"
-        "    qcom_cam_tlmm_cfg(ops, YUDI_CAM_GPIO_DEPTH_AVDD, 0U, 2U, 0U, 1, 0, 0);\n"
-        "    /* Disable 4 100%-camera-exclusive PMIC RPMh rails (ldoc4/ldoc11/ldoc1/smpb12) */\n"
-        "    for (int i = (int)gYudiCamPm.idle_cnt - 1; i >= 0; i--) {\n"
-        "        if (gYudiCamPm.idle_addr[i]) {\n"
-        "            (void)qcom_cam_rpmh_send_tcs(ops, gYudiCamPm.tcs_idx, gYudiCamPm.idle_addr[i] + 4U, 0U);\n"
-        "        }\n"
-        "    }\n"
-        "    gYudiCamPm.deep_idle = 1U;\n"
+        "    qcom_cam_disable_cbcr(ops, QCOM_CAM_REG_CAMCC, CAMCC_MCLK1_CBCR);\n"
+        "    qcom_cam_disable_cbcr(ops, QCOM_CAM_REG_CAMCC, CAMCC_MCLK2_CBCR);\n"
+        "    qcom_cam_disable_cbcr(ops, QCOM_CAM_REG_CAMCC, CAMCC_MCLK4_CBCR);\n"
         "}",
     ),
     (
@@ -602,69 +520,6 @@ CAM_HW_C_REPLS: list[tuple[str, str]] = [
         "void qcom_cam_hw_wake_sensors(const QcomCamOps *ops)\n"
         "{\n"
         "    if (!ops) return;\n"
-        "    if (gYudiCamPm.deep_idle) {\n"
-        "        for (uint32_t i = 0U; i < gYudiCamPm.idle_cnt; i++) {\n"
-        "            if (gYudiCamPm.idle_addr[i]) {\n"
-        "                (void)qcom_cam_rpmh_send_tcs(ops, gYudiCamPm.tcs_idx, gYudiCamPm.idle_addr[i] + 4U, 1U);\n"
-        "            }\n"
-        "        }\n"
-        "        mwait(ops, 5U);\n"
-        "        (void)qcom_cam_enable_cbcr_hwcg(ops, QCOM_CAM_REG_GCC, SM8550_GCC_CAM_AHB_CBCR);\n"
-        "        (void)qcom_cam_enable_cbcr_hwcg(ops, QCOM_CAM_REG_GCC, SM8550_GCC_CAM_XO_CBCR);\n"
-        "        (void)qcom_cam_enable_cbcr_hwcg(ops, QCOM_CAM_REG_GCC, SM8550_GCC_CAM_NRT_AHB_CBCR);\n"
-        "        (void)qcom_cam_enable_cbcr_hwcg(ops, QCOM_CAM_REG_GCC, SM8550_GCC_CAM_RT_AHB_CBCR);\n"
-        "        (void)qcom_cam_enable_cbcr_hwcg(ops, QCOM_CAM_REG_GCC, SM8550_GCC_CAM_HF_AXI_CBCR);\n"
-        "        (void)qcom_cam_enable_cbcr_hwcg(ops, QCOM_CAM_REG_GCC, SM8550_GCC_CAM_SF_AXI_CBCR);\n"
-        "        wr32(ops, QCOM_CAM_REG_CAMCC, CAMCC_CORE_AHB_CBCR,\n"
-        "             rd32(ops, QCOM_CAM_REG_CAMCC, CAMCC_CORE_AHB_CBCR) | 1U);\n"
-        "        wr32(ops, QCOM_CAM_REG_CAMCC, CAMCC_SLEEP_CLK_CBCR,\n"
-        "             rd32(ops, QCOM_CAM_REG_CAMCC, CAMCC_SLEEP_CLK_CBCR) | 1U);\n"
-        "        uint32_t gd = rd32(ops, QCOM_CAM_REG_CAMCC, CAMCC_TITAN_TOP_GDSCR);\n"
-        "        wr32(ops, QCOM_CAM_REG_CAMCC, CAMCC_TITAN_TOP_GDSCR, gd & ~1U);\n"
-        "        for (uint32_t i = 0U; i < 2000U; i++) {\n"
-        "            if ((rd32(ops, QCOM_CAM_REG_CAMCC, CAMCC_TITAN_TOP_GDSCR + 4U) & (1U << 16)) ||\n"
-        "                (rd32(ops, QCOM_CAM_REG_CAMCC, CAMCC_TITAN_TOP_GDSCR) & 0x80000000U))\n"
-        "                break;\n"
-        "            uwait(ops, 1U);\n"
-        "        }\n"
-        "        uwait(ops, 2U);\n"
-        "        wr32(ops, QCOM_CAM_REG_CAMCC, CAMCC_TITAN_TOP_GDSCR,\n"
-        "             rd32(ops, QCOM_CAM_REG_CAMCC, CAMCC_TITAN_TOP_GDSCR) | (1U << 11));\n"
-        "        const uint32_t pll0 = qcom_cam_enable_pll0_lucid_ole(ops);\n"
-        "        if ((pll0 & (1U << 31)) != 0U) {\n"
-        "            qcom_cam_rcg2_set(ops, CAMCC_SLOW_AHB_RCGR,      2U, 14U, 0U, 0U);\n"
-        "            qcom_cam_rcg2_set(ops, CAMCC_FAST_AHB_RCGR,      1U,  7U, 0U, 0U);\n"
-        "            qcom_cam_rcg2_set(ops, CAMCC_CAMNOC_AXI_RCGR,    1U,  5U, 0U, 0U);\n"
-        "            qcom_cam_rcg2_set(ops, CAMCC_CCI0_RCGR,          2U, 31U, 0U, 0U);\n"
-        "            qcom_cam_rcg2_set(ops, CAMCC_CCI1_RCGR,          2U, 31U, 0U, 0U);\n"
-        "            qcom_cam_rcg2_set(ops, CAMCC_CPHY_RX_RCGR,       1U,  5U, 0U, 0U);\n"
-        "            qcom_cam_rcg2_set(ops, CAMCC_CSID_RCGR,          1U,  5U, 0U, 0U);\n"
-        "            qcom_cam_rcg2_set(ops, CAMCC_IFE_LITE_RCGR,      3U,  1U, 0U, 0U);\n"
-        "            qcom_cam_rcg2_set(ops, CAMCC_IFE_LITE_CSID_RCGR, 3U,  1U, 0U, 0U);\n"
-        "            qcom_cam_rcg2_set(ops, CAMCC_CSI3PHYTIMER_RCGR,  3U,  1U, 0U, 0U);\n"
-        "            qcom_cam_rcg2_set(ops, CAMCC_CSI4PHYTIMER_RCGR,  3U,  1U, 0U, 0U);\n"
-        "        }\n"
-        "        static const uint32_t kCamOnCbcrs[] = {\n"
-        "            CAMCC_CORE_AHB_CBCR, CAMCC_CAMNOC_DCD_XO_CBCR,\n"
-        "            CAMCC_CPAS_AHB_CBCR, CAMCC_CPAS_FAST_AHB_CBCR, CAMCC_CAMNOC_AXI_CBCR,\n"
-        "            CAMCC_CCI0_CBCR, CAMCC_CCI1_CBCR,\n"
-        "            CAMCC_CSID_CBCR, CAMCC_CSID_CSIPHY_RX_CBCR,\n"
-        "            CAMCC_IFE_LITE_CBCR, CAMCC_CPAS_IFE_LITE_CBCR, CAMCC_IFE_LITE_CSID_CBCR,\n"
-        "            CAMCC_IFE_LITE_CPHY_RX_CBCR, CAMCC_IFE_LITE_AHB_CBCR,\n"
-        "            CAMCC_CSI3PHYTIMER_CBCR, CAMCC_CSIPHY3_CBCR,\n"
-        "            CAMCC_CSI4PHYTIMER_CBCR, CAMCC_CSIPHY4_CBCR,\n"
-        "        };\n"
-        "        for (uint32_t i = 0U; i < (uint32_t)(sizeof(kCamOnCbcrs) / sizeof(kCamOnCbcrs[0])); i++) {\n"
-        "            (void)qcom_cam_enable_cbcr(ops, QCOM_CAM_REG_CAMCC, kCamOnCbcrs[i]);\n"
-        "        }\n"
-        "        gYudiCamPm.deep_idle = 0U;\n"
-        "    }\n"
-        "    qcom_cam_tlmm_cfg(ops, YUDI_CAM_GPIO_FRONT_AVDD, 0U, 2U, 0U, 1, 1, 0);\n"
-        "    qcom_cam_tlmm_cfg(ops, YUDI_CAM_GPIO_FRONT_DVDD, 0U, 2U, 0U, 1, 1, 0);\n"
-        "    qcom_cam_tlmm_cfg(ops, YUDI_CAM_GPIO_REAR_AVDD,  0U, 2U, 0U, 1, 1, 0);\n"
-        "    qcom_cam_tlmm_cfg(ops, YUDI_CAM_GPIO_REAR_DVDD,  0U, 2U, 0U, 1, 1, 0);\n"
-        "    qcom_cam_tlmm_cfg(ops, YUDI_CAM_GPIO_DEPTH_AVDD, 0U, 2U, 0U, 1, 1, 0);\n"
-        "    mwait(ops, 5U);\n"
         "    (void)qcom_cam_enable_cbcr(ops, QCOM_CAM_REG_CAMCC, CAMCC_MCLK1_CBCR);\n"
         "    (void)qcom_cam_enable_cbcr(ops, QCOM_CAM_REG_CAMCC, CAMCC_MCLK2_CBCR);\n"
         "    (void)qcom_cam_enable_cbcr(ops, QCOM_CAM_REG_CAMCC, CAMCC_MCLK4_CBCR);\n"
@@ -1488,6 +1343,15 @@ CAM_PIPELINE_C_REPLS: list[tuple[str, str]] = [
 ]
 
 
+CAM_DARWIN_H_REPLS: list[tuple[str, str]] = [
+    (
+        "int  qcom_camera_probe(void);",
+        "int  qcom_camera_prepare_smmu_only(void);\n"
+        "int  qcom_camera_probe(void);",
+    ),
+]
+
+
 CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
     (
         "#include <kern/clock.h>\n"
@@ -1507,6 +1371,9 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "    bool             initialized = false;\n"
         "    volatile uint32_t frameSeq[QCOM_CAM_ACTIVE_STREAMS]{};",
         "    bool             initialized = false;\n"
+        "    bool             lazyMode = false;\n"
+        "    uint32_t         lazySmmuCb = 0xFFFFFFFFu;\n"
+        "    volatile uint32_t probeInProgress = 0u;\n"
         "    volatile uint8_t irqBusy[QCOM_CAM_ACTIVE_STREAMS]{};\n"
         "    volatile uint32_t pollRunning = 0u;\n"
         "    volatile uint32_t pollStopReq = 0u;\n"
@@ -1904,6 +1771,133 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "    gCam.irqAttached[1] = false;",
     ),
     (
+        "extern \"C\" int qcom_camera_probe(void)\n"
+        "{\n"
+        "    if (gCam.initialized) return 0;\n"
+        "    gCam.lock = IOLockAlloc();",
+        "extern \"C\" int qcom_camera_prepare_smmu_only(void)\n"
+        "{\n"
+        "    if (gCam.initialized || gCam.lazyMode) return 0;\n"
+        "    MmioRegion smmu{};\n"
+        "    if (!mapRegion(smmu, SM8550_CAM_PA_APPS_SMMU, SM8550_CAM_SZ_APPS_SMMU)) {\n"
+        "        return -2;\n"
+        "    }\n"
+        "    gCam.reg[QCOM_CAM_REG_APPS_SMMU] = smmu;\n"
+        "    const QcomCamOps ops = {\n"
+        "        &gCam, mmioRd32, mmioWr32, opsUdelay, opsMsleep,\n"
+        "        nullptr, nullptr, opsSmmuLock, opsSmmuUnlock,\n"
+        "    };\n"
+        "    uint32_t cb = 0xFFFFFFFFu;\n"
+        "    const int rc = qcom_cam_smmu_ensure_bypass_range(&ops, 0ULL, 0ULL, &cb);\n"
+        "    unmapRegion(gCam.reg[QCOM_CAM_REG_APPS_SMMU]);\n"
+        "    if (rc != 0) {\n"
+        "        IOLog(\"[YUDI-CAM] lazy SMMU pre-arm failed rc=%d\\n\", rc);\n"
+        "        return rc;\n"
+        "    }\n"
+        "    gCam.lazySmmuCb = cb;\n"
+        "    gCam.lazyMode = true;\n"
+        "    native_camera_stats[0] = 3; /* lazy-armed (0 mW hardware off until first capture) */\n"
+        "    native_camera_stats[14] = static_cast<int32_t>(cb);\n"
+        "    IOLog(\"[YUDI-CAM] lazy armed: apps-smmu cb=%u (0 mW until first capture)\\n\", cb);\n"
+        "    return 0;\n"
+        "}\n"
+        "\n"
+        "extern \"C\" int qcom_camera_probe(void)\n"
+        "{\n"
+        "    if (gCam.initialized) return 0;\n"
+        "    if (__atomic_exchange_n(&gCam.probeInProgress, 1u, __ATOMIC_ACQ_REL) != 0u) {\n"
+        "        for (unsigned w = 0u; w < 200u && __atomic_load_n(&gCam.probeInProgress, __ATOMIC_ACQUIRE); ++w) {\n"
+        "            IOSleep(10u);\n"
+        "        }\n"
+        "        return gCam.initialized ? 0 : -11;\n"
+        "    }\n"
+        "    gCam.lock = IOLockAlloc();",
+    ),
+    (
+        "        native_camera_stats[0] = -1;\n"
+        "        return -1;\n"
+        "    }\n"
+        "    if (!mapAllHardware()) {\n"
+        "        unmapAllHardware();\n"
+        "        IOLockFree(gCam.lock);\n"
+        "        gCam.lock = nullptr;\n"
+        "        native_camera_stats[0] = -2;\n"
+        "        return -2;\n"
+        "    }\n"
+        "\n"
+        "    uint8_t *dbCopy = static_cast<uint8_t *>(IOMallocData(SM8550_CAM_SZ_CMD_DB));\n"
+        "    if (!dbCopy) {\n"
+        "        unmapAllHardware();\n"
+        "        IOLockFree(gCam.lock);\n"
+        "        gCam.lock = nullptr;\n"
+        "        native_camera_stats[0] = -3;\n"
+        "        return -3;\n"
+        "    }",
+        "        native_camera_stats[0] = -1;\n"
+        "        __atomic_store_n(&gCam.probeInProgress, 0u, __ATOMIC_RELEASE);\n"
+        "        return -1;\n"
+        "    }\n"
+        "    if (!mapAllHardware()) {\n"
+        "        unmapAllHardware();\n"
+        "        IOLockFree(gCam.lock);\n"
+        "        gCam.lock = nullptr;\n"
+        "        native_camera_stats[0] = -2;\n"
+        "        __atomic_store_n(&gCam.probeInProgress, 0u, __ATOMIC_RELEASE);\n"
+        "        return -2;\n"
+        "    }\n"
+        "\n"
+        "    uint8_t *dbCopy = static_cast<uint8_t *>(IOMallocData(SM8550_CAM_SZ_CMD_DB));\n"
+        "    if (!dbCopy) {\n"
+        "        unmapAllHardware();\n"
+        "        IOLockFree(gCam.lock);\n"
+        "        gCam.lock = nullptr;\n"
+        "        native_camera_stats[0] = -3;\n"
+        "        __atomic_store_n(&gCam.probeInProgress, 0u, __ATOMIC_RELEASE);\n"
+        "        return -3;\n"
+        "    }",
+    ),
+    (
+        "        IOLockFree(gCam.lock);\n"
+        "        gCam.lock = nullptr;\n"
+        "        return rc;\n"
+        "    }",
+        "        IOLockFree(gCam.lock);\n"
+        "        gCam.lock = nullptr;\n"
+        "        __atomic_store_n(&gCam.probeInProgress, 0u, __ATOMIC_RELEASE);\n"
+        "        return rc;\n"
+        "    }",
+    ),
+    (
+        "extern \"C\" int qcom_camera_start(uint32_t idx)\n"
+        "{\n"
+        "    if (!gCam.initialized || idx >= QCOM_CAM_ACTIVE_STREAMS) return -1;",
+        "extern \"C\" int qcom_camera_start(uint32_t idx)\n"
+        "{\n"
+        "    if (idx >= QCOM_CAM_ACTIVE_STREAMS) return -1;\n"
+        "    if (!gCam.initialized && gCam.lazyMode) {\n"
+        "        IOLog(\"[YUDI-CAM] lazy bringup triggered by start(%u)\\n\", idx);\n"
+        "        const int prc = qcom_camera_probe();\n"
+        "        if (prc != 0) return prc;\n"
+        "    }\n"
+        "    if (!gCam.initialized) return -1;",
+    ),
+    (
+        "    out->rear_probed     = gCam.pipe.streams[0].probed;\n"
+        "    out->rear_chip_id    = gCam.pipe.streams[0].chip_id;\n"
+        "    out->rear_probe_err  = gCam.pipe.streams[0].probe_err;\n"
+        "    out->front_probed    = gCam.pipe.streams[1].probed;",
+        "    if (!gCam.initialized && gCam.lazyMode) {\n"
+        "        out->smmu_cb      = gCam.lazySmmuCb;\n"
+        "        out->rear_probed  = 1u;\n"
+        "        out->front_probed = 1u;\n"
+        "        return;\n"
+        "    }\n"
+        "    out->rear_probed     = gCam.pipe.streams[0].probed;\n"
+        "    out->rear_chip_id    = gCam.pipe.streams[0].chip_id;\n"
+        "    out->rear_probe_err  = gCam.pipe.streams[0].probe_err;\n"
+        "    out->front_probed    = gCam.pipe.streams[1].probed;",
+    ),
+    (
         "    /* Park both sensors safely in low-power reset with MCLK2/MCLK4 gated until streaming starts */\n"
         "    qcom_cam_pipeline_idle(&gCam.pipe);\n"
         "    gCam.initialized = true;\n"
@@ -1911,13 +1905,13 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "    syncStats();\n"
         "    return 0;",
         "    /* Park both sensors safely in low-power reset with MCLK1/2/5 gated until streaming starts */\n"
-        "    {\n"
-        "        unsigned camDeep = 1u;\n"
-        "        PE_parse_boot_argn(\"cam-deep-idle\", &camDeep, sizeof(camDeep));\n"
-        "        qcom_cam_set_deep_idle(camDeep ? 1 : 0);\n"
-        "    }\n"
         "    qcom_cam_pipeline_idle(&gCam.pipe);\n"
+        "    if (gCam.lazySmmuCb != 0xFFFFFFFFu && gCam.pipe.smmu_cb == 0xFFFFFFFFu) {\n"
+        "        gCam.pipe.smmu_cb = gCam.lazySmmuCb;\n"
+        "        gCam.pipe.bringup.smmu_cb = gCam.lazySmmuCb;\n"
+        "    }\n"
         "    gCam.initialized = true;\n"
+        "    __atomic_store_n(&gCam.probeInProgress, 0u, __ATOMIC_RELEASE);\n"
         "    native_camera_stats[0] = 2;\n"
         "    syncStats();\n"
         "    IOLog(\"[YUDI-CAM] Titan 680 probed: rpmh=0x%x gdscr=0x%x pll0=0x%x cci0=0x%x \"\n"
@@ -2086,6 +2080,7 @@ def patch_camera_tree(cam_dst: Path, pkg_dst: Path, kits_dir: Path) -> None:
         ("include/QcomCamSensor.h", CAM_SENSOR_H_REPLS),
         ("src/QcomCamSensor.c", CAM_SENSOR_C_REPLS),
         ("src/QcomCamPipeline.c", CAM_PIPELINE_C_REPLS),
+        ("kernel/QcomCameraDarwin.h", CAM_DARWIN_H_REPLS),
         ("kernel/QcomCameraDarwin.cpp", CAM_DARWIN_CPP_REPLS),
     ):
         p = cam_dst / rel

@@ -712,6 +712,12 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_launchd_lists, CTLTYPE_STRING | CTLFLAG_RD |
 extern int sheng_cpufreq_snapshot_text(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs[6] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_cp_aperture[4] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_table_switches[8] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
+extern volatile uint64_t native_adreno_fence_wake[8] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_wptr_fence[4] __attribute__((weak_import));
+extern volatile uint32_t native_gpu_preempt[8] __attribute__((weak_import));
 extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
 extern volatile uint32_t native_vmm_hide_hits __attribute__((weak_import));
@@ -804,6 +810,34 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
     int n = snprintf(buf + off, cap - off,
                      "gpu opp=%u bw=%u dcvs_on=%u dcvs_lvl=%u mhz=%u busy=%u\\n",
                      opp, native_gpu_perf_vote[1], dcvs_on, dcvs_lvl, mhz, dcvs_busy);
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
+  }
+  if (&native_adreno_cp_aperture || &native_adreno_table_switches || &native_adreno_submit_us) {
+    const uint32_t ap0 = &native_adreno_cp_aperture ? native_adreno_cp_aperture[0] : 0u;
+    const uint32_t ap1 = &native_adreno_cp_aperture ? native_adreno_cp_aperture[1] : 0u;
+    const uint32_t ap2 = &native_adreno_cp_aperture ? native_adreno_cp_aperture[2] : 0u;
+    const uint32_t ap3 = &native_adreno_cp_aperture ? native_adreno_cp_aperture[3] : 0u;
+    const uint32_t tsCp = &native_adreno_table_switches ? native_adreno_table_switches[0] : 0u;
+    const uint32_t tsCpu = &native_adreno_table_switches ? native_adreno_table_switches[1] : 0u;
+    const uint32_t prOn = &native_gpu_preempt ? native_gpu_preempt[0] : 0xffu;
+    const uint32_t prIrq = &native_gpu_preempt ? native_gpu_preempt[1] : 0u;
+    const uint64_t subN = &native_adreno_submit_us ? native_adreno_submit_us[0] : 0ull;
+    const uint64_t subVal = &native_adreno_submit_us ? native_adreno_submit_us[1] : 0ull;
+    const uint64_t subWc = &native_adreno_submit_us ? native_adreno_submit_us[2] : 0ull;
+    const uint64_t subMnt = &native_adreno_submit_us ? native_adreno_submit_us[3] : 0ull;
+    const uint64_t subRng = &native_adreno_submit_us ? native_adreno_submit_us[5] : 0ull;
+    const uint64_t subTot = &native_adreno_submit_us ? native_adreno_submit_us[6] : 0ull;
+    const uint64_t fwIrq = &native_adreno_fence_wake ? native_adreno_fence_wake[0] : 0ull;
+    const uint64_t fwWoke = &native_adreno_fence_wake ? native_adreno_fence_wake[3] : 0ull;
+    const uint64_t fwSw = &native_adreno_fence_wake ? native_adreno_fence_wake[7] : 0ull;
+    const uint32_t wpWr = &native_adreno_wptr_fence ? native_adreno_wptr_fence[0] : 0u;
+    const uint32_t wpDrp = &native_adreno_wptr_fence ? native_adreno_wptr_fence[1] : 0u;
+    int n = snprintf(buf + off, cap - off,
+                     "gpu_prof ap=(%x,%x,%x,m=%u) ttbr=(cp=%u,cpu=%u) preempt=(on=%x,sw=%u,pass_sw=%llu) sub=(n=%llu,val=%llu,wc=%llu,mnt=%llu,rng=%llu,tot=%llu) wake=(irq=%llu,woke=%llu) wptr=(%u,drop=%u)\\n",
+                     ap0, ap1, ap2, ap3, tsCp, tsCpu, prOn, prIrq, (unsigned long long)fwSw,
+                     (unsigned long long)subN, (unsigned long long)subVal, (unsigned long long)subWc,
+                     (unsigned long long)subMnt, (unsigned long long)subRng, (unsigned long long)subTot,
+                     (unsigned long long)fwIrq, (unsigned long long)fwWoke, wpWr, wpDrp);
     if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&yudi_dpu81_stats && &yudi_dpu81_ubwc_diag) {

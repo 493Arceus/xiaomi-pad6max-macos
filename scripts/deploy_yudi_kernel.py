@@ -47,7 +47,7 @@ DEFAULT_KERNEL_ARGS = (
     "yudi-cdc=1 yudi-cdc-smmu=1 "
     "timebase-hz=24000000 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 "
     "data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 "
-    "gpu-power=9 gpu-ttbr=1 gpu-metal=1 fb-gpu=1 fb-bgra=1 fb-half=2 gpu-addon=1 "
+    "gpu-power=9 gpu-ttbr=2 gpu-metal=1 fb-gpu=1 fb-bgra=1 fb-half=2 gpu-addon=1 "
     "ci-mps=0 ca-triple-buffer=1 buttons=1 platform-sleep=0 bluetooth=1 slpi=1 cdsp=1 cam=1"
 )
 

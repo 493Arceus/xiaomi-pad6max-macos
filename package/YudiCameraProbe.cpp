@@ -19,7 +19,16 @@ static void cameraWorker(void *, wait_result_t)
 {
     /* Wait for QcomDwc3 / IOUSBHostFamily & apps-smmu initial load to settle before attaching virtual UVC. */
     IOSleep(5000);
-    if (qcom_camera_probe() == 0) {
+    unsigned lazy = 1u;
+    PE_parse_boot_argn("cam-lazy", &lazy, sizeof(lazy));
+    if (lazy) {
+        /* Stage 146 Lazy Camera Bringup: only program static apps-smmu IFE bypass SMRs (0 mW) before CDSP
+         * boots at T+35s, publish Virtual UVC Front/Rear immediately, and defer Titan 680 GDSC/PLL/PMIC
+         * power-up until first real camera capture (Photo Booth / FaceTime / `cam probe`). */
+        if (qcom_camera_prepare_smmu_only() == 0) {
+            sheng_uvc_start();
+        }
+    } else if (qcom_camera_probe() == 0) {
         sheng_uvc_start();
     }
     thread_terminate(current_thread());
