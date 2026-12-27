@@ -22,25 +22,69 @@ FW_PINS = {
     'qcom/gmu_gen70000.bin': {
         'bytes': 57272,
         'sha256': 'b2d3f0e2a98fd6259ab9ffef16df63265542e6cc9a970d53d476e823d432042a',
-        'url': 'https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/qcom/gmu_gen70000.bin',
+        'urls': [
+            'https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/qcom/gmu_gen70000.bin',
+            'https://raw.githubusercontent.com/wkennington/linux-firmware/master/qcom/gmu_gen70000.bin',
+            'https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/qcom/gmu_gen70000.bin',
+        ],
     },
     'qcom/a730_sqe.fw': {
         'bytes': 75924,
         'sha256': '4f8b288f340ff5b4881bed8dfea90bb4a1b967556ca2df6d07f4ed4e4a28d071',
-        'url': 'https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/qcom/a730_sqe.fw',
+        'urls': [
+            'https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/qcom/a730_sqe.fw',
+            'https://raw.githubusercontent.com/wkennington/linux-firmware/master/qcom/a730_sqe.fw',
+            'https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/qcom/a730_sqe.fw',
+        ],
     },
     'qcom/sm8475/Xiaomi/yudi/a730_zap.mbn': {
         'bytes': 11608,
         'sha256': '96d42f2177664daed1383a678e7689f12a15e3bbf2e89012c433b93654134e62',
-        'url': os.environ.get('YUDI_ZAP_URL', ''),
+        'urls': [os.environ['YUDI_ZAP_URL']] if os.environ.get('YUDI_ZAP_URL') else [],
     },
 }
 
+
+def _fetch_verified(key: str, pin: dict) -> bytes:
+    last_err = 'no URLs configured'
+    for url in pin['urls']:
+        try:
+            res = subprocess.run(
+                ['curl', '-fsSL', '--retry', '2', '--connect-timeout', '15', '--max-time', '45', url],
+                capture_output=True,
+                check=False,
+            )
+            if res.returncode == 0 and len(res.stdout) == pin['bytes'] and hashlib.sha256(res.stdout).hexdigest() == pin['sha256']:
+                print(f'Fetched {key} ({len(res.stdout)} bytes, verified) from {url}')
+                return res.stdout
+            last_err = f'curl rc={res.returncode} len={len(res.stdout)} url={url}'
+        except Exception as exc:
+            last_err = f'{exc} ({url})'
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'curl/8.0'})
+            blob = urllib.request.urlopen(req, timeout=25).read()
+            if len(blob) == pin['bytes'] and hashlib.sha256(blob).hexdigest() == pin['sha256']:
+                print(f'Fetched {key} ({len(blob)} bytes, verified via urllib) from {url}')
+                return blob
+            last_err = f'urllib mismatch len={len(blob)} sha={hashlib.sha256(blob).hexdigest()} url={url}'
+        except Exception as exc:
+            last_err = f'{exc} ({url})'
+    raise SystemExit(f'Failed to fetch verified firmware {key}: {last_err}')
+
+
 fw_dir = Path(os.environ.get('YUDI_FIRMWARE_DIR', str(ROOT / '.cache/firmware/yudi-gpu')))
+persist_fw_dir = Path(os.environ['WS_ROOT']) / 'yudi-gpu-fw' if os.environ.get('WS_ROOT') else None
 for key, pin in FW_PINS.items():
     dest = fw_dir / key
     if not dest.is_file() or hashlib.sha256(dest.read_bytes()).hexdigest() != pin['sha256']:
-        if not pin['url']:
+        if persist_fw_dir is not None:
+            cached = persist_fw_dir / key
+            if cached.is_file() and len(cached.read_bytes()) == pin['bytes'] and hashlib.sha256(cached.read_bytes()).hexdigest() == pin['sha256']:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(cached.read_bytes())
+                print(f'Reused cached {key} from {cached}')
+                continue
+        if not pin['urls']:
             if os.environ.get('YUDI_PLACEHOLDER_FW') == '1' and key.endswith('a730_zap.mbn'):
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(b'YUDI_OSS_PLACEHOLDER_ZAP_011608!' + b'\x00' * (pin['bytes'] - 32))
@@ -51,12 +95,12 @@ for key, pin in FW_PINS.items():
                 f'Xiaomi Pad 6 Max 14 vendor partition (expected sha256={pin["sha256"]}) or set YUDI_FIRMWARE_DIR.'
             )
         dest.parent.mkdir(parents=True, exist_ok=True)
-        req = urllib.request.Request(pin['url'], headers={'User-Agent': 'curl/8.0'})
-        blob = urllib.request.urlopen(req, timeout=60).read()
-        if len(blob) != pin['bytes'] or hashlib.sha256(blob).hexdigest() != pin['sha256']:
-            raise SystemExit(f'Downloaded firmware {key} mismatch: {len(blob)} bytes, sha256={hashlib.sha256(blob).hexdigest()}')
+        blob = _fetch_verified(key, pin)
         dest.write_bytes(blob)
-        print(f'Fetched {key} ({len(blob)} bytes, verified)')
+        if persist_fw_dir is not None:
+            cached = persist_fw_dir / key
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            cached.write_bytes(blob)
 
 # 2. Generate SM8475 (yudi, Adreno 730v3) GMU, Command DB, Votes, and SMMU headers
 gmu_out = ROOT / 'build/sheng-gmu'
