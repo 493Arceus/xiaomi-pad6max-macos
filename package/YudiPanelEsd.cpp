@@ -355,6 +355,8 @@ int doProbe() {
     return rc;
 }
 
+static bool ungateDispCcClocks();
+
 int doRecover() {
     if (!gPanel.tlmm.va || !gPanel.dsi0.va || !gPanel.dsi1.va || !gPanel.dmaBuf.va)
         return -1;
