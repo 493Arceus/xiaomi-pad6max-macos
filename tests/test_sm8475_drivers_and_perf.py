@@ -39,7 +39,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         parts = re.findall(r'"([^"]*)"', m.group(1))
         args = "".join(parts)
         self.assertLessEqual(len(args), 990, f"DEFAULT_KERNEL_ARGS too long: {len(args)}B")
-        for req in ("panel-esd=1", "dpu-vblank=0", "ir3-debug=noaliastex", "vsync=120", "platform-sleep=0", "cpufreq-mem-bcm=0", "gpu-dcvs=1", "slpi=1", "cdsp=1", "cam=1"):
+        for req in ("panel-esd=1", "dpu-vblank=0", "ir3-debug=noaliastex", "vsync=120", "platform-sleep=0", "cpufreq-mem-bcm=1", "gpu-dcvs=1", "slpi=1", "cdsp=1", "cam=1"):
             self.assertIn(req, args)
         self.assertNotIn("-v", args.split(), "pure graphical boot: no console text overlay on sleep/wake")
         self.assertNotIn("vc-text=1", args)
@@ -727,8 +727,8 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         # 4. Boot/RAM/GPU-drag tuning + power efficiency + MiPPS fast charge + shader prewarm assets
         pol = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
         self.assertIn("dpu-vblank=0", pol)
-        self.assertIn("gpu-dcvs-display-top=0", pol)
-        self.assertIn("gpu-dcvs-active-min=1", pol)
+        self.assertIn("gpu-dcvs-display-top=1", pol)
+        self.assertIn("gpu-dcvs-active-min=4", pol)
         self.assertIn("charge-auth=1", pol)
         self.assertIn("com.apple.intelligencecontextd", pol)
         self.assertIn("com.apple.siri.SiriAUSP", pol)
@@ -846,7 +846,6 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
 
     def test_global_120hz_pacing_and_a730_gmem_policy(self) -> None:
         nm = (REPO / "scripts/apply_yudi_nativemetal_a730_patches.py").read_text(encoding="utf-8")
-        self.assertIn('if (!nm_v2_bootarg_set(\\"ca-free-wakeup=0\\")) {', nm)
         self.assertIn("constexpr uint64_t kPaceNs = 7500000ULL;", nm)
         self.assertIn("a740_high_tile_color_early A730 parity", nm)
         self.assertIn("fb_persistent_1x_ok A730 parity", nm)
@@ -854,12 +853,20 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("a730_compact_linear_fb_keep_gmem", nm)
         self.assertIn("(pass_draw_count <= 16u)", nm)
         self.assertNotIn("a730_linear_present_keep_gmem", nm)
-        self.assertIn("offload WindowServer commitAndWaitUntilSubmitted with event waits", nm)
-        self.assertIn("fix ca-free-wakeup ahead=start+effRefresh", nm)
-        self.assertIn("enable scheduled present on single-ring A730", nm)
+        # Stage 135 anti-freeze guards: never re-introduce WS event-wait offload / ca-free-wakeup default / A730 scheduled present
+        self.assertNotIn("offload WindowServer commitAndWaitUntilSubmitted with event waits", nm)
+        self.assertNotIn('if (!nm_v2_bootarg_set(\\"ca-free-wakeup=0\\")) {', nm)
+        self.assertNotIn("enable scheduled present on single-ring A730", nm)
 
         bwp = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
-        self.assertIn("gpu-dcvs-display-wake=1", bwp)
+        self.assertIn("gpu-dcvs-display-wake=2", bwp)
+        self.assertIn("gpu-dcvs-min=2", bwp)
+        wifi_plat = (REPO / "package/YudiWifiPlatform.cpp").read_text(encoding="utf-8")
+        self.assertIn("unsigned wifiPs = 0u;", wifi_plat)
+        ath = (REPO / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8")
+        self.assertIn("static int g_yudi_wifi_ps = 0;", ath)
+        batt_h = (REPO / "package/ShengBattmgr.h").read_text(encoding="utf-8")
+        self.assertIn("void sheng_battmgr_set_thermal_ua(ShengBattmgr *b, uint32_t limit_ua);", batt_h)
 
         stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("cfg.display_wake_mode != SHENG_GPU_DISPLAY_WAKE_ALWAYS || thermal_level >= 3u", stg)

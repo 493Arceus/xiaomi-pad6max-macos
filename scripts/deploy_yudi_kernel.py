@@ -42,7 +42,7 @@ DEFAULT_KERNEL_ARGS = (
     "aks=1 aks-data-identity=2 aks-keybag=1 offline-hid-input=1 offline-hid-home=1 "
     "touch=4 touch-hid=1 touch-poll=1 keyboard=1 keyboard-rails=1 keyboard-hall=1 "
     "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 dpu-vblank=0 "
-    "cpufreq=4 cpufreq-mem-bcm=0 cpufreq-e-min=1017 vsync=120 vsync-fixed=1 "
+    "cpufreq=4 cpufreq-mem-bcm=1 cpufreq-e-min=1017 vsync=120 vsync-fixed=1 "
     "gpu-dcvs=1 gpu-import-rw-coherent=1 ir3-debug=noaliastex "
     "yudi-cdc=1 yudi-cdc-smmu=1 "
     "timebase-hz=24000000 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 "
@@ -130,12 +130,12 @@ def pack_boot_image(
         return f"/workspace/yudi/{rel}"
 
     gpu_addon = gpu_addon_override or (
-        SCRATCH / "assets/flashable-26C5035r/nativemetal-addon-v14-p16384/desktop-addon-bt-lean.bin"
+        SCRATCH / "assets/flashable-26C5035r/nativemetal-addon-v11-p16384/desktop-addon-bt-lean.bin"
         if page_size == 16384
         else SCRATCH / "assets/flashable-26C5035r/nativemetal-addon-v4-p4096/desktop-addon-bt-lean.bin"
     )
     trustcache = trustcache_override or (
-        SCRATCH / "assets/flashable-26C5035r/trustcache-nativemetal-v14-bt-audio16k-npu-p16384.bin"
+        SCRATCH / "assets/flashable-26C5035r/trustcache-nativemetal-v11-bt-audio16k-npu-p16384.bin"
         if page_size == 16384
         else SCRATCH / "assets/flashable-26C5035r/trustcache-nativemetal-v4-bt-audio-p4096.bin"
     )

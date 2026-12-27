@@ -91,9 +91,9 @@ typedef struct {
     uint32_t suspend_sets;
     int32_t suspend_result;
     /* Charging thermal throttling writes via OP_BATTERY_SET (0x31):
-     *   prop 10 (BATT_CHG_CTRL_LIM): 0..max_level (-1 unmanaged)
+     *   prop 10 (BATT_CHG_CTRL_LIM): 0..max_level on SM8550, or 300000..ThermalLevelMax uA on SM8475 yudi (-1 unmanaged)
      *   prop 12 (BATT_CONSTANT_CURRENT): 300000..22000000 uA (0 unmanaged). */
-    int8_t thermal_wanted, thermal_acked, thermal_in_flight;
+    int32_t thermal_wanted, thermal_acked, thermal_in_flight;
     uint8_t thermal_tries;
     uint32_t thermal_sets;
     int32_t thermal_result;
@@ -143,8 +143,10 @@ void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
 void sheng_battmgr_set_charge_limit(ShengBattmgr *b, uint32_t limit_pct);
 /* Maximum thermal level reported by ADSP (prop 11), or SHENG_BATTMGR_THERMAL_MAX_DEFAULT (15) when unknown. */
 uint32_t sheng_battmgr_thermal_level_max(const ShengBattmgr *b);
-/* Queue ADSP BATT_CHG_CTRL_LIM (prop 10): < 0 unmanaged, 0..max_level active. */
+/* Queue ADSP BATT_CHG_CTRL_LIM (prop 10): < 0 unmanaged, 0..max_level active (index mode). */
 void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level);
+/* Queue ADSP BATT_CHG_CTRL_LIM (prop 10) in microamps (SM8475 yudi uA mode when ThermalLevelMax >= 1 A). */
+void sheng_battmgr_set_thermal_ua(ShengBattmgr *b, uint32_t limit_ua);
 /* Queue ADSP BATT_CONSTANT_CURRENT (prop 12): 0 unmanaged, else clamped to 300000..22000000 uA. */
 void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua);
 /* Non-zero while any request (read or write) is awaiting an ADSP reply. */

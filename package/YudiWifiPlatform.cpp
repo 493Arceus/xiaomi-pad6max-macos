@@ -1102,7 +1102,7 @@ void wifiWorker(void *arg, wait_result_t) {
     gWifi.initDeadline = nowMs() + 90000ULL;
     native_yudi_wifi_stats[0] = 60;
     {
-        unsigned wifiPs = 1u;
+        unsigned wifiPs = 0u;
         (void)PE_parse_boot_argn("wifi-ps", &wifiPs, sizeof wifiPs);
         if (&nw_wifi_set_ps) nw_wifi_set_ps(wifiPs != 0u ? 1 : 0);
     }
@@ -1218,9 +1218,9 @@ void wifiWorker(void *arg, wait_result_t) {
             } else if (idleMs < 500ULL) {
                 waitUs = 1000u;
             } else if (panelOff && idleMs >= 1000ULL) {
-                waitUs = 8000u;
+                waitUs = 2000u;
             } else {
-                waitUs = 4000u;
+                waitUs = 1000u;
             }
             waitWorker(waitUs);
         }

@@ -549,87 +549,13 @@ def main() -> None:
         patch_replace(emitter_path, old_e, new_e, lbl)
 
     # 5d. NativeAdrenoMetalV2.mm: report accurate Qualcomm Adreno 730 device & product name,
-    #     enable TILE6_3 mipmaps, enable ca-free-wakeup early WindowServer pacing by default
-    #     (runtime-toggleable via /tmp/nm_disable_free_wakeup or ca-free-wakeup=0), raise
-    #     trivial-present spin-loop pace ceiling from 60 Hz (16.67 ms) to ~133 Hz (7.5 ms),
-    #     allow already-satisfied MTLSharedEvent waits in WindowServer commitAndWaitUntilSubmitted
-    #     to offload to PRI 79R _rtSubmitExecutor, and enable scheduled-time CAMetalDrawable
-    #     present on A730 when dual-ring preemption is inactive.
+    #     enable TILE6_3 mipmaps, and raise trivial-present spin-loop pace ceiling from 60 Hz
+    #     (16.67 ms) to ~133 Hz (7.5 ms).
+    #     NOTE (Stage 135 root-cause fix): Do NOT enable ca-free-wakeup by default, single-ring A730
+    #     scheduled present, or WindowServer commitAndWaitUntilSubmitted offloading of _hasEventWaits
+    #     CBs — on SM8475 + macOS 27.3 those caused "[Watchdog] display 1 has become stuck after
+    #     10.00s of unreadiness (2380 failures)" + CoreAnimation synchronize timeouts!
     objc_mm = nm / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
-    patch_replace(
-        objc_mm,
-        "    if (dev && (nm_v2_device_status_flags(dev) & (1u << 2)) != 0u) {\n"
-        "        return NO;\n"
-        "    }\n"
-        "    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;",
-        "    if (dev && (nm_v2_device_status_flags(dev) & (1u << 2)) != 0u) {\n"
-        "        return NO;\n"
-        "    }\n"
-        "    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO730_CHIP_ID) ? YES : NO;",
-        "NativeAdrenoMetalV2.mm enable scheduled present on single-ring A730",
-    )
-    patch_replace(
-        objc_mm,
-        "            BOOL canAsync = NO;\n"
-        "            NMV2_LOCK(self) {\n"
-        "                canAsync = (!_hasDirectCaptureWrite &&\n"
-        "                            _presentedDrawables.count == 0 &&\n"
-        "                            !_hasEventWaits &&\n"
-        "                            _curBatchShadowSyncs.count == 0 &&\n"
-        "                            _committedShadowWriteRoots.count == 0 &&\n"
-        "                            _error == nil);\n"
-        "            }",
-        "            BOOL canAsync = NO;\n"
-        "            NMV2_LOCK(self) {\n"
-        "                BOOL hasCpuBlitSeg = NO;\n"
-        "                for (NMV2CmdSegment *seg in _segments) {\n"
-        "                    if (seg && seg->_kind == kNMV2SegCpuBlit) { hasCpuBlitSeg = YES; break; }\n"
-        "                }\n"
-        "                // Inside beginExternalUpdate..finishExternalUpdate, finishExternalUpdate strictly\n"
-        "                // drains _rtSubmitExecutor via nm_v2_ws_drain_pending_submits() before DPU scanout,\n"
-        "                // so offloading client MTLSharedEvent waits to _rtSubmitExecutor overlaps event\n"
-        "                // wait + PM4 emit + kernel submit with WindowServer main-thread work (zero race).\n"
-        "                canAsync = (!_hasDirectCaptureWrite &&\n"
-        "                            _presentedDrawables.count == 0 &&\n"
-        "                            !hasCpuBlitSeg &&\n"
-        "                            _curBatchShadowSyncs.count == 0 &&\n"
-        "                            _committedShadowWriteRoots.count == 0 &&\n"
-        "                            _error == nil);\n"
-        "            }",
-        "NativeAdrenoMetalV2.mm offload WindowServer commitAndWaitUntilSubmitted with event waits",
-    )
-    patch_replace(
-        objc_mm,
-        "    const bool profCommitSub = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&\n"
-        "                               pthread_equal(pthread_self(), gNmCpuProf.mainTid);",
-        "    const bool profCommitSub = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0) &&\n"
-        "                               nm_v2_is_window_server_proc();",
-        "NativeAdrenoMetalV2.mm measure COMMIT_SUB seeds/ffi on WS async submit thread too",
-    )
-    patch_replace(
-        objc_mm,
-        "    // 3. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime early-wakeup phase hook\n"
-        "    if (nm_v2_bootarg_set(\"ca-free-wakeup=1\")) {",
-        "    // 3. ca-free-wakeup -> CAWindowServerDisplay nextWakeupTime early-wakeup phase hook\n"
-        "    // Enabled by default on yudi 120 Hz panel (disable with ca-free-wakeup=0 or /tmp/nm_disable_free_wakeup).\n"
-        "    if (!nm_v2_bootarg_set(\"ca-free-wakeup=0\")) {",
-        "NativeAdrenoMetalV2.mm enable ca-free-wakeup by default for 120Hz WindowServer pacing",
-    )
-    patch_replace(
-        objc_mm,
-        "            const double due = start + effRefresh - 0.0005;\n"
-        "            const double ahead = start + 1.25 * effRefresh + 0.001;\n"
-        "            if (now < due) return due < grid ? due : grid;\n"
-        "            return now > ahead ? now : ahead;",
-        "            // Remove artificial +0.25*effRefresh+1ms (+3.08ms @ 120Hz -> 87.6 FPS cap) sleep penalty\n"
-        "            // on frames finishing between 7.83ms and 11.42ms: wake at start+effRefresh (8.33ms = 120Hz)\n"
-        "            // or immediately if already past the 120Hz deadline.\n"
-        "            const double due = start + effRefresh - 0.0005;\n"
-        "            const double ahead = start + effRefresh;\n"
-        "            if (now < due) return due < grid ? due : grid;\n"
-        "            return now > ahead ? now : ahead;",
-        "NativeAdrenoMetalV2.mm fix ca-free-wakeup ahead=start+effRefresh (removes 87.6 FPS cap)",
-    )
     patch_replace(
         objc_mm,
         "                            constexpr uint64_t kPaceNs = 16666667ULL; // 60 Hz\n"

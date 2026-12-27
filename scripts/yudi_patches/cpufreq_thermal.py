@@ -47,7 +47,7 @@ CF_REPLS = [
      '    unsigned first = 0;\n'
      '    while (first + 1 < l.count && l.khz[first] < domFloor) ++first;'),
     ('    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 1, d2ShedTurbo = 0;',
-     '    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 0, thermalLegacy = 0, eShedEn = 1, goldShedEn = 0, d2ShedTurbo = 0;'),
+     '    unsigned boostEn = 0, boostMaxC = 95, boostResumeC = 0, memBcmEn = 1, thermalLegacy = 0, eShedEn = 1, goldShedEn = 0, d2ShedTurbo = 0;'),
     ('    if (cachedSnap) {\n'
      '        if (!cachedValid) {\n'
      '            gBoostThermalLatched[d] = true;\n'

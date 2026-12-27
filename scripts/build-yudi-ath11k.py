@@ -481,10 +481,10 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     assert addba_anchor in sta, 'nw_sta.c missing deauth/disassoc anchor for ADDBA'
     sta = sta.replace(addba_anchor, addba_handler + addba_anchor, 1)
 
-    # Stage 133: WCN6855 hardware 802.11 Dynamic Power Save (200 ms inactivity -> DTIM radio sleep;
-    # wakes in <1 ms on TX/RX, zero throughput penalty, saves ~0.4-0.6 W idle; opt-out via wifi-ps=0).
+    # Stage 133/135: WCN6855 hardware 802.11 Dynamic Power Save hook (default OFF because
+    # calling BSS_CHANGED_PS inside finish_authorized() deadlocks ath11k on SM8475; opt-in via wifi-ps=1).
     ps_ctrl = (
-        'static int g_yudi_wifi_ps = 1;\n'
+        'static int g_yudi_wifi_ps = 0;\n'
         'void nw_wifi_set_ps(int enable) {\n'
         '  g_yudi_wifi_ps = enable ? 1 : 0;\n'
         '  if (C.state == NW_STA_UP && g_hw && g_vif) {\n'
