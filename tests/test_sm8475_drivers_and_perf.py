@@ -889,6 +889,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("IOSleep(panelOff?25u:1u);", patcher)
         ath = (REPO / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8")
         self.assertIn("static int g_yudi_wifi_ps = 0;", ath)
+        self.assertIn("if (C.secure && C.state >= NW_STA_KEYS) handle_eapol(skb->data + 14, skb->len - 14);", ath)
         batt_py = (REPO / "scripts/yudi_patches/battery_fastcharge.py").read_text(encoding="utf-8")
         self.assertNotIn("sheng_battmgr_set_thermal_ua", batt_py)
         self.assertIn("sheng_battmgr_set_thermal_level(&bm, ctOut.thermal_level);", batt_py)
