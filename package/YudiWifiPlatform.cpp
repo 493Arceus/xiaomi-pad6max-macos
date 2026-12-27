@@ -1102,7 +1102,7 @@ void wifiWorker(void *arg, wait_result_t) {
     gWifi.initDeadline = nowMs() + 90000ULL;
     native_yudi_wifi_stats[0] = 60;
     unsigned wifiPs = 0u;
-    unsigned wifiStandbyPs = 1u;
+    unsigned wifiStandbyPs = 0u; // Default OFF: WMI_STA_PS_MODE_ENABLED without MHI wake freezes SM8475 PCIe NOC
     (void)PE_parse_boot_argn("wifi-ps", &wifiPs, sizeof wifiPs);
     (void)PE_parse_boot_argn("wifi-standby-ps", &wifiStandbyPs, sizeof wifiStandbyPs);
     if (&nw_wifi_set_ps) nw_wifi_set_ps(wifiPs != 0u ? 1 : 0);

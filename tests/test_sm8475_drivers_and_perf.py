@@ -896,6 +896,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         kb_py = (REPO / "scripts/yudi_patches/keyboard.py").read_text(encoding="utf-8")
         self.assertIn("if (panelOff && !active) IOSleep(100);", kb_py)
         self.assertIn("const uint64_t fallbackMs = panelOff ? 1000u : 50u;", kb_py)
+        self.assertIn("unsigned wifiStandbyPs = 0u;", wifi_plat)
         self.assertIn("wifi-standby-ps", wifi_plat)
         self.assertIn("native_yudi_wifi_stats[10] = psApplied;", wifi_plat)
         cf_py = (REPO / "scripts/yudi_patches/cpufreq_thermal.py").read_text(encoding="utf-8")
