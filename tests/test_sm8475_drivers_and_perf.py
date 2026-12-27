@@ -1009,6 +1009,14 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertNotIn("CAMCC_TITAN_TOP_GDSCR) | 1U", cam_py)
         self.assertIn("qcom_camera_prepare_smmu_only", cam_py)
         self.assertTrue((REPO / "tools/tuning/install_yudi_hidpi.sh").is_file())
+        v15_py = (REPO / "scripts/build_yudi_v15_addon.py").read_text(encoding="utf-8")
+        self.assertIn("DisplayProductID-756e6b6e", v15_py)
+        self.assertIn("org.unixnu.yudi-display-p3.plist", v15_py)
+        self.assertIn("00000f00000009600000000900a00000", v15_py)
+        self.assertIn("00000d20000008340000000900a00000", v15_py)
+        self.assertIn("00000b40000007080000000900a00000", v15_py)
+        self.assertIn("00000a00000006400000000900a00000", v15_py)
+        self.assertIn("00000800000005000000000900a00000", v15_py)
 
 
 if __name__ == "__main__":
