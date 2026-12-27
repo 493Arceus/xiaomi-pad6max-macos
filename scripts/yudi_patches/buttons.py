@@ -226,7 +226,7 @@ BTN_REPLS = [
         '            // sleeping the display reliably on BOTH Desktop and Lock Screen on ARM64 macOS 27.3.\n'
         '            if (IOPlatformExpert *pe = IOService::getPlatform()) {\n'
         '                pe->setProperty("YudiPowerSleepSeq", static_cast<uint64_t>(static_cast<uint32_t>(seq)), 32);\n'
-        '                pe->messageClients(kIOMessageServicePropertyChange, pe, reinterpret_cast<void *>(static_cast<uintptr_t>(static_cast<uint32_t>(seq))));\n'
+        '                pe->messageClients(kIOMessageServicePropertyChange, nullptr, 0);\n'
         '            }\n'
         '            if (OSDictionary *match = IOService::serviceMatching("IODisplayWrangler")) {\n'
         '                if (IOService *wrangler = IOService::copyMatchingService(match)) {\n'
