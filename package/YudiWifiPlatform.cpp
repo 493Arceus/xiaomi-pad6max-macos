@@ -1212,7 +1212,7 @@ void wifiWorker(void *arg, wait_result_t) {
                                    __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
             uint32_t waitUs;
             if (irqLive) {
-                waitUs = active ? 100u : (panelOff ? 500000u : 200000u);
+                waitUs = active ? 100u : 25000u;
             } else if (idleMs < 50ULL) {
                 waitUs = 10u;
             } else if (idleMs < 500ULL) {

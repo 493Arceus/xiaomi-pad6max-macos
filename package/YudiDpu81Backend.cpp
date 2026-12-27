@@ -1122,7 +1122,6 @@ const NativeDpuBackendOps gYudiDpu81Ops = {
     native_dpu::kBackendAbiVersionV2,
     sizeof(NativeDpuBackendOps),
     native_dpu::kCapMultiLayer |
-        native_dpu::kCapDefaultMultiLayer |
         native_dpu::kCapUbwcDirect |
         native_dpu::kCapUbwcCompanion |
         native_dpu::kCapFastFlip |
@@ -1147,7 +1146,7 @@ const NativeDpuBackendOps gYudiDpu81Ops = {
     dpu81FrameCounter,
     dpu81ReserveScanout,
     native_dpu::kDefaultSlotMaskMultiDpSafe, // slots 0..3 & 8..11 (8 slots, DP-safe)
-    native_dpu::kMaxLayers,                  // default 4 layers (dpu-layers=1 opts out)
+    1u,                                      // default 1 layer on macOS 27.3 (avoids CursorPlane=1 Swap Queue deadlock & unlocks gopDirectPipeline; dpu-layers=4 opts in)
 };
 
 } // namespace

@@ -62,7 +62,9 @@ int main() {
     const NativeDpuBackendOps *ops = yudi_dpu81_backend_ops();
     assert(nativeDpuBackendOpsValid(ops));
     assert(nativeDpuBackendHasV2(ops));
-    assert(nativeDpuBackendDefaultLayers(ops) == 4u);
+    assert(nativeDpuBackendDefaultLayers(ops) == 1u);
+    assert((ops->capabilities & native_dpu::kCapMultiLayer) != 0u);
+    assert((ops->capabilities & native_dpu::kCapDefaultMultiLayer) == 0u);
     assert(nativeDpuBackendSlotMask(ops, true) == native_dpu::kDefaultSlotMaskMultiDpSafe);
     assert(strcmp(ops->name, "sm8475-dpu81-yudi") == 0);
 

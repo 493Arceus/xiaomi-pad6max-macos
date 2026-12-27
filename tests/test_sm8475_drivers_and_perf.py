@@ -860,13 +860,16 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
 
         bwp = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
         self.assertIn("gpu-dcvs-display-wake=2", bwp)
-        self.assertIn("gpu-dcvs-min=2", bwp)
+        self.assertIn("gpu-dcvs-min=1", bwp)
+        self.assertIn("cpufreq-min=300", bwp)
         wifi_plat = (REPO / "package/YudiWifiPlatform.cpp").read_text(encoding="utf-8")
         self.assertIn("unsigned wifiPs = 0u;", wifi_plat)
+        self.assertIn("waitUs = active ? 100u : 25000u;", wifi_plat)
         ath = (REPO / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8")
         self.assertIn("static int g_yudi_wifi_ps = 0;", ath)
         batt_py = (REPO / "scripts/yudi_patches/battery_fastcharge.py").read_text(encoding="utf-8")
         self.assertNotIn("sheng_battmgr_set_thermal_ua", batt_py)
+        self.assertIn("sheng_battmgr_set_thermal_level(&bm, ctOut.thermal_level);", batt_py)
         self.assertIn("sheng_battmgr_set_fcc_ua(&bm, ctOut.fcc_ua);", batt_py)
 
         stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
@@ -896,11 +899,12 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             "native_dpu_retain_ubwc_companion",
             "native_dpu_ubwc_companion_matches",
             "kBackendAbiVersionV2",
-            "kCapDefaultMultiLayer",
+            "kCapMultiLayer",
             "kLmBlendOpPremulti",
             "sheng_dpu9_backend_probe",
         ):
             self.assertIn(sym, dpu)
+        self.assertNotIn("kCapDefaultMultiLayer", dpu, "macOS 27.3 must default to 1-layer (dpu-layers=4 opt-in)")
 
         patcher = (REPO / "scripts/patch_unixnu_sm8475.py").read_text(encoding="utf-8")
         self.assertIn('txt.replace("kDpuSlots = 4,", "kDpuSlots = 12,", 1)', patcher)

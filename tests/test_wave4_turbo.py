@@ -103,15 +103,15 @@ class TestWave4Turbo(unittest.TestCase):
         self.assertNotIn("static char agent_jobs[", src)
         self.assertIn("*c=='_'", src)
 
-        # Verify builtin Stage 135 freeze-free GPU + CPU + MiPPS fast-charge & Apple ID vmm-hide knobs
+        # Verify builtin Stage 137 freeze-free + 1.4W idle + MiPPS fast-charge & Apple ID vmm-hide knobs
         for knob in (
             "gpu-dcvs-span=1",
-            "gpu-dcvs-min=2",
+            "gpu-dcvs-min=1",
             "gpu-dcvs-active-min=4",
             "gpu-dcvs-display-top=1",
             "gpu-dcvs-display-wake=2",
             "gpu-dcvs-boost-ms=800",
-            "cpufreq-min=1017",
+            "cpufreq-min=300",
             "cpufreq-d1-lmh-cap=0",
             "cpufreq-frame-pct=70",
             "cpufreq-boost-ms=800",
