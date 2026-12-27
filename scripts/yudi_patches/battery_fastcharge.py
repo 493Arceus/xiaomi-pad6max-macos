@@ -78,6 +78,7 @@ SHENG_BATTERY_YUDI_REPLS = [
         '            putI32("UsbMv", native_charger_stats[6]);\n'
         '            putI32("UsbMa", native_charger_stats[7]);\n'
         '            putI32("ThermalLevel", native_charger_stats[10]);\n'
+        '            putI32("ThermalLevelMax", ((bm.valid >> BmThermalLevelMax) & 1ull) ? bm.value[BmThermalLevelMax] : -1);\n'
         '            putI32("ChargeCurrentMa", native_charger_stats[11]);\n'
         '            putI32("AdapterWatts", native_charger_stats[12]);\n'
         '            putI32("AuthFlags", native_charger_stats[13]);\n'
@@ -124,9 +125,10 @@ SHENG_BATTERY_YUDI_REPLS = [
         '            ctIn.dt_ms = dtMs > 60000u ? 60000u : dtMs;\n'
         '            ctIn.max_level = sheng_battmgr_thermal_level_max(&bm);\n'
         '            ShengCtOutput ctOut = {};\n'
-        '            sheng_charge_thermal_step(&chargeThermal, &ctIn, &ctOut);\n'
+        '            sheng_ct_step(&chargeThermal, &ctIn, &ctOut);\n'
         '            if (ctOut.write_due) {\n'
-        '                sheng_battmgr_set_thermal_level(&bm, (int)ctOut.thermal_level);\n'
+        '                /* SM8475 yudi: BATT_CHG_CTRL_LIM (prop 10) is uA on SM8475 (NOT 0..15 index), so only\n'
+        '                 * drive BATT_CONSTANT_CURRENT (prop 12, 300..22000 mA) via sheng_battmgr_set_fcc_ua. */\n'
         '                sheng_battmgr_set_fcc_ua(&bm, ctOut.fcc_ua);\n'
         '            }\n'
         '        }\n'
@@ -142,7 +144,7 @@ SHENG_BATTERY_YUDI_REPLS = [
     (
         '                self->pump();\n'
         '                self->refresh->setTimeoutMS(kRefreshMs);',
-        '                sheng_charge_thermal_init(&self->chargeThermal);\n'
+        '                sheng_ct_init(&self->chargeThermal);\n'
         '                self->ctLastMs = 0;\n'
         '                self->pump();\n'
         '                self->refresh->setTimeoutMS(kRefreshChgMs);',

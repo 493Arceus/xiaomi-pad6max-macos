@@ -22,11 +22,11 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmUsbCurrent] = {SHENG_BATTMGR_OP_USB_GET, 3, 0},
     [BmTimeToEmpty] = {SHENG_BATTMGR_OP_BATTERY_GET, 21, 0},
     [BmTimeToFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 20, 0},
-    /* the fuel gauges: remaining and full charge of each (mAh) */
-    [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8a, 0},
-    [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0x8b, 0},
-    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 0},
-    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},
+    /* SM8475 yudi dual fuel gauges: XM_PROP_FG1_RM/FCC (0x82/0x83), XM_PROP_FG2_RM/FCC (0xa2/0xa3) */
+    [BmGauge1Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0x82, 0},
+    [BmGauge1Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0x83, 0},
+    [BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa2, 0},
+    [BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa3, 0},
     [BmFull] = {SHENG_BATTMGR_OP_BATTERY_GET, 18, 1},
     [BmDesign] = {SHENG_BATTMGR_OP_BATTERY_GET, 17, 1},
     [BmCycles] = {SHENG_BATTMGR_OP_BATTERY_GET, 16, 1},
@@ -37,10 +37,10 @@ static const struct {uint8_t opcode, property, slow;} kFields[BmFields] = {
     [BmThermalLevel] = {SHENG_BATTMGR_OP_BATTERY_GET, 10, 0},
     [BmChargeCurrent] = {SHENG_BATTMGR_OP_BATTERY_GET, 12, 0},
     [BmRealType] = {SHENG_BATTMGR_OP_BOARD_GET, 0x07, 0},
-    [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, 0x33, 0},
-    [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 0x18, 0},
-    [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},
-    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa5, 1},
+    [BmPowerMax] = {SHENG_BATTMGR_OP_BOARD_GET, 0x30, 0},       /* SM8475 XM_PROP_POWER_MAX */
+    [BmPdVerified] = {SHENG_BATTMGR_OP_BOARD_GET, 0x15, 0},     /* SM8475 XM_PROP_PD_VERIFED */
+    [BmAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x03, 1},      /* SM8475 XM_PROP_AUTHENTIC */
+    [BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0x95, 1}, /* SM8475 XM_PROP_SLAVE_AUTHENTIC */
     [BmInputSuspend] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_INPUT_SUSPEND, 0},
     [BmSmartChg] = {SHENG_BATTMGR_OP_BOARD_GET, SHENG_BATTMGR_SMART_CHG, 0},
     [BmHealth] = {SHENG_BATTMGR_OP_BATTERY_GET, 1, 1},
@@ -84,6 +84,7 @@ void sheng_battmgr_init(ShengBattmgr *b)
 
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached)
 {
+    if (!SHENG_BATTMGR_KEYBOARD_PLUGIN) return;
     attached = attached != 0;
     if (b->keyboard_wanted == attached) return;
     b->keyboard_wanted = (int8_t)attached;

@@ -2,8 +2,12 @@
 #include "ShengChargeAuth.h"
 #include <string.h>
 
-enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, SlaveAuthentic = 0xa5,
-      PdVerified = 0x18, FastchgMode = 0x2b, VdmState = 0x1a};
+/* SM8475 (yudi) Xiaomi XM_PROP indices (hardware-verified against qti_battery_charger.h & live ADSP):
+ * shifted -3 vs SM8550 for VDM/PD/CP props, 0x95 for XM_PROP_SLAVE_AUTHENTIC, 0x87 for FG1_FAST_CHARGE. */
+enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 0x01, Authentic = 0x03, SlaveAuthentic = 0x95,
+      VdmBase = 0x09, VdmAuth = 0x0e, VdmVerified = 0x0f, VdmComp = 0x10, VdmReverse = 0x11,
+      AdapterId = 0x13, AdapterSvid = 0x14, PdVerified = 0x15, Pdo2 = 0x16, VdmState = 0x17,
+      FastchgMode = 0x28};
 enum {
     FgRetryMs = 200,
     FgSettleMs = 1400,
@@ -23,8 +27,8 @@ enum {
     MippsRetryMs = 1000
 };
 static const uint8_t diagnostic_properties[ChargeDiagnosticCount] = {
-    0x17, 0x19, 0x16, 0x32, 0x33, 0x2b, 0x31, 0xe7, 0x1b, 0x1c, 0x1d, 0x1e, 0x20, 0x23,
-    0x8f, 0x0d, 0x0e, 0x0f
+    AdapterSvid, Pdo2, AdapterId, 0x2f, 0x30, FastchgMode, 0x2e, 0x2e, 0x18, 0x19, 0x1a, 0x1b, 0x1d, 0x20,
+    0x87, 0x0a, 0x0b, 0x0c
 };
 /* Public protocol constants from xiaomi-mipps-auth / SharkyWoA qcom_battmgr_mipps.c. */
 static const char *const gauge_keys[] = {
@@ -218,7 +222,7 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
     case ChargeCheckFastchg:
         return scalar(a, out, Get, FastchgMode, 0);
     case ChargeAdapterCheck:
-        return scalar(a, out, Get, a->diagnostic_valid & (1u << ChargePdo2) ? 0x17 : 0x19, 0);
+        return scalar(a, out, Get, a->diagnostic_valid & (1u << ChargePdo2) ? AdapterSvid : Pdo2, 0);
     case ChargeHostRole:
         if (a->host_ready > 0) {
             a->tries = 0; a->state = ChargeAdapterCheck; a->due_ms = now + HostRoleSettleMs;
@@ -236,8 +240,8 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
         }
         a->due_ms = now + 50; return 0;
     case ChargeVdmWrite:
-        if (a->vdm_command <= 3) return scalar(a, out, Set, 0x0c + a->vdm_command, 0);
-        request(a, out, Set, 0x0c + a->vdm_command, 32);
+        if (a->vdm_command <= 3) return scalar(a, out, Set, VdmBase + a->vdm_command, 0);
+        request(a, out, Set, VdmBase + a->vdm_command, 32);
         if (a->vdm_command == 4) {
             uint8_t seed[16]; unhex(seed, session_seeds[a->seed_index], 16); vdm_words(out + 16, seed);
         } else {
@@ -247,15 +251,15 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
     case ChargeVdmState:
         return scalar(a, out, Get, VdmState, 0);
     case ChargeVdmDigest:
-        return request(a, out, Get, 0x11, 32);
+        return request(a, out, Get, VdmAuth, 32);
     case ChargeAdapterId:
-        return scalar(a, out, Get, 0x16, 0);
+        return scalar(a, out, Get, AdapterId, 0);
     case ChargeVerified:
-        return scalar(a, out, Set, 0x12, a->adapter_verified);
+        return scalar(a, out, Set, VdmVerified, a->adapter_verified);
     case ChargeReverse:
-        request(a, out, Set, 0x14, 32); vdm_words(out + 16, a->expected + 16); return 32;
+        request(a, out, Set, VdmReverse, 32); vdm_words(out + 16, a->expected + 16); return 32;
     case ChargeCompensation:
-        return scalar(a, out, Set, 0x13, a->adapter_verified);
+        return scalar(a, out, Set, VdmComp, a->adapter_verified);
     case ChargePdMark:
         return scalar(a, out, Set, PdVerified, a->adapter_verified);
     case ChargeDiagnostics:
@@ -336,7 +340,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t 
         }
         break;
     case ChargeAdapterCheck:
-        if (a->property == 0x19) {
+        if (a->property == Pdo2) {
             if (!value && a->tries < 5) {
                 a->tries++; a->retries++; a->due_ms = now + Pdo2SvidRetryMs;
                 break;
