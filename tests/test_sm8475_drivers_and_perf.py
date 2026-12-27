@@ -544,7 +544,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         wifi = (REPO / "package/YudiWifiPlatform.cpp").read_text(encoding="utf-8")
         self.assertIn("if (burst < 1023u)", wifi)
         self.assertIn("waitUs = 10u;", wifi)
-        self.assertIn("waitUs = 8000u;", wifi)
+        self.assertIn("waitUs = 2000u;", wifi)
         self.assertIn("nw_wifi_set_ps", wifi)
 
         patcher = (REPO / "scripts/patch_unixnu_sm8475.py").read_text(encoding="utf-8")
