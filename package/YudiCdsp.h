@@ -774,8 +774,8 @@ static int cdspVoteRails() {
             !qcom_rpmh_level_index(&mxc, 0x180u, &lmxc)) {
             gCdspCxAddr = cx.address;
             gCdspMxcAddr = mxc.address;
-            gCdspCxMinOk = !qcom_rpmh_level_index(&cx, 0x40u, &gCdspCxMinLvl);
-            gCdspMxcMinOk = !qcom_rpmh_level_index(&mxc, 0x40u, &gCdspMxcMinLvl);
+            gCdspCxMinOk = !qcom_rpmh_level_index(&cx, 0x80u, &gCdspCxMinLvl);
+            gCdspMxcMinOk = !qcom_rpmh_level_index(&mxc, 0x80u, &gCdspMxcMinLvl);
             if (hasXo && !qcom_rpmh_level_index(&xo, 0x3u, &lxo)) {
                 (void)cdspSendTcs4(xo.address, lxo);
             }
@@ -826,6 +826,9 @@ static int cdspVoteRails() {
 static void cdspProxyUnvote() {
     if (gCdspProxyUnvoted) return;
     gCdspProxyUnvoted = true;
+    unsigned en = 0u; /* Opt-in only (cdsp-proxy-unvote=1) — never affect default boot */
+    PE_parse_boot_argn("cdsp-proxy-unvote", &en, sizeof(en));
+    if (!en) return;
     int rn = 0, rco = 0, rce = 0;
     /* Mainline Linux qcom_q6v5_pas.c proxy_unvote: CDSP owns its own RPMh DRV once ready.
      * Release nsp.lvl (0), CO0 (rproc_ddr BCM zero-vote 0x40000000), and CE0 (crypto_ddr BCM zero-vote). */

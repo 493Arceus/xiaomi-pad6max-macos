@@ -12,11 +12,11 @@ CF_REPLS = [
     ('constexpr int kCpuDomain[] = {0, 0, 0, 1, 1, 1, 1, 2};',
      'constexpr int kCpuDomain[] = {0, 0, 0, 0, 1, 1, 1, 2};'),
     ('bool gMemBcmEnabled = true;',
-     'bool gMemBcmEnabled = false;\nbool gMemBcmPin = false;\nbool gSleepRailsEnabled = true;'),
+     'bool gMemBcmEnabled = false;\nbool gMemBcmPin = false;\nbool gSleepRailsEnabled = false;'),
     ('    gMemBcmEnabled = (memBcmEn != 0);',
      '    gMemBcmEnabled = (memBcmEn != 0);\n'
      '    gMemBcmPin = (memBcmEn >= 2u);\n'
-     '    unsigned sleepRails = 1u;\n'
+     '    unsigned sleepRails = 0u; /* Opt-in only (sleep-rails=1) — never affect default boot */\n'
      '    PE_parse_boot_argn("sleep-rails", &sleepRails, sizeof sleepRails);\n'
      '    gSleepRailsEnabled = (sleepRails != 0u);'),
     ('extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));',
@@ -310,10 +310,10 @@ CF_REPLS = [
      '            memcpy(dbCopy + off, &w, 4u);\n'
      '        }\n'
      '        static const struct { const char *name; uint32_t awake; uint32_t sleep; } kArcs[4] = {\n'
-     '            {"cx.lvl",   0x180u, 0x40u},\n'
-     '            {"mxc.lvl",  0x180u, 0x40u},\n'
-     '            {"mx.lvl",   0x100u, 0x40u},\n'
-     '            {"mmcx.lvl", 0x100u, 0x40u},\n'
+     '            {"cx.lvl",   0x180u, 0x80u},\n'
+     '            {"mxc.lvl",  0x180u, 0x80u},\n'
+     '            {"mx.lvl",   0x100u, 0x80u},\n'
+     '            {"mmcx.lvl", 0x100u, 0x80u},\n'
      '        };\n'
      '        gMemBcm.arcCount = 0u;\n'
      '        for (unsigned i = 0; i < 4u; ++i) {\n'
