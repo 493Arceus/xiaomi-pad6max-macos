@@ -39,7 +39,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         parts = re.findall(r'"([^"]*)"', m.group(1))
         args = "".join(parts)
         self.assertLessEqual(len(args), 990, f"DEFAULT_KERNEL_ARGS too long: {len(args)}B")
-        for req in ("panel-esd=1", "dpu-vblank=0", "ir3-debug=noaliastex", "vsync=120", "platform-sleep=1", "gpu-dcvs=1", "slpi=1", "cdsp=1", "cam=1"):
+        for req in ("panel-esd=1", "dpu-vblank=0", "ir3-debug=noaliastex", "vsync=120", "platform-sleep=0", "cpufreq-mem-bcm=1", "gpu-dcvs=1", "slpi=1", "cdsp=1", "cam=1"):
             self.assertIn(req, args)
         self.assertNotIn("-v", args.split(), "pure graphical boot: no console text overlay on sleep/wake")
         self.assertNotIn("vc-text=1", args)
@@ -692,7 +692,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("#include <mach/vm_param.h>", btn)
         self.assertIn("static_cast<uint64_t>(PAGE_SIZE) - 1ull", btn)
         self.assertIn("~(1u << (kPdcPin % 32))", btn)
-        self.assertIn("20ull * NSEC_PER_MSEC", btn)
+        self.assertIn("const uint64_t pollMs = (mask || last) ? 20ull : 50ull;", btn)
         self.assertIn("br_read8(gObs.va, &gArb, gPon, kRtSts, &rt)", btn)
 
         # 2. Camera lock-free 10-bit Color ISP + batch UVC Bulk-IN + direct GIC SPI wake + hardware AE + clean stop/reset + RGGB
@@ -722,11 +722,12 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("gCdspSyncMsg.tid = 101 + (int32_t)(seq & 7u);", cdsp)
         self.assertIn("35000000000ULL", cdsp)
 
-        # 4. Boot/RAM/GPU-drag tuning + shader prewarm assets
+        # 4. Boot/RAM/GPU-drag tuning + power efficiency + MiPPS fast charge + shader prewarm assets
         pol = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
         self.assertIn("dpu-vblank=0", pol)
-        self.assertIn("gpu-dcvs-display-top=1", pol)
-        self.assertIn("gpu-dcvs-active-min=8", pol)
+        self.assertIn("gpu-dcvs-display-top=0", pol)
+        self.assertIn("gpu-dcvs-active-min=1", pol)
+        self.assertIn("charge-auth=1", pol)
         self.assertIn("com.apple.intelligencecontextd", pol)
         self.assertIn("com.apple.siri.SiriAUSP", pol)
         self.assertIn("com.apple.GamePolicyAgent", pol)
@@ -856,7 +857,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("enable scheduled present on single-ring A730", nm)
 
         bwp = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
-        self.assertIn("gpu-dcvs-display-wake=2", bwp)
+        self.assertIn("gpu-dcvs-display-wake=1", bwp)
 
         stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("cfg.display_wake_mode != SHENG_GPU_DISPLAY_WAKE_ALWAYS || thermal_level >= 3u", stg)
