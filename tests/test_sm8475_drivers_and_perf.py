@@ -979,7 +979,13 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("YudiDpu81Backend.o", bld)
         self.assertIn('extern "C" void sheng_dpu9_backend_probe(void);', bld)
         self.assertIn("display-p3", bld)
+        self.assertIn("display-hidpi", bld)
+        self.assertIn("0xa00eu", bld)
+        self.assertIn("display-rgb-scale", bld)
         self.assertIn("44564u", bld)
+        esd_cpp2 = (REPO / "package/YudiPanelEsd.cpp").read_text(encoding="utf-8")
+        self.assertIn('extern "C" bool sheng_display_standby_mmio_ready(void)', esd_cpp2)
+        self.assertIn('extern "C" bool sheng_display_standby_wait_awake(void)', esd_cpp2)
 
         stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("unixnu_dpu_ubwc_scanout", stg)

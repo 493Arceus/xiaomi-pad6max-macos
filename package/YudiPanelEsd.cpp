@@ -1099,12 +1099,17 @@ extern "C" void sheng_display_standby_notify(bool off) {
     }
 }
 
-extern "C" void sheng_display_standby_wait_awake(void) {
+extern "C" bool sheng_display_standby_mmio_ready(void) {
+    const uint32_t st = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
+    return st == kStandbyAwake || st == kStandbyFaulted;
+}
+
+extern "C" bool sheng_display_standby_wait_awake(void) {
     const uint32_t st0 = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
-    if (st0 == kStandbyAwake || st0 == kStandbyFaulted) return;
+    if (st0 == kStandbyAwake || st0 == kStandbyFaulted) return true;
     if (__atomic_load_n(&gDisplayStandbySleep, __ATOMIC_ACQUIRE) != 0u ||
         __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u) {
-        return;
+        return false;
     }
     __atomic_store_n(&gDisplayStandbyOff, 0u, __ATOMIC_RELEASE);
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyWorkEv)));
@@ -1112,7 +1117,7 @@ extern "C" void sheng_display_standby_wait_awake(void) {
     clock_interval_to_deadline(2000u, NSEC_PER_MSEC, &endDl);
     for (;;) {
         const uint32_t st = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
-        if (st == kStandbyAwake || st == kStandbyFaulted) break;
+        if (st == kStandbyAwake || st == kStandbyFaulted) return true;
         const uint64_t now = mach_absolute_time();
         if (now >= endDl) break;
         uint64_t stepDl = 0;
@@ -1122,10 +1127,12 @@ extern "C" void sheng_display_standby_wait_awake(void) {
         const uint32_t st2 = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
         if (st2 == kStandbyAwake || st2 == kStandbyFaulted) {
             clear_wait(current_thread(), THREAD_AWAKENED);
-            break;
+            return true;
         }
         thread_block(THREAD_CONTINUE_NULL);
     }
+    const uint32_t stFinal = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
+    return stFinal == kStandbyAwake || stFinal == kStandbyFaulted;
 }
 
 extern "C" void sheng_display_standby_sleep_quiesce(void) {

@@ -511,7 +511,12 @@ if new_htotal not in nld_txt:
         nld_txt = nld_txt.replace(old_v, new_v, 1)
 
 # Stage 146 Native Retina HiDPI + Display P3 Wide Color Gamut (CSOT NT36532E 14.0" 2880x1800@120Hz):
-# Gated by display-p3 (default 1; pass display-p3=0 to revert to legacy sRGB chromaticity).
+# - display-p3 (default 1; pass display-p3=0 to revert to legacy sRGB chromaticity)
+# - display-hidpi (default 1; pass display-hidpi=0 to revert to UNX/0x0001): advertises Apple built-in
+#   Retina DisplayVendorID=0x0610 ("APP") + DisplayProductID=0xa00e so stock macOS 27.3 SSV automatically
+#   loads DisplayProductID-a00e (5-tier 2.0x HiDPI @ 120Hz: 1024x640, 1280x800, 1440x900, 1680x1050, 1920x1200)
+#   with zero sudo or userspace files; Touch ContainerID uses unique-chip-id and is unaffected.
+# - display-rgb-scale (default 4; pass display-rgb-scale=1 to force GPU scaling into 1:1 2880x1800 UBWC)
 old_p3_attr = (
     '            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||\n'
     '               !putString(product,"ProductName","UniXNU Display"))break;\n'
@@ -519,12 +524,30 @@ old_p3_attr = (
     '               !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;'
 )
 new_p3_attr = (
-    '            unsigned p3En=1u;PE_parse_boot_argn("display-p3",&p3En,sizeof(p3En));\n'
-    '            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||\n'
-    '               !putString(product,"ProductName",p3En?"Built-in Retina Display":"UniXNU Display"))break;\n'
+    '            unsigned p3En=1u,hidpiEn=1u;\n'
+    '            PE_parse_boot_argn("display-p3",&p3En,sizeof(p3En));\n'
+    '            PE_parse_boot_argn("display-hidpi",&hidpiEn,sizeof(hidpiEn));\n'
+    '            if(!putString(product,"ManufacturerID",hidpiEn?"APP":"UNX") ||\n'
+    '               !putNumber(product,"ProductID",hidpiEn?0xa00eu:0u) || !putNumber(product,"SerialNumber",0) ||\n'
+    '               !putString(product,"ProductName",(hidpiEn||p3En)?"Built-in Retina Display":"UniXNU Display"))break;\n'
     '            if(!putPoint(chromaticity,"Red",p3En?44564u:41943u,p3En?20972u:21627u) ||\n'
     '               !putPoint(chromaticity,"Green",p3En?17367u:19661u,p3En?45220u:39322u) ||\n'
     '               !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;'
+)
+old_rgb_scale = '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;'
+new_rgb_scale = (
+    '            unsigned rgbScale=4u;PE_parse_boot_argn("display-rgb-scale",&rgbScale,sizeof(rgbScale));\n'
+    '            if(rgbScale<1u || rgbScale>4u)rgbScale=4u;\n'
+    '            if(!putNumber(scaling,"RGBLayer_MinScaleFraction",rgbScale) || !putNumber(scaling,"RGBLayer_MaxScale",rgbScale))break;'
+)
+old_hidpi_edid = (
+    '        edid[8]=0x55;edid[9]=0xd8;            // manufacturer "UNX", as the display attributes\' ManufacturerID\n'
+    '        edid[10]=0x01;                         // product 1'
+)
+new_hidpi_edid = (
+    '        unsigned hidpiEdid=1u;PE_parse_boot_argn("display-hidpi",&hidpiEdid,sizeof(hidpiEdid));\n'
+    '        if(hidpiEdid){edid[8]=0x06;edid[9]=0x10;edid[10]=0x0e;edid[11]=0xa0;} /* APP 0x0610 / 0xa00e Retina */\n'
+    '        else{edid[8]=0x55;edid[9]=0xd8;edid[10]=0x01;}'
 )
 old_p3_edid = (
     '        static const uint8_t srgb[10]={0xee,0x91,0xa3,0x54,0x4c,0x99,0x26,0x0f,0x50,0x54};\n'
@@ -536,12 +559,15 @@ new_p3_edid = (
     '        static const uint8_t dispP3[10]={0x0f,0x91,0xae,0x52,0x43,0xb0,0x26,0x0f,0x50,0x54};\n'
     '        memcpy(edid+25,p3Edid?dispP3:srgb,10);'
 )
-if new_p3_attr not in nld_txt:
-    require(old_p3_attr in nld_txt, 'NativeLegacyDisplay.cpp missing DisplayAttributes chromaticity anchor')
-    nld_txt = nld_txt.replace(old_p3_attr, new_p3_attr, 1)
-if new_p3_edid not in nld_txt:
-    require(old_p3_edid in nld_txt, 'NativeLegacyDisplay.cpp missing EDID chromaticity anchor')
-    nld_txt = nld_txt.replace(old_p3_edid, new_p3_edid, 1)
+for old_s, new_s, lbl in (
+    (old_p3_attr, new_p3_attr, 'DisplayAttributes P3/HiDPI'),
+    (old_rgb_scale, new_rgb_scale, 'IOMFBScalingLimits display-rgb-scale'),
+    (old_hidpi_edid, new_hidpi_edid, 'EDID Vendor/ProductID a00e'),
+    (old_p3_edid, new_p3_edid, 'EDID Display P3 chromaticity'),
+):
+    if new_s not in nld_txt:
+        require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')
+        nld_txt = nld_txt.replace(old_s, new_s, 1)
 
 nld_src.write_text(nld_txt)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
