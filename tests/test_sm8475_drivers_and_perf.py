@@ -865,8 +865,9 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("unsigned wifiPs = 0u;", wifi_plat)
         ath = (REPO / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8")
         self.assertIn("static int g_yudi_wifi_ps = 0;", ath)
-        batt_h = (REPO / "package/ShengBattmgr.h").read_text(encoding="utf-8")
-        self.assertIn("void sheng_battmgr_set_thermal_ua(ShengBattmgr *b, uint32_t limit_ua);", batt_h)
+        batt_py = (REPO / "scripts/yudi_patches/battery_fastcharge.py").read_text(encoding="utf-8")
+        self.assertNotIn("sheng_battmgr_set_thermal_ua", batt_py)
+        self.assertIn("sheng_battmgr_set_fcc_ua(&bm, ctOut.fcc_ua);", batt_py)
 
         stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("cfg.display_wake_mode != SHENG_GPU_DISPLAY_WAKE_ALWAYS || thermal_level >= 3u", stg)

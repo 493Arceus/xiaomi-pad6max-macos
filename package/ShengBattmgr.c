@@ -151,32 +151,8 @@ void sheng_battmgr_set_thermal_level(ShengBattmgr *b, int level)
     }
     const uint32_t max_lvl = sheng_battmgr_thermal_level_max(b);
     if ((uint32_t)level > max_lvl) level = (int)max_lvl;
-    if (b->thermal_wanted == (int32_t)level) return;
-    b->thermal_wanted = (int32_t)level;
-    b->thermal_tries = 0;
-}
-
-void sheng_battmgr_set_thermal_ua(ShengBattmgr *b, uint32_t limit_ua)
-{
-    if (!b) return;
-    if (limit_ua == 0u) {
-        b->thermal_wanted = -1;
-        b->thermal_tries = 0;
-        return;
-    }
-    /* Only drive microamps into BATT_CHG_CTRL_LIM (prop 10) when firmware reports a uA ceiling (>= 1 A),
-     * matching SM8475 yudi qti_battery_charger (ThermalLevelMax = 12400000 uA -> 54W-67W). */
-    if (((b->valid >> BmThermalLevelMax) & 1u) == 0 || b->value[BmThermalLevelMax] < 1000000) return;
-    const uint32_t hw_max = (uint32_t)b->value[BmThermalLevelMax];
-    if (limit_ua < SHENG_BATTMGR_FCC_MIN_UA) limit_ua = SHENG_BATTMGR_FCC_MIN_UA;
-    if (limit_ua > hw_max) limit_ua = hw_max;
-    if (((b->valid >> BmThermalLevel) & 1u) != 0 && b->value[BmThermalLevel] == (int32_t)limit_ua) {
-        b->thermal_wanted = (int32_t)limit_ua;
-        b->thermal_acked = (int32_t)limit_ua;
-        return;
-    }
-    if (b->thermal_wanted == (int32_t)limit_ua) return;
-    b->thermal_wanted = (int32_t)limit_ua;
+    if (b->thermal_wanted == (int8_t)level) return;
+    b->thermal_wanted = (int8_t)level;
     b->thermal_tries = 0;
 }
 
