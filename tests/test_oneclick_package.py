@@ -153,6 +153,39 @@ class TestOneClickPackageBuilder(unittest.TestCase):
                 self.mod.write_exec(sp, content)
                 subprocess.run(["bash", "-n", str(sp)], check=True)
 
+    def test_yudi_faceid_and_flash_scripts_safety(self) -> None:
+        repo = Path(__file__).resolve().parents[1]
+        flash_sh = repo / "scripts" / "flash_yudi_boot_a_now.sh"
+        install_sh = repo / "scripts" / "install_yudi_faceid_and_tune.sh"
+        deploy_sh = repo / "scripts" / "deploy_yudi_faceid_over_ssh.sh"
+        prewarm_sh = repo / "tools" / "tuning" / "yudi-prewarm.sh"
+
+        for sp in (flash_sh, install_sh, deploy_sh):
+            self.assertTrue(sp.is_file(), f"Missing {sp}")
+            subprocess.run(["bash", "-n", str(sp)], check=True)
+        subprocess.run(["sh", "-n", str(prewarm_sh)], check=True)
+
+        flash_txt = flash_sh.read_text(encoding="utf-8")
+        self.assertIn("400eef14", flash_txt)
+        self.assertIn('"$PRODUCT" = "yudi"', flash_txt)
+        self.assertIn('"$UNLOCKED" = "yes"', flash_txt)
+        self.assertIn("verify_and_boot_yudi.sh", flash_txt)
+        self.assertIn('flash boot_a "$IMG"', flash_txt)
+        self.assertNotIn("flash userdata", flash_txt)
+        self.assertNotIn("3dbda492", flash_txt)
+
+        install_txt = install_sh.read_text(encoding="utf-8")
+        self.assertIn("YUDI-IMX596-FRONT", install_txt)
+        self.assertIn("hardened-process", install_txt)
+        self.assertIn("com.apple.wallpaper.choice.aerials", install_txt)
+        self.assertIn("com.yudi.bootlock.plist", install_txt)
+        self.assertIn("ExitTimeOut", install_txt)
+        self.assertIn("shutdown_stall", install_txt)
+
+        prewarm_txt = prewarm_sh.read_text(encoding="utf-8")
+        self.assertIn("trap 'exit 0' TERM", prewarm_txt)
+        self.assertIn("RecognizeMe.app", prewarm_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

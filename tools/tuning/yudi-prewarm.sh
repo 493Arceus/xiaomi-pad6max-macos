@@ -1,8 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Boot-time NativeMetal / Turnip shader cache pre-warmer & low-latency network tuner
-# for Xiaomi Pad 6 Max 14 (yudi, SM8475 / Adreno 730v3).
+# Boot-time NativeMetal / Turnip shader cache, Desktop UI & Face ID CoreML pre-warmer
+# + low-latency network tuner for Xiaomi Pad 6 Max 14 (yudi, SM8475 / Adreno 730v3).
 set -eu
+
+# Exit instantaneously on shutdown/reboot so launchd never waits on prewarm.
+trap 'exit 0' TERM INT HUP
 
 # 1. Low-latency Wi-Fi / TCP buffer tuning
 /usr/sbin/sysctl -w \
@@ -11,7 +14,7 @@ set -eu
   net.inet.tcp.delayed_ack=0 \
   net.inet.tcp.log.enable=0 >/dev/null 2>&1 || true
 
-# 2. Sequentially warm persistent NativeAdrenoMetalV2 / ir3 shader caches into APFS UBC
+# 2. Warm persistent NativeAdrenoMetalV2 / ir3 shader caches into APFS UBC
 #    so first cold app launches after boot hit 100% RAM cache (< 1s open).
 warm_dir() {
   dir="$1"
@@ -19,9 +22,28 @@ warm_dir() {
   find "$dir" -maxdepth 3 -type f -size -16M -exec cat {} + >/dev/null 2>&1 || true
 }
 
+warm_file() {
+  [ -f "$1" ] || return 0
+  cat "$1" >/dev/null 2>&1 || true
+}
+
 warm_dir /private/var/tmp/NativeAdrenoMetal.cache
 warm_dir /Library/GPUBundles/NativeAdrenoMetal.cache
 for cdir in /private/var/folders/*/*/C/NativeAdrenoMetalV2-*; do
   warm_dir "$cdir"
 done
+
+# 3. Pre-warm Dock, Finder, ControlCenter, and WallpaperAgent binaries into APFS UBC
+#    during lock screen so unlock transitions straight into a ready desktop.
+warm_file /System/Library/CoreServices/Dock.app/Contents/MacOS/Dock
+warm_file /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+warm_file /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+warm_file /System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent
+
+# 4. Pre-warm RecognizeMe Face ID binary & CoreML model weights if installed
+if [ -d /Applications/RecognizeMe.app ]; then
+  warm_file /Applications/RecognizeMe.app/Contents/MacOS/RecognizeMe
+  find /Applications/RecognizeMe.app/Contents/Resources -name "*.bin" -type f -exec cat {} + >/dev/null 2>&1 || true
+fi
+
 exit 0
