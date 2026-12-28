@@ -1111,6 +1111,40 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             self.assertEqual(run_res.returncode, 0, f"Host C test failed:\n{run_res.stdout}\n{run_res.stderr}")
             self.assertIn("ALL 4 SUITES PASS", run_res.stdout)
 
+    def test_sdam_reboot_reason_clear_and_bootlock(self) -> None:
+        # 1. Verify BootReset.c staging patch clears PMK8350 sdam@7100/restart@48 on boot & normal restart
+        stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
+        for sym in (
+            "boot_reset_clear_reason_internal",
+            "boot_reset_bootloader_marked",
+            "BR_REBOOT_CELL",
+            "BR_REBOOT_MASK",
+            "kPERestartCPU",
+        ):
+            self.assertIn(sym, stg)
+
+        # 2. Verify yudi-bootlock.c compiles cleanly with strict warnings and enforces autologin + per-boot stamp guards
+        bootlock_c = REPO / "tools/yudi-bootlock.c"
+        self.assertTrue(bootlock_c.is_file())
+        txt = bootlock_c.read_text(encoding="utf-8")
+        for sym in (
+            "SACLockScreenImmediate",
+            "autoLoginUser",
+            "kCGSessionOnConsoleKey",
+            "CGSSessionScreenIsLocked",
+            "O_CREAT | O_EXCL",
+        ):
+            self.assertIn(sym, txt)
+        with tempfile.TemporaryDirectory() as td:
+            bin_path = Path(td) / "yudi-bootlock-test"
+            cmd = [
+                "clang", "-O2", "-Wall", "-Wextra", "-Werror",
+                "-framework", "CoreFoundation", "-framework", "CoreGraphics",
+                str(bootlock_c), "-o", str(bin_path),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"yudi-bootlock build failed:\n{res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

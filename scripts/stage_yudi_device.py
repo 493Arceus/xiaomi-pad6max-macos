@@ -431,7 +431,76 @@ BOOT_RESET_16K_REPLS: list[tuple[str, str]] = [
         "static uint64_t boot_reset_page_round(uint64_t size) {\n"
         "  const uint64_t mask = boot_reset_page_size() - 1u;\n"
         "  return (size + mask) & ~mask;\n"
+        "}\n"
+        "static volatile int boot_reset_bootloader_marked;\n"
+        "static void boot_reset_clear_reason_internal(void);",
+    ),
+    (
+        "static int platform_halt_restart(unsigned type) {\n"
+        "  IOLog(\"[power] platform request %u off=%d reset=%d\\n\", type,\n"
+        "        platform_off_available, platform_reset_available);\n"
+        "  return boot_power_dispatch(type, platform_off_available, platform_reset_available,\n"
+        "                             platform_power_invoke);\n"
+        "}\n"
+        "void boot_reset_install_platform(void) {\n"
+        "  platform_off_available = (int32_t)psci(PsciFeatures, BootPowerOff) >= 0;\n"
+        "  platform_reset_available = (int32_t)psci(PsciFeatures, BootPowerReset) >= 0;\n"
+        "  int (*expected)(unsigned) = NULL;\n"
+        "  const int installed = __atomic_compare_exchange_n(&PE_halt_restart, &expected,\n"
+        "      platform_halt_restart, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);\n"
+        "  IOLog(\"[power] platform handler %s off=%d reset=%d\\n\",\n"
+        "        installed ? \"installed\" : \"retained\", platform_off_available, platform_reset_available);\n"
         "}",
+        "static int platform_halt_restart(unsigned type) {\n"
+        "  if (type == kPERestartCPU && !__atomic_load_n(&boot_reset_bootloader_marked, __ATOMIC_ACQUIRE)) {\n"
+        "    boot_reset_clear_reason_internal();\n"
+        "  }\n"
+        "  IOLog(\"[power] platform request %u off=%d reset=%d fb=%d\\n\", type,\n"
+        "        platform_off_available, platform_reset_available, boot_reset_bootloader_marked);\n"
+        "  return boot_power_dispatch(type, platform_off_available, platform_reset_available,\n"
+        "                             platform_power_invoke);\n"
+        "}\n"
+        "void boot_reset_install_platform(void) {\n"
+        "  boot_reset_clear_reason_internal();\n"
+        "  platform_off_available = (int32_t)psci(PsciFeatures, BootPowerOff) >= 0;\n"
+        "  platform_reset_available = (int32_t)psci(PsciFeatures, BootPowerReset) >= 0;\n"
+        "  int (*expected)(unsigned) = NULL;\n"
+        "  const int installed = __atomic_compare_exchange_n(&PE_halt_restart, &expected,\n"
+        "      platform_halt_restart, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);\n"
+        "  IOLog(\"[power] platform handler %s off=%d reset=%d\\n\",\n"
+        "        installed ? \"installed\" : \"retained\", platform_off_available, platform_reset_available);\n"
+        "}",
+    ),
+    (
+        "  rc = br_set_bootloader(m.obs, m.chn, &m.a, m.f.apid, &before, &after);\n"
+        "  snprintf(text, cap, \"mark: cell %02x -> %02x rc=%d\", before, after, rc);\n"
+        "  unmap_all(&m);\n"
+        "  return rc ? 10 + rc : 0;",
+        "  rc = br_set_bootloader(m.obs, m.chn, &m.a, m.f.apid, &before, &after);\n"
+        "  if (!rc) __atomic_store_n(&boot_reset_bootloader_marked, 1, __ATOMIC_RELEASE);\n"
+        "  snprintf(text, cap, \"mark: cell %02x -> %02x rc=%d\", before, after, rc);\n"
+        "  unmap_all(&m);\n"
+        "  return rc ? 10 + rc : 0;",
+    ),
+    (
+        "  return 0;\n"
+        "}\n\n"
+        "// The arbiter and the SDAM cell, read only.",
+        "  return 0;\n"
+        "}\n\n"
+        "static void boot_reset_clear_reason_internal(void) {\n"
+        "  struct reset_maps m;\n"
+        "  uint8_t before = 0xff;\n"
+        "  if (open_maps(&m, 1) == 0 && m.f.owner == m.a.ee) {\n"
+        "    if (br_read8(m.obs, &m.a, m.f.apid, BR_REBOOT_CELL, &before) == 0 && (before & BR_REBOOT_MASK) != 0) {\n"
+        "      uint8_t next = (uint8_t)(before & ~BR_REBOOT_MASK);\n"
+        "      (void)br_write8(m.chn, m.f.apid, BR_REBOOT_CELL, next);\n"
+        "      IOLog(\"[power] cleared PMK8350 sdam48 %02x -> %02x\\n\", before, next);\n"
+        "    }\n"
+        "  }\n"
+        "  unmap_all(&m);\n"
+        "}\n\n"
+        "// The arbiter and the SDAM cell, read only.",
     ),
     (
         "struct reset_maps {\n"
