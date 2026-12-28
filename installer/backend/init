@@ -1,0 +1,152 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# On-tablet RAM installer PID 1 init for Xiaomi Pad 6 Max 14 (yudi, SM8475).
+# Adapted from yzddmr6/onepluspad-2pro-macos boot/installer/init.
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export LC_ALL=C.UTF-8
+export HOME=/run
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
+mkdir -p /run /tmp /dev/shm /dev/pts /dev/disk/by-partlabel /sys/kernel/config /mnt/modem /mnt/vendor
+mount -t tmpfs -o size=8G tmpfs /run
+mount -t tmpfs -o size=8G tmpfs /tmp
+mount -t tmpfs tmpfs /dev/shm
+mount -t devpts devpts /dev/pts 2>/dev/null || :
+mkdir -p /run/yudi /lib/firmware/qcom/sm8475/Xiaomi/yudi /lib/firmware/ath11k/WCN6855/hw2.0
+
+# Keep framebuffer console quiet once UI starts, mirror init log to /run/yudi/init.log
+exec >/run/yudi/init.log 2>&1
+echo "=== yudi-installer init starting ($(uname -a)) ==="
+cat /proc/cmdline >/run/yudi/cmdline
+
+# 1. Wait for UFS partitions (userdata, boot_a, modem, vendor_boot_a)
+has_parts() {
+    for name in userdata boot_a modem vendor_boot_a; do
+        grep -qsx "PARTNAME=$name" /sys/class/block/*/uevent || return 1
+    done
+    return 0
+}
+i=0
+until has_parts; do
+    i=$((i + 1))
+    [ "$i" -lt 30 ] || break
+    sleep 0.5
+done
+for entry in /sys/class/block/*/uevent; do
+    [ -f "$entry" ] || continue
+    name=$(sed -n 's/^PARTNAME=//p' "$entry")
+    dev=$(sed -n 's/^DEVNAME=//p' "$entry")
+    [ -z "$name" ] || ln -sf "/dev/$dev" "/dev/disk/by-partlabel/$name"
+done
+ls -la /dev/disk/by-partlabel/ | head -n 40
+
+# 2. Mount tablet's own modem partition read-only to access legal device WCN6855/BT firmware
+if [ -b /dev/disk/by-partlabel/modem_a ]; then
+    MODEM_DEV=/dev/disk/by-partlabel/modem_a
+elif [ -b /dev/disk/by-partlabel/modem ]; then
+    MODEM_DEV=/dev/disk/by-partlabel/modem
+else
+    MODEM_DEV=""
+fi
+if [ -n "$MODEM_DEV" ]; then
+    mount -o ro "$MODEM_DEV" /mnt/modem 2>/dev/null || true
+    echo "Mounted modem ($MODEM_DEV): $(ls /mnt/modem/image 2>/dev/null | head -n 10 | tr '\n' ' ')"
+fi
+
+# 3. Extract NT36532 touch firmware from tablet's own super/vendor if not already staged
+python3 - <<'PY' || true
+import os, pathlib, struct
+dst = pathlib.Path("/lib/firmware/qcom/sm8475/Xiaomi/yudi/novatek_nt36532_m80_fw_csot.bin")
+if dst.is_file() and dst.stat().st_size > 100000:
+    raise SystemExit(0)
+# Check if vendor partition is directly exposed or inside super (Android LP dynamic partition)
+for cand in ("/dev/disk/by-partlabel/vendor_a", "/dev/disk/by-partlabel/vendor_b"):
+    if os.path.exists(cand):
+        os.system(f"mount -o ro {cand} /mnt/vendor 2>/dev/null")
+        for p in pathlib.Path("/mnt/vendor").glob("**/novatek_nt36532_m80_fw_csot.bin"):
+            dst.write_bytes(p.read_bytes())
+            print("Extracted touch FW from", p)
+            raise SystemExit(0)
+# Parse Android LP metadata in /dev/disk/by-partlabel/super to locate vendor_a extent & mount RO via dmsetup/loop
+sup = pathlib.Path("/dev/disk/by-partlabel/super")
+if sup.is_block_device():
+    with sup.open("rb") as f:
+        f.seek(4096)
+        geo = f.read(4096)
+        if geo[:4] == b"gDla":  # LP_METADATA_GEOMETRY_MAGIC 0x616c4467 LE
+            meta_max = struct.unpack_from("<I", geo, 12)[0]
+            f.seek(4096 * 3)  # primary metadata at 12 KiB
+            hdr = f.read(meta_max)
+            if hdr[:4] == b"0Dal":  # LP_METADATA_HEADER_MAGIC 0x414c5030? actually 0x414C5030 = '0PLA'
+                pass
+            if hdr[:4] == b"0PLA":
+                hdr_sz = struct.unpack_from("<I", hdr, 8)[0]
+                t_off = hdr_sz
+                p_off, p_num, p_es = struct.unpack_from("<III", hdr, 80)
+                e_off, e_num, e_es = struct.unpack_from("<III", hdr, 92)
+                for idx in range(p_num):
+                    rec = hdr[t_off + p_off + idx * p_es : t_off + p_off + (idx + 1) * p_es]
+                    pname = rec[:36].split(b"\0", 1)[0].decode("latin1", "ignore")
+                    if pname in ("vendor_a", "vendor_b", "odm_a"):
+                        first_e, num_e = struct.unpack_from("<II", rec, 40)
+                        if num_e >= 1:
+                            erec = hdr[t_off + e_off + first_e * e_es : t_off + e_off + (first_e + 1) * e_es]
+                            num_sec, _, target_sec = struct.unpack_from("<QIQ", erec, 0)
+                            # Mount single-extent vendor_a read-only via losetup -o
+                            off_b = target_sec * 512
+                            sz_b = num_sec * 512
+                            rc = os.system(f"losetup -r -o {off_b} --sizelimit {sz_b} /dev/loop0 /dev/disk/by-partlabel/super 2>/dev/null && mount -o ro /dev/loop0 /mnt/vendor 2>/dev/null")
+                            if rc == 0:
+                                for p in pathlib.Path("/mnt/vendor").glob("**/novatek_nt36532_m80_fw_csot.bin"):
+                                    dst.write_bytes(p.read_bytes())
+                                    print(f"Extracted touch FW from super/{pname}: {p} ({dst.stat().st_size} B)")
+                                    os.system("umount /mnt/vendor 2>/dev/null; losetup -d /dev/loop0 2>/dev/null")
+                                    raise SystemExit(0)
+                                os.system("umount /mnt/vendor 2>/dev/null; losetup -d /dev/loop0 2>/dev/null")
+PY
+
+# 4. Load Wi-Fi (ath11k_pci) and Touch (yudi_nt36532) kernel modules
+depmod -a 2>/dev/null || true
+modprobe ath11k_pci 2>/dev/null || true
+modprobe yudi_nt36532 2>/dev/null || true
+echo "Loaded modules:"
+lsmod
+echo "Network interfaces:"
+ip link show
+echo "Input devices:"
+ls -la /dev/input/ 2>/dev/null || true
+echo "Framebuffer:"
+ls -la /dev/fb* 2>/dev/null || true
+
+# 5. Bring up USB-C Gadget ACM (/dev/ttyGS0) so PC can inspect logs & shell over USB-C
+mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+G=/sys/kernel/config/usb_gadget/yudi-installer
+if [ -d /sys/kernel/config/usb_gadget ]; then
+    mkdir -p "$G" "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/acm.GS0"
+    echo 0x18d1 >"$G/idVendor"
+    echo 0x4ee7 >"$G/idProduct"
+    echo "yudi-installer" >"$G/strings/0x409/serialnumber"
+    echo "Xiaomi Pad 6 Max 14 macOS Installer" >"$G/strings/0x409/product"
+    echo "xiaomi-pad6max-macos" >"$G/strings/0x409/manufacturer"
+    echo "Installer ACM" >"$G/configs/c.1/strings/0x409/configuration"
+    ln -sf "$G/functions/acm.GS0" "$G/configs/c.1/acm.GS0"
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+    [ -n "$UDC" ] && echo "$UDC" >"$G/UDC" 2>/dev/null || true
+    echo "USB Gadget bound to UDC=$UDC"
+fi
+
+# 6. Start the on-tablet LVGL Touch Installer backend
+if [ -f /opt/yudi/yudi_setup.py ]; then
+    python3 /opt/yudi/yudi_setup.py </dev/null >/run/yudi/setup.log 2>&1 &
+fi
+
+# 7. Provide interactive diagnostic shell on USB-C /dev/ttyGS0 (fallback sleep if unplugged)
+while :; do
+    if [ -c /dev/ttyGS0 ]; then
+        setsid sh -c 'exec /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1' || true
+    fi
+    sleep 2
+done

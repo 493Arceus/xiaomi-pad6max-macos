@@ -1,0 +1,241 @@
+name: Build Yudi On-Tablet Installer (yudi-installer.img)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_suffix:
+        description: "Optional artifact tag suffix"
+        required: false
+        default: "installer-v1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-yudi-installer:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout xiaomi-pad6max-macos
+        uses: actions/checkout@v4
+
+      - name: Install native ARM64 kernel, UI, and initramfs build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves cpio kmod zstd \
+            build-essential clang lld ninja-build device-tree-compiler \
+            python3 python3-cryptography python3-pip \
+            busybox-static dosfstools mtools wpasupplicant openssl \
+            util-linux udev liblzfse1 linux-firmware curl unzip xz-utils
+
+      - name: Shallow-clone sm8450-mainline/linux (next-new) & patch yudi DTS + NT36532 driver
+        run: |
+          git clone --depth 1 -b next-new https://github.com/sm8450-mainline/linux.git /tmp/linux
+          cp installer/kernel/sm8475-xiaomi-yudi.dts /tmp/linux/arch/arm64/boot/dts/qcom/
+          grep -q "sm8475-xiaomi-yudi.dtb" /tmp/linux/arch/arm64/boot/dts/qcom/Makefile || \
+            echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8475-xiaomi-yudi.dtb' >> /tmp/linux/arch/arm64/boot/dts/qcom/Makefile
+
+          cp installer/kernel/yudi_nt36532.c /tmp/linux/drivers/input/touchscreen/
+          grep -q "TOUCHSCREEN_YUDI_NT36532" /tmp/linux/drivers/input/touchscreen/Kconfig || cat >> /tmp/linux/drivers/input/touchscreen/Kconfig <<'KCFG'
+
+          config TOUCHSCREEN_YUDI_NT36532
+          	tristate "Xiaomi Pad 6 Max 14 (yudi) Novatek NT36532 SPI touchscreen"
+          	depends on SPI
+          	help
+          	  SPI touchscreen driver for Xiaomi Pad 6 Max 14 (yudi) on-tablet installer.
+          KCFG
+          grep -q "yudi_nt36532.o" /tmp/linux/drivers/input/touchscreen/Makefile || \
+            echo 'obj-$(CONFIG_TOUCHSCREEN_YUDI_NT36532) += yudi_nt36532.o' >> /tmp/linux/drivers/input/touchscreen/Makefile
+
+      - name: Compile ARM64 Linux kernel, sm8475-xiaomi-yudi.dtb, ath11k_pci & yudi_nt36532 modules
+        run: |
+          cd /tmp/linux
+          make ARCH=arm64 defconfig
+          ./scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/installer/kernel/yudi_installer.config"
+          make ARCH=arm64 olddefconfig
+          make ARCH=arm64 -j"$(nproc)" Image.gz qcom/sm8475-xiaomi-yudi.dtb modules
+          mkdir -p /tmp/out/modules
+          make ARCH=arm64 INSTALL_MOD_PATH=/tmp/out/modules INSTALL_MOD_STRIP=1 modules_install
+          cp arch/arm64/boot/Image.gz /tmp/out/Image.gz
+          cp arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dtb /tmp/out/sm8475-xiaomi-yudi.dtb
+          ls -lh /tmp/out/Image.gz /tmp/out/sm8475-xiaomi-yudi.dtb
+          find /tmp/out/modules -name "ath11k*.ko*" -o -name "yudi_nt36532.ko*"
+
+      - name: Compile native ARM64 LVGL 9.6.1 yudi-installer-ui & run headless 2880x1800 smoke test
+        run: |
+          mkdir -p /tmp/ui-build
+          cd /tmp/ui-build
+          curl -fSL -o lvgl.zip https://github.com/lvgl/lvgl/releases/download/v9.6.1/lvgl-v9.6.1-lite.zip
+          echo "c71a380f5cd5f693193de28a97f88d0bd9355253c222f4f51c55e405a60db2ac  lvgl.zip" | sha256sum -c -
+          unzip -q lvgl.zip
+          mkdir -p cjson
+          curl -fSL -o cjson/cJSON.c https://raw.githubusercontent.com/DaveGamble/cJSON/c859b25da02955fef659d658b8f324b5cde87be3/cJSON.c
+          curl -fSL -o cjson/cJSON.h https://raw.githubusercontent.com/DaveGamble/cJSON/c859b25da02955fef659d658b8f324b5cde87be3/cJSON.h
+          curl -fSL -o /tmp/out/NotoSansCJKsc-Regular.otf https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf
+
+          python3 - <<'PY'
+          import os, pathlib, subprocess
+          ws = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+          ui = ws / "installer/ui"
+          lvgl = pathlib.Path("/tmp/ui-build/lvgl-v9.6.1-lite")
+          cjson = pathlib.Path("/tmp/ui-build/cjson")
+          sources = sorted(str(p) for p in (lvgl / "src").rglob("*.c")) + [
+              str(cjson / "cJSON.c"), str(ui / "main.c"), str(ui / "ui.c")
+          ]
+          flags = f"-std=gnu11 -O2 -g0 -ffunction-sections -fdata-sections -DYUDI_UI_DEVICE -DERHAI_UI_DEVICE -DLV_CONF_INCLUDE_SIMPLE -I{ui} -I{lvgl} -I{cjson}"
+          lines = [
+              f"rule cc\n  command = clang {flags} -MD -MF $out.d -c $in -o $out\n  depfile = $out.d\n",
+              "rule link\n  command = clang -o $out $in -Wl,--gc-sections -Wl,-s -lm -lpthread\n",
+          ]
+          objs = []
+          for i, s in enumerate(sources):
+              o = f"o/{i:04d}.o"
+              objs.append(o)
+              lines.append(f"build {o}: cc {s}\n")
+          lines.append(f"build yudi-installer-ui: link {' '.join(objs)}\n")
+          pathlib.Path("/tmp/ui-build/build.ninja").write_text("".join(lines))
+          subprocess.run(["ninja", "-C", "/tmp/ui-build", "-j", str(os.cpu_count() or 4)], check=True)
+          PY
+          cp /tmp/ui-build/yudi-installer-ui /tmp/out/yudi-installer-ui
+          # Headless 2880x1800 screenshot smoke test!
+          printf '%s\n%s\n' \
+            '{"screen":"welcome","device":{"model":"yudi (SM8475)","ram_gb":12,"disk_gb":256,"battery":85,"charging":true,"systems":["android"]},"version":"1.0.2","macos":"27.3 (26C5035r)","installed":null,"modes":["install"],"change":null,"update_check":null}' \
+            '{"shot":"/tmp/out/ui_welcome_2880x1800.ppm"}' \
+            | /tmp/out/yudi-installer-ui --headless --lang zh --font /tmp/out/NotoSansCJKsc-Regular.otf
+          head -n 3 /tmp/out/ui_welcome_2880x1800.ppm
+          ls -lh /tmp/out/yudi-installer-ui /tmp/out/ui_welcome_2880x1800.ppm
+
+      - name: Compile native ARM64 vroot_fast & reboot-bootloader
+        run: |
+          clang -O3 -std=c11 -Wall -Wextra -Iinstaller/vroot \
+            installer/vroot/vroot_fast_window.c \
+            installer/vroot/verified_root.c \
+            installer/vroot/openssl_provider.c \
+            -lcrypto -o /tmp/out/vroot_fast
+          clang -nostdlib -static -fuse-ld=lld -Wl,-s \
+            installer/backend/reboot-bootloader.S -o /tmp/out/reboot-bootloader
+          file /tmp/out/vroot_fast /tmp/out/reboot-bootloader
+
+      - name: Assemble ARM64 initramfs & pack Android boot v2 yudi-installer.img
+        run: |
+          ROOT=/tmp/initramfs
+          rm -rf "$ROOT"
+          mkdir -p "$ROOT"/{bin,sbin,etc,proc,sys,dev,run,tmp,mnt/modem,mnt/vendor,lib/firmware/ath11k/WCN6855/hw2.0,opt/yudi/scripts}
+
+          # BusyBox + symlinks
+          cp /bin/busybox "$ROOT/bin/busybox"
+          for app in sh ash mount umount mkdir ln cat sed head tail tr awk sleep sync stty blockdev dd base64 gzip gunzip sha256sum stat cp mv rm printf reboot poweroff insmod rmmod lsmod readlink ls ip udhcpc date chown du env grep cut wc kill ps pidof dmesg chmod touch mktemp unxz timeout hexdump find sort uniq df free seq setsid depmod modprobe; do
+            ln -sf busybox "$ROOT/bin/$app"
+          done
+
+          # Copy essential ELF binaries + their shared libraries via ldd
+          copy_with_libs() {
+            local bin="$1" dst="$2"
+            mkdir -p "$(dirname "$ROOT/$dst")"
+            cp -L "$bin" "$ROOT/$dst"
+            ldd "$bin" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | while read -r lib; do
+              [ -f "$lib" ] || continue
+              mkdir -p "$ROOT/$(dirname "$lib")"
+              cp -Ln "$lib" "$ROOT/$lib" 2>/dev/null || true
+            done
+          }
+          copy_with_libs /usr/bin/python3.12 usr/bin/python3.12
+          ln -sf ../usr/bin/python3.12 "$ROOT/bin/python3"
+          copy_with_libs /usr/sbin/wpa_supplicant bin/wpa_supplicant
+          copy_with_libs /usr/bin/openssl bin/openssl
+          copy_with_libs /usr/bin/mformat bin/mformat
+          copy_with_libs /usr/bin/mcopy bin/mcopy
+          copy_with_libs /usr/bin/zstd bin/zstd
+          copy_with_libs /usr/sbin/losetup bin/losetup
+          copy_with_libs /tmp/out/yudi-installer-ui bin/yudi-installer-ui
+          copy_with_libs /tmp/out/vroot_fast bin/vroot_fast
+          cp /tmp/out/reboot-bootloader "$ROOT/bin/reboot-bootloader"
+
+          # Python stdlib + cryptography + liblzfse + CA certs
+          mkdir -p "$ROOT/usr/lib/python3.12" "$ROOT/usr/lib/python3/dist-packages" "$ROOT/etc/ssl/certs"
+          cp -a /usr/lib/python3.12/* "$ROOT/usr/lib/python3.12/"
+          rm -rf "$ROOT/usr/lib/python3.12"/{test,idlelib,tkinter,turtledemo,ensurepip,pydoc_data,unittest,config-*}
+          for pkg in cryptography cffi _cffi_backend*.so; do
+            cp -a /usr/lib/python3/dist-packages/$pkg "$ROOT/usr/lib/python3/dist-packages/" 2>/dev/null || true
+          done
+          find "$ROOT/usr/lib/python3" -name "*.so" | while read -r so; do
+            ldd "$so" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}' | while read -r lib; do
+              [ -f "$lib" ] || continue
+              mkdir -p "$ROOT/$(dirname "$lib")"
+              cp -Ln "$lib" "$ROOT/$lib" 2>/dev/null || true
+            done
+          done
+          for lzf in /usr/lib/aarch64-linux-gnu/liblzfse.so*; do
+            [ -e "$lzf" ] && mkdir -p "$ROOT/usr/lib/aarch64-linux-gnu" && cp -a "$lzf" "$ROOT/usr/lib/aarch64-linux-gnu/"
+          done
+          cp -a /etc/ssl/certs/ca-certificates.crt "$ROOT/etc/ssl/certs/"
+
+          # Kernel modules (ath11k_pci + deps + yudi_nt36532)
+          cp -a /tmp/out/modules/lib/modules "$ROOT/lib/"
+          # Keep only needed net/wireless/mhi/qrtr/touch modules to keep initramfs lean!
+          KREL=$(ls "$ROOT/lib/modules" | head -n 1)
+          find "$ROOT/lib/modules/$KREL/kernel" -mindepth 1 -maxdepth 1 ! -name net ! -name drivers -exec rm -rf {} +
+          find "$ROOT/lib/modules/$KREL/kernel/drivers" -mindepth 1 -maxdepth 1 ! -name net ! -name bus ! -name input -exec rm -rf {} +
+          find "$ROOT/lib/modules/$KREL/kernel/drivers/net" -mindepth 1 -maxdepth 1 ! -name wireless -exec rm -rf {} +
+          find "$ROOT/lib/modules/$KREL/kernel/drivers/net/wireless" -mindepth 1 -maxdepth 1 ! -name ath -exec rm -rf {} +
+          depmod -b "$ROOT" "$KREL"
+
+          # Standard redistributable linux-firmware WCN6855 Wi-Fi files
+          cp -a /lib/firmware/ath11k/WCN6855/hw2.0/* "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/" 2>/dev/null || true
+
+          # Installer scripts, UI font, backend & assembly scripts
+          cp installer/backend/init "$ROOT/init"
+          cp installer/backend/yudi-net "$ROOT/bin/yudi-net"
+          cp installer/backend/udhcpc.script "$ROOT/etc/udhcpc.script"
+          chmod 0755 "$ROOT/init" "$ROOT/bin/yudi-net" "$ROOT/etc/udhcpc.script"
+          cp installer/backend/apple_aea.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py "$ROOT/opt/yudi/"
+          cp /tmp/out/NotoSansCJKsc-Regular.otf "$ROOT/opt/yudi/"
+          cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/patch_yudi_adt.py scripts/merge_addon_trustcache.py "$ROOT/opt/yudi/scripts/"
+
+          printf '127.0.0.1 localhost\n' > "$ROOT/etc/hosts"
+          printf 'hosts: files dns\n' > "$ROOT/etc/nsswitch.conf"
+          printf 'root:x:0:0:root:/root:/bin/sh\n' > "$ROOT/etc/passwd"
+          printf 'root:x:0:\n' > "$ROOT/etc/group"
+          ln -sf /run/resolv.conf "$ROOT/etc/resolv.conf"
+
+          # Pack initramfs.cpio.gz
+          (cd "$ROOT" && find . | sort | cpio -o -H newc --quiet | gzip -9 > /tmp/out/initramfs.cpio.gz)
+          ls -lh /tmp/out/initramfs.cpio.gz
+
+          # Pack Android Boot Image v2 (matches Qualcomm SM8475 ABL LocateDeviceTree qcom,msm-id=0x213!)
+          python3 - <<'PY'
+          import hashlib, pathlib, struct
+          PAGE = 4096
+          kernel = pathlib.Path("/tmp/out/Image.gz").read_bytes()
+          ramdisk = pathlib.Path("/tmp/out/initramfs.cpio.gz").read_bytes()
+          dtb = pathlib.Path("/tmp/out/sm8475-xiaomi-yudi.dtb").read_bytes()
+          cmdline = b"rdinit=/init console=tty0 earlycon panic=10 cpuidle.off=1 clk_ignore_unused pd_ignore_unused deferred_probe_timeout=-1"
+          ka, ra, tags, da = 0x00008000, 0x01000000, 0x00000100, 0x01f00000
+          hdr = bytearray(PAGE)
+          struct.pack_into("<8s10I", hdr, 0, b"ANDROID!", len(kernel), ka, len(ramdisk), ra, 0, 0, tags, PAGE, 2, 0)
+          hdr[64 : 64 + len(cmdline)] = cmdline
+          digest = hashlib.sha1()
+          for part in (kernel, ramdisk, b"", b"", dtb):
+              digest.update(part)
+              digest.update(struct.pack("<I", len(part)))
+          hdr[576:596] = digest.digest()
+          struct.pack_into("<IIQ", hdr, 1644, 1660, len(dtb), da)
+          out = bytearray(hdr)
+          for part in (kernel, ramdisk, dtb):
+              out += part + bytes((-len(part)) % PAGE)
+          dst = pathlib.Path("/tmp/out/yudi-installer.img")
+          dst.write_bytes(bytes(out))
+          print(f"PACKED {dst}: {len(out)} bytes ({len(out)/1048576:.2f} MiB), sha256={hashlib.sha256(out).hexdigest()}")
+          assert len(out) <= 192 * 1024 * 1024, "yudi-installer.img > 192 MiB!"
+          PY
+
+      - name: Upload yudi-installer.img to ci-artifacts Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SUFFIX="${{ inputs.tag_suffix || 'installer-v1' }}"
+          NAME="yudi-installer-${{ github.run_id }}-${SUFFIX}.img"
+          cp /tmp/out/yudi-installer.img "/tmp/out/${NAME}"
+          gh release upload ci-artifacts "/tmp/out/${NAME}" --clobber
+          echo "UPLOADED: https://github.com/${{ github.repository }}/releases/download/ci-artifacts/${NAME}"
