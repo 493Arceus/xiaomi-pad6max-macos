@@ -160,7 +160,7 @@ def main() -> int:
         unixnu_toml = (
             "version = 1\n"
             "[boot]\n"
-            "timeout = 1\n"
+            "timeout = 0\n"
             'default = "xnu"\n'
             "[kits]\n"
             "autoload = false\n"
