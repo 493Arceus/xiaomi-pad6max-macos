@@ -12,7 +12,7 @@ set -euo pipefail
 
 FASTBOOT="${FASTBOOT:-/Users/apple/platform-tools/fastboot}"
 TARGET_SERIAL="${YUDI_SERIAL:-400eef14}"
-STAGE_DIR="${1:-/Users/apple/.gemini/antigravity/scratch/assets/flashable-26C5035r/stage152-16k-fastwifi}"
+STAGE_DIR="${1:-/Users/apple/.gemini/antigravity/scratch/assets/flashable-26C5035r/stage153-16k-daily-gold}"
 REPO_DIR="/Users/apple/.gemini/antigravity/scratch/yudi-port-lab"
 IMG="$STAGE_DIR/boot-yudi-macos-26C5035r.img"
 META="$STAGE_DIR/boot-yudi-macos-26C5035r.json"
