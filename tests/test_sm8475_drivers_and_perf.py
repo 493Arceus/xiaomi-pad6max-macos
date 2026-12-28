@@ -1025,6 +1025,12 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         prewarm = (REPO / "tools/tuning/yudi-prewarm.sh").read_text(encoding="utf-8")
         self.assertIn("Display P3.icc", prewarm)
         self.assertIn("com.openssh.sshd", prewarm)
+        oc = (REPO / "scripts/build_yudi_oneclick_package.py").read_text(encoding="utf-8")
+        self.assertIn("00-Windows一键刷机向导(小白双击这个).bat", oc)
+        self.assertIn("00-macOS一键刷机向导(小白双击这个).command", oc)
+        self.assertIn('"check-device"', oc)
+        self.assertIn('"flasher"', oc)
+        self.assertTrue((REPO / "docs/INSTALL.md").is_file())
 
     def test_stage149_a730_mosaic_fixes_pwrup_simd32_and_magic_regs(self) -> None:
         patcher = (REPO / "scripts/patch_unixnu_sm8475.py").read_text(encoding="utf-8")

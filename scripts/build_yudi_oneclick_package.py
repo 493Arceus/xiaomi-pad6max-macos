@@ -32,7 +32,7 @@ from pathlib import Path
 SCRATCH = Path("/Users/apple/.gemini/antigravity/scratch")
 REPO_DIR = SCRATCH / "yudi-port-lab"
 LIMA_BIN = SCRATCH / "tools/lima/bin/limactl"
-DEFAULT_STAGE_DIR = SCRATCH / "assets/flashable-26C5035r/stage132-16k-flashable-184m"
+DEFAULT_STAGE_DIR = SCRATCH / "assets/flashable-26C5035r/stage153-16k-daily-gold"
 DEFAULT_USERDATA_IMG = SCRATCH / "assets/flashable-26C5035r/userdata-root.img"
 DEFAULT_USERDATA_JSON = SCRATCH / "assets/flashable-26C5035r/userdata-root.json"
 DEFAULT_WIN_TOOLS = Path("/Users/apple/Downloads/yudi_os40666/bin/Windows")
@@ -518,12 +518,23 @@ def do_check_update(manifest: dict) -> Path | None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Xiaomi Pad 6 Max 14 (yudi) macOS 27.3 One-Click Flasher")
-    ap.add_argument("mode", choices=("full", "upgrade", "ram-boot", "check-update"))
+    ap.add_argument("mode", choices=("full", "upgrade", "ram-boot", "check-update", "check-device"))
     ap.add_argument("--yes", action="store_true", help="Skip 5-second countdown")
     args = ap.parse_args()
 
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8")) if MANIFEST_PATH.is_file() else {}
-    ver = manifest.get("version", "stage132")
+    ver = manifest.get("version", "v1.0.1")
+
+    if args.mode == "check-device":
+        banner(f"小米平板 6 Max 14 — 连接与解锁状态只读自检 [{ver}]")
+        print("本项仅执行只读硬件检查，绝不写入任何数据。")
+        fb, adb = find_tools()
+        serial = wait_for_fastboot(fb, adb)
+        boot_part = hardware_safety_gate(fb, serial, 184 * 1024 * 1024, None)
+        print()
+        print(color("1;32", f"✅ 硬件自检全部通过！目标设备: {serial} (yudi, BL已解锁, 目标槽位: {boot_part})"))
+        print("你现在可以放心执行【全新一键刷入】或【无损升级更新】。")
+        return 0
 
     if args.mode == "check-update":
         new_img = do_check_update(manifest)
@@ -667,16 +678,8 @@ def render_windows_bat(
     ud_check_block = ""
     ud_flash_block = ""
     if mode == "full":
-        ud_check_block = f"""
-if not exist "%USERDATA_IMG%" (
-    echo.
-    echo [错误] 找不到系统分区镜像: images\\userdata-root.img
-    echo 如果你下载的是「轻量升级包」，请双击【02-Windows一键升级更新】脚本！
-    echo.
-    pause
-    exit /b 1
-)
-for %%A in ("%USERDATA_IMG%") do set "ACTUAL_UD_BYTES=%%~zA"
+        ud_size_check = (
+            f"""for %%A in ("%USERDATA_IMG%") do set "ACTUAL_UD_BYTES=%%~zA"
 if not "%ACTUAL_UD_BYTES%"=="{userdata_bytes}" (
     echo.
     echo [安全拦截] userdata-root.img 大小异常！
@@ -687,7 +690,26 @@ if not "%ACTUAL_UD_BYTES%"=="{userdata_bytes}" (
     pause
     exit /b 1
 )
-echo [通过] 系统分区镜像大小校验通过 (userdata-root.img)
+"""
+            if userdata_bytes
+            else """for %%A in ("%USERDATA_IMG%") do set "ACTUAL_UD_BYTES=%%~zA"
+if "%ACTUAL_UD_BYTES%"=="0" (
+    echo [安全拦截] userdata-root.img 为空文件！
+    pause
+    exit /b 1
+)
+"""
+        )
+        ud_check_block = f"""
+if not exist "%USERDATA_IMG%" (
+    echo.
+    echo [错误] 找不到系统分区镜像: images\\userdata-root.img
+    echo 如果你下载的是「轻量升级包」或「开源刷机工具箱」，请先按说明放入镜像或使用【02-一键升级更新】！
+    echo.
+    pause
+    exit /b 1
+)
+{ud_size_check}echo [通过] 系统分区镜像大小校验通过 (userdata-root.img)
 """
         ud_flash_block = """
 echo.
@@ -801,7 +823,7 @@ set "FB=%TOOL%\\fastboot.exe"
 set "ADB=%TOOL%\\adb.exe"
 set "BOOT_IMG=%ROOT%images\\boot-yudi-macos.img"
 set "USERDATA_IMG=%ROOT%images\\userdata-root.img"
-set "SKIP_FIXED_SHA="
+set "SKIP_FIXED_SHA={'1' if not boot_bytes else ''}"
 
 cls
 echo ====================================================================
@@ -998,6 +1020,127 @@ exit /b 0
 """
 
 
+def render_windows_wizard_bat(version: str, mode: str) -> str:
+    has_full = mode in ("full", "flasher")
+    opt1_line = (
+        "echo   [1] 全新一键刷入 macOS 27.3（首次安装，会清空平板数据，全程自动）\n"
+        if has_full
+        else "echo   [1] （当前为轻量升级包，不含全量系统盘；首次全新安装请使用完整版）\n"
+    )
+    opt1_action = (
+        'call "%ROOT%01-Windows一键刷入macOS(全新安装-会清空平板数据).bat"\n'
+        if has_full
+        else 'echo [提示] 轻量升级包仅用于老用户无损更新，请选 [2] 保留数据升级！\npause\n'
+    )
+    return f"""@echo off
+chcp 65001 >nul
+setlocal EnableExtensions EnableDelayedExpansion
+title 小米平板 6 Max 14 — macOS 27.3 纯净一键刷机向导 [{version}]
+
+set "ROOT=%~dp0"
+set "FB=%ROOT%bin\\windows\\fastboot.exe"
+
+:MENU
+cls
+echo ====================================================================
+echo   小米平板 6 Max 14 (yudi) — macOS 27.3 16K 一键刷机向导 [{version}]
+echo ====================================================================
+echo   * 纯净无个人信息 | 内置防变砖机型/BL锁门禁 | 绝不回锁 Bootloader
+echo   * 支持任何未刷过机的小白直接操作，无需安装 Python 或命令行工具
+echo --------------------------------------------------------------------
+{opt1_line}echo   [2] 老用户 15 秒无损升级（只更新内核，100%% 保留应用/文件/设置）
+echo   [3] 仅临时试玩 macOS（内存启动，不改写原厂分区，重启恢复）
+echo   [4] 检查在线更新并自动无损升级
+echo   [5] 只读检测平板连接 / 机型 / BL 解锁状态（安全自检，不写数据）
+echo   [0] 退出
+echo ====================================================================
+echo.
+set "CH="
+set /p "CH=请输入数字编号后按回车 [1-5 / 0]: "
+
+if "%CH%"=="1" (
+    {opt1_action}goto MENU
+)
+if "%CH%"=="2" (
+    call "%ROOT%02-Windows一键升级更新(保留全部数据).bat"
+    goto MENU
+)
+if "%CH%"=="3" (
+    call "%ROOT%03-Windows仅临时试玩(不改写原厂boot分区).bat"
+    goto MENU
+)
+if "%CH%"=="4" (
+    call "%ROOT%04-Windows检查在线更新(保留全部数据).bat"
+    goto MENU
+)
+if "%CH%"=="5" (
+    cls
+    echo 正在检测已连接的 Fastboot 设备（请让平板进入橙色 FASTBOOT 界面并插线）...
+    "%FB%" devices
+    echo.
+    echo --- 机型 / BL解锁 / 当前槽位自检 ---
+    "%FB%" getvar product 2>&1 | findstr /i "product:"
+    "%FB%" getvar unlocked 2>&1 | findstr /i "unlocked:"
+    "%FB%" getvar current-slot 2>&1 | findstr /i "current-slot:"
+    "%FB%" getvar is-userspace 2>&1 | findstr /i "is-userspace:"
+    echo.
+    echo 预期正常值: product=yudi, unlocked=yes, is-userspace=no
+    pause
+    goto MENU
+)
+if "%CH%"=="0" exit /b 0
+goto MENU
+"""
+
+
+def render_macos_wizard_command(version: str, mode: str) -> str:
+    has_full = mode in ("full", "flasher")
+    opt1_echo = (
+        '  echo "  [1] 全新一键刷入 macOS 27.3（首次安装，会清空平板数据，全程自动）"'
+        if has_full
+        else '  echo "  [1] （当前为轻量升级包，首次全新安装请使用完整版）"'
+    )
+    opt1_cmd = (
+        'python3 "./bin/yudi_flasher.py" full'
+        if has_full
+        else 'echo "[提示] 轻量升级包仅用于老用户无损升级，请选 [2]！"'
+    )
+    return f"""#!/usr/bin/env bash
+set -u
+cd "$(dirname "$0")"
+xattr -dr com.apple.quarantine . >/dev/null 2>&1 || true
+
+while true; do
+  clear
+  echo "===================================================================="
+  echo "  小米平板 6 Max 14 (yudi) — macOS 27.3 16K 一键刷机向导 [{version}]"
+  echo "===================================================================="
+  echo "  * 纯净无个人信息 | 内置防变砖机型/BL锁门禁 | 绝不回锁 Bootloader"
+  echo "--------------------------------------------------------------------"
+{opt1_echo}
+  echo "  [2] 老用户 15 秒无损升级（只更新内核，100% 保留应用/文件/设置）"
+  echo "  [3] 仅临时试玩 macOS（内存启动，不改写原厂分区，重启恢复）"
+  echo "  [4] 检查在线更新并自动无损升级"
+  echo "  [5] 只读检测平板连接 / 机型 / BL 解锁状态（安全自检，不写数据）"
+  echo "  [0] 退出"
+  echo "===================================================================="
+  echo ""
+  read -r -p "请输入数字编号后按回车 [1-5 / 0]: " CH
+  case "$CH" in
+    1) {opt1_cmd} ;;
+    2) python3 "./bin/yudi_flasher.py" upgrade ;;
+    3) python3 "./bin/yudi_flasher.py" ram-boot ;;
+    4) python3 "./bin/yudi_flasher.py" check-update ;;
+    5) python3 "./bin/yudi_flasher.py" check-device ;;
+    0) exit 0 ;;
+    *) echo "无效选项，请重新输入" ;;
+  esac
+  echo ""
+  read -r -p "按回车键返回主菜单..." _
+done
+"""
+
+
 def render_macos_command(mode: str) -> str:
     return f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -1023,13 +1166,15 @@ if [[ -z "$MODE" ]]; then
   echo "  2) 一键无损升级更新（仅更新 boot，100% 保留全部数据）"
   echo "  3) 仅临时内存试玩（不改写原厂 boot 分区）"
   echo "  4) 检查在线更新并无损升级"
+  echo "  5) 只读检测平板连接 / 机型 / BL 解锁状态（不写入数据）"
   echo ""
-  read -r -p "请输入选项 [1-4，默认 1]: " choice
+  read -r -p "请输入选项 [1-5，默认 1]: " choice
   case "${choice:-1}" in
     1) MODE="full" ;;
     2) MODE="upgrade" ;;
     3) MODE="ram-boot" ;;
     4) MODE="check-update" ;;
+    5) MODE="check-device" ;;
     *) echo "无效选项"; exit 1 ;;
   esac
 fi
@@ -1037,12 +1182,23 @@ exec python3 "./bin/yudi_flasher.py" "$MODE"
 """
 
 
-def render_beginner_guide(version: str, stage: str, mode: str, boot_info: dict, userdata_info: dict | None) -> str:
-    mode_desc = "完整一键刷入包（含 macOS 27.3 全量系统 + 最新 16K 引导内核）" if mode == "full" else "轻量一键升级包（仅含新版 16K 引导内核，用于老用户无损更新）"
+def render_beginner_guide(version: str, stage: str, mode: str, boot_info: dict | None, userdata_info: dict | None) -> str:
+    if mode == "full":
+        mode_desc = "纯净完整一键刷入包（含出厂纯净 macOS 27.3 系统 + 最新 16K 引导内核，无任何个人隐私信息）"
+    elif mode == "upgrade":
+        mode_desc = "轻量一键升级包（仅含新版 16K 引导内核与系统工具，用于老用户 15 秒无损更新）"
+    else:
+        mode_desc = "开源通用一键刷机工具箱（纯开源脚本 + 官方 fastboot，不含 Apple 专有系统镜像）"
+
+    boot_line = (
+        f"- 引导镜像：images/boot-yudi-macos.img ({boot_info['bytes'] / 1048576:.2f} MiB, SHA256={boot_info['sha256'][:16]}...)\n"
+        if boot_info
+        else "- 引导镜像：请将自行构建或获取的 boot-yudi-macos.img 放入 images/ 目录\n"
+    )
     ud_line = (
-        f"- 系统镜像：images/userdata-root.img ({userdata_info['bytes'] / (1024**3):.2f} GiB, SHNGROOT v2)\n"
+        f"- 系统镜像：images/userdata-root.img ({userdata_info['bytes'] / (1024**3):.2f} GiB, 出厂纯净 SHNGROOT v2，零个人数据)\n"
         if userdata_info
-        else "- 系统镜像：本包为轻量升级包，不含 userdata-root.img（不会清空/改写你的现有数据！）\n"
+        else "- 系统镜像：本包不含 userdata-root.img（老用户升级无需此文件，绝不清空数据）\n"
     )
     return f"""====================================================================
   小米平板 6 Max 14 (yudi) — macOS 27.3 16K 零基础一键刷入说明
@@ -1050,72 +1206,77 @@ def render_beginner_guide(version: str, stage: str, mode: str, boot_info: dict, 
 
 版本信息：{version} ({stage})
 刷机包类型：{mode_desc}
-引导镜像：images/boot-yudi-macos.img ({boot_info['bytes'] / 1048576:.2f} MiB, SHA256={boot_info['sha256'][:16]}...)
-{ud_line}
+{boot_line}{ud_line}
+【纯净与安全声明】
+- 本刷机包 100% 纯净，不包含任何个人 Apple ID、微信、面容数据、Wi-Fi 密码、SSH 密钥或第三方远控软件。
+- 首次全新刷入后系统自带出厂默认账户 yudi；开机进桌面后可自行在「系统设置 → 用户与群组」修改密码或新建个人账户。
 
 --------------------------------------------------------------------
 一、刷机前只需确认 2 件事（防翻车必看）
 --------------------------------------------------------------------
 1. 机型必须是【小米平板 6 Max 14（代号 yudi）】，并且【已经解锁 Bootloader（BL锁）】。
-   （脚本内置防变砖门禁，非 yudi 机型或未解 BL 会自动拦截，不会误刷！）
-2. 【全新安装】会清空平板上现有的安卓数据，请提前备份照片、聊天记录等重要资料；
-   【后期升级】使用 02 号脚本，100% 保留 macOS 里的所有文件、软件和设置！
+   （脚本内置防变砖门禁，非 yudi 机型或未解 BL 会自动拦截，绝对不会误刷、不会回锁 BL！）
+2. 【全新安装】会清空平板上现有的安卓数据，请提前备份；
+   【后期升级】选向导里的 [2] 号无损升级，100% 保留 macOS 里的所有文件、软件和设置！
 
 --------------------------------------------------------------------
-二、小白零操作刷入步骤（总共就 3 步！）
+二、小白无脑 3 步刷入（推荐直接双击 00 号向导！）
 --------------------------------------------------------------------
 【第 1 步】把压缩包【完整解压】到电脑硬盘（不要在压缩软件里直接双击！）
-【第 2 步】双击运行对应脚本：
-  - Windows 首次全新刷机：双击【01-Windows一键刷入macOS(全新安装-会清空平板数据).bat】
-  - macOS   首次全新刷机：双击【01-macOS一键刷入macOS(双击运行-全新安装).command】
-  - Linux   首次全新刷机：终端运行 ./flash-linux.sh full
-【第 3 步】把平板关机 -> 同时按住【音量减 + 电源键】直到出现橙色 FASTBOOT 兔子
-           -> 用支持数据传输的 USB-C 线直连电脑 USB 口！
-  （如果平板开着安卓并开了 USB 调试，甚至不用按键，插上线脚本会自动帮你进 Fastboot！）
+【第 2 步】双击运行总向导（不懂命令直接点这个）：
+  - Windows：双击【00-Windows一键刷机向导(小白双击这个).bat】
+  - macOS  ：双击【00-macOS一键刷机向导(小白双击这个).command】
+  - Linux  ：终端运行 ./flash-linux.sh
+  在菜单里输入数字：
+    [5] 先做一次只读连接/解锁状态自检（推荐）
+    [1] 首次全新安装（清空数据，写入系统 + 引导）
+    [2] 老用户 15 秒无损升级（保留全部数据）
+    [3] 临时试玩（不改写原厂分区，重启回原系统）
+【第 3 步】平板关机 -> 同时按住【音量减 + 电源键】约 8 秒出现橙色 FASTBOOT 字样
+           -> 用支持传数据的 USB-C 线直连电脑 USB 口！
 
-接下来什么都不用点！
-- 刷完 userdata（约 3~8 分钟）和 boot（约 10 秒）后，平板会自动重启进入 macOS 27.3！
-- 首次开机初始化约 40~60 秒，请耐心等待。刷完后即可拔线，以后按电源键开机直进 macOS！
-
---------------------------------------------------------------------
-三、后期怎么无损升级更新？（保留所有软件与数据！）
---------------------------------------------------------------------
-以后本工程发布了新版本内核/驱动（比如修复新功能、更省电、更高性能），你不需要重装系统：
-
-方式 A（离线升级，最推荐）：
-  1. 下载新版「轻量一键升级包」（仅约 185 MB）并解压；
-  2. 直接双击【02-一键升级更新(保留全部数据)】脚本（或者把新版 .img 放进本包的 update 文件夹再双击 02 号脚本）；
-  3. 平板进 Fastboot 插上数据线（若用 Mac 连接且平板正在跑 macOS，连按键都不用，脚本会自动重启进 Fastboot！）；
-  4. 约 15 秒刷完重启，所有软件、文件、Wi-Fi 密码、设置 100% 原封不动保留！
-
-方式 B（在线检查更新）：
-  - 直接双击【04-检查在线更新】脚本，自动比对版本号、下载并校验 SHA-256 后自动无损升级。
+接下来全程自动！刷完自动重启进入 macOS 27.3（首次初始化约 40~60 秒），之后即可拔线独立使用！
 
 --------------------------------------------------------------------
-四、常见问题排障（小白急救箱）
+三、首次进入桌面后的推荐一步配置（面容 ID + 日用优化）
 --------------------------------------------------------------------
-1. Windows 一直提示「正在等待平板连接」怎么办？
-   - 优先换一根确定能传数据的 USB-C 线，并插到电脑主机后面的 USB 口（不要用扩展坞）。
-   - 右键「此电脑 -> 管理 -> 设备管理器」，如果看到带黄色感叹号的「Android」设备：
-     打开 Windows 设置 -> Windows 更新 -> 高级选项 -> 可选更新 -> 驱动程序更新，勾选 Android 驱动安装即可（或安装小米官方 MiFlash 自带驱动）。
-2. macOS 双击 .command 提示「无法打开，因为无法验证开发者」？
-   - 按住键盘 Control 键点击 .command 文件 -> 选择「打开」-> 点「仍要打开」即可（仅首次需要）。
-3. 以后想刷回原厂小米澎湃 OS / 安卓怎么办？
-   - 随时下载小米平板 6 Max 14 官方线刷包，用小米 MiFlash 选择「全部删除（注意：切勿选“全部删除并Lock”回锁，除非你确定要回锁）」线刷即可完整恢复原厂安卓，不会变砖。
-4. 想先试玩不想动原厂安卓 boot 分区？
-   - 双击【03-仅临时试玩(不改写原厂boot分区)】即可通过内存临时启动 macOS。
+如果你希望开启「面容 ID 刷脸解锁」与最新省电/流畅优化：
+1. 将本包 extras/ 目录里的工具拷到平板（或 U 盘/隔空传到平板）；
+2. 在平板终端运行：
+   sudo bash install_yudi_faceid_and_tune.sh
+3. 按提示在「系统设置 → 隐私与安全性」给 RecognizeMe 开启摄像头与辅助功能权限，然后在「系统设置 → 面容 ID」录入面容即可！
 
 --------------------------------------------------------------------
-五、已集成核心特性（{version} / {stage}）
+四、真实硬件适配情况如实说明（{version}，绝不虚标）
 --------------------------------------------------------------------
-- 极简无代码开机引导界面：纯黑居中 Logo + 进度条，零终端代码/菜单/调试块干扰
-- 2880x1800 原生 HiDPI + 真 120Hz DPU 硬件直出 + Adreno 730 NativeMetal GPU（零马赛克修复）
-- 67W MiPPS 快充与空闲功耗深度优化 + 实体音量键/电源键零冲突轮询
-- 前置 10-bit 全彩 ISP 摄像头 (30fps) + Hexagon v69 CDSP NPU + Wi-Fi 定位服务修复
-- 8 扬声器 (CS35L43) + WCD938x SWRM 麦克风全双工录音 + Wi-Fi 5GHz + 蓝牙 + 光感/重力传感器
-- SM8475 Venus/Iris2 VPU 2.0 硬件视频编解码通路 + 触摸屏/磁吸键盘与触控板支持
-- extras/ 目录附带最新版 16K 签名 YudiStats.app（状态栏硬件监控/旋转/虚拟键盘）与 ShengAudio.driver
-- 如希望开机后先停留在锁屏界面：进入系统后打开「系统设置 → 用户与群组 → 自动登录：关闭」即可
+【✅ 已实机跑通、可日常使用】
+- 原生 2880x1800 2x Retina 五档 HiDPI + 真 120Hz 硬件直出 + Display P3 广色域
+- Adreno 730 NativeMetal V2 GPU 硬件加速（已修复马赛克；活跃底频 415 MHz，空闲自动降频 220 MHz）
+- 纯净无代码黑底启动界面 + 原生锁屏 + 关机零卡死（已根治 shutdown_stall）
+- Wi-Fi 5GHz 极速扫描（1.87s）与自动重连 + 蓝牙 3.2 Mbps（音频/键鼠/GATT）
+- 8 扬声器（CS35L43）+ 4 麦克风（ADSP/CoreAudio）
+- 前置 Sony IMX596 10-bit 彩色 ISP 摄像头（30 fps）+ 原生面容 ID 刷脸秒解（RecognizeMe-yudi）
+- 触摸屏（NT36532）+ 实体电源键短按熄屏/音量键零冲突 + 磁吸键盘输入与合盖休眠
+- Hexagon v69 CDSP NPU + SLPI 光感/重力传感器 + Apple TV/Music 正常播放 + VFS 缓存翻倍（128K vnodes）
+
+【🟡 部分可用 / 客观硬件与工程局限】
+- 待机续航：目前为轻量锁屏息屏待机（电池默认 5 分钟自动熄屏），尚未实现深度 S3 断电休眠，长期待机建议关机。
+- 充电功率：电池电量/温控/电压电流遥测完整，但私有 67W MiPPS 快充协议尚未完全接管，充电功率受默认 PD/USB 协商限制（暂未达 40W）。
+- 视频解码：网页与本地视频软解 120Hz 流畅播放；高通 Venus VPU 2.0 硬件解码闭环仍在持续完善。
+- 磁吸触控板与手写笔：磁吸键盘打字与合盖休眠正常；触控板原生多指手势持续调优中，手写笔压感暂未适配。
+- 定位服务（CoreLocation）：因非 Apple 硬件缺少官方定位票据，依赖精确 Wi-Fi 定位的应用受限。
+- Apple ID / App Store：受苹果服务端风控校验影响，非官方设备可能遇到登录限制，属社区共性现象。
+
+【❌ 暂不支持】
+- USB-C 外接显示器（DP Alt-Mode）、OTA 在线系统更新、FileVault、x86/Rosetta 2 应用、与 Android 原生双系统共存。
+
+--------------------------------------------------------------------
+五、随时无损刷回原厂小米澎湃 OS / 应急排障
+--------------------------------------------------------------------
+1. 想恢复原厂澎湃 OS：随时用小米官方线刷包 + MiFlash 选「全部删除」（切勿选“全部删除并Lock”）即可无损刷回，绝不变砖。
+2. Windows 一直提示等待连接：换支持传数据的 USB-C 线插主板后置口，在 Windows 更新 -> 可选更新里安装 Android Fastboot 驱动（或装 MiFlash 驱动）。
+3. macOS 提示“无法验证开发者”：按住 Control 点脚本 -> 打开 -> 仍要打开（或终端运行 xattr -dr com.apple.quarantine .）。
+4. Windows 刷 userdata 停住不动：如果鼠标不小心点进了黑框触发暂停，按一下回车键即可继续（16.4 GB 正常需 3~8 分钟）。
 """
 
 
@@ -1182,9 +1343,13 @@ def build_package(
     boot_download_url: str,
     size_mib: int,
 ) -> Path:
-    boot_src, boot_json = repack_stage_if_needed(stage_dir, size_mib)
-    boot_info = audit_boot_image(boot_src, boot_json)
-    userdata_info = audit_userdata_image(userdata_img) if mode == "full" else None
+    boot_src: Path | None = None
+    boot_info: dict | None = None
+    userdata_info: dict | None = None
+    if mode != "flasher":
+        boot_src, boot_json = repack_stage_if_needed(stage_dir, size_mib)
+        boot_info = audit_boot_image(boot_src, boot_json)
+        userdata_info = audit_userdata_image(userdata_img) if mode == "full" else None
 
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -1194,11 +1359,21 @@ def build_package(
     (out_dir / "backup").mkdir()
 
     # Placeholders so empty dirs survive zipping
-    write_crlf(out_dir / "update" / "将新版boot镜像放这里后双击02号脚本.txt", "后期获得新版 boot-yudi-macos.img 后，直接拖进此文件夹，再双击【02-一键升级更新(保留全部数据)】即可 15 秒无损升级！\n")
+    write_crlf(out_dir / "update" / "将新版boot镜像放这里后双击02号脚本.txt", "后期获得新版 boot-yudi-macos.img 后，直接拖进此文件夹，再双击【00-一键刷机向导】选 [2] 即可 15 秒无损升级！\n")
     write_crlf(out_dir / "backup" / "说明.txt", "每次升级前，旧版引导镜像会自动备份在此目录，方便随时回退。\n")
 
-    # 1. Stage images (clonefile zero-copy on APFS!)
-    copy_fast(boot_src, out_dir / "images" / "boot-yudi-macos.img")
+    # 1. Stage images (clonefile zero-copy on APFS!) — omitted in pure open-source flasher mode
+    if boot_src is not None:
+        copy_fast(boot_src, out_dir / "images" / "boot-yudi-macos.img")
+    else:
+        write_crlf(
+            out_dir / "images" / "请将自行构建的镜像放这里.txt",
+            "本压缩包为公开 GitHub 纯开源一键刷机工具箱（合规不含 Apple 专有系统镜像）。\n"
+            "请按项目 docs/INSTALL.md 或 docs/REBUILD_AND_RESTORE.md 自行构建后，将以下文件放入本目录：\n"
+            "  1. boot-yudi-macos.img（<= 192 MiB）\n"
+            "  2. userdata-root.img（仅首次全新安装需要；老用户升级无需此文件）\n"
+            "放好后双击外层【00-一键刷机向导】即可零命令自动刷入！\n",
+        )
     if mode == "full":
         copy_fast(userdata_img, out_dir / "images" / "userdata-root.img")
 
@@ -1255,14 +1430,18 @@ def build_package(
             "github_repo": "a414339491-source/xiaomi-pad6max-macos",
             "manifest_url": manifest_url,
         },
-        "files": {
-            "boot": {
-                "path": "images/boot-yudi-macos.img",
-                "bytes": boot_info["bytes"],
-                "sha256": boot_info["sha256"],
-                "download_url": boot_download_url,
+        "files": (
+            {
+                "boot": {
+                    "path": "images/boot-yudi-macos.img",
+                    "bytes": boot_info["bytes"],
+                    "sha256": boot_info["sha256"],
+                    "download_url": boot_download_url,
+                }
             }
-        },
+            if boot_info
+            else {}
+        ),
     }
     if userdata_info:
         manifest["files"]["userdata"] = {
@@ -1274,17 +1453,24 @@ def build_package(
     manifest_text = json.dumps(manifest, indent=2, ensure_ascii=False) + "\n"
     (out_dir / "manifest.json").write_text(manifest_text, encoding="utf-8")
 
-    # 6. Beginner zero-operation entry scripts (Windows .bat, macOS .command, Linux .sh)
-    if mode == "full":
+    # 6. Beginner zero-operation entry scripts (Unified 00 Wizard + Windows .bat + macOS .command + Linux .sh)
+    boot_b = boot_info["bytes"] if boot_info else 0
+    boot_s = boot_info["sha256"] if boot_info else ""
+    ud_b = userdata_info["bytes"] if userdata_info else None
+
+    write_crlf(out_dir / "00-Windows一键刷机向导(小白双击这个).bat", render_windows_wizard_bat(version, mode))
+    write_exec(out_dir / "00-macOS一键刷机向导(小白双击这个).command", render_macos_wizard_command(version, mode))
+
+    if mode in ("full", "flasher"):
         write_crlf(
             out_dir / "01-Windows一键刷入macOS(全新安装-会清空平板数据).bat",
             render_windows_bat(
                 mode="full",
                 version=version,
                 stage=stage_label,
-                boot_bytes=boot_info["bytes"],
-                boot_sha256=boot_info["sha256"],
-                userdata_bytes=userdata_info["bytes"],
+                boot_bytes=boot_b,
+                boot_sha256=boot_s,
+                userdata_bytes=ud_b,
             ),
         )
         write_exec(out_dir / "01-macOS一键刷入macOS(双击运行-全新安装).command", render_macos_command("full"))
@@ -1295,8 +1481,8 @@ def build_package(
             mode="upgrade",
             version=version,
             stage=stage_label,
-            boot_bytes=boot_info["bytes"],
-            boot_sha256=boot_info["sha256"],
+            boot_bytes=boot_b,
+            boot_sha256=boot_s,
             userdata_bytes=None,
         ),
     )
@@ -1306,8 +1492,8 @@ def build_package(
             mode="ram-boot",
             version=version,
             stage=stage_label,
-            boot_bytes=boot_info["bytes"],
-            boot_sha256=boot_info["sha256"],
+            boot_bytes=boot_b,
+            boot_sha256=boot_s,
             userdata_bytes=None,
         ),
     )
@@ -1328,7 +1514,8 @@ def build_package(
     )
 
     print(f"SUCCESS [{mode}]: {out_dir}")
-    print(f"  boot-yudi-macos.img: {boot_info['bytes']/1048576:.2f} MiB (sha256={boot_info['sha256'][:16]}...)")
+    if boot_info:
+        print(f"  boot-yudi-macos.img: {boot_info['bytes']/1048576:.2f} MiB (sha256={boot_info['sha256'][:16]}...)")
     if userdata_info:
         print(f"  userdata-root.img  : {userdata_info['bytes']/(1024**3):.2f} GiB (manifest={userdata_info['manifest_sha256'][:16]}...)")
     return out_dir
@@ -1336,23 +1523,23 @@ def build_package(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--mode", choices=("full", "upgrade", "both"), default="both")
-    ap.add_argument("--version", default="v1.1-stage132", help="Release version label")
+    ap.add_argument("--mode", choices=("full", "upgrade", "both", "flasher"), default="both")
+    ap.add_argument("--version", default="v1.0.1", help="Release version label")
     ap.add_argument("--stage-dir", type=Path, default=DEFAULT_STAGE_DIR)
     ap.add_argument("--userdata-img", type=Path, default=DEFAULT_USERDATA_IMG)
     ap.add_argument("--out-root", type=Path, default=DEFAULT_OUT_ROOT)
     ap.add_argument("--win-tools", type=Path, default=DEFAULT_WIN_TOOLS)
     ap.add_argument("--mac-tools", type=Path, default=DEFAULT_MAC_TOOLS)
-    ap.add_argument("--extras-dir", type=Path, default=SCRATCH / "assets/flashable-26C5035r/stage132-16k-venc-fastcharge-power/ci-download")
+    ap.add_argument("--extras-dir", type=Path, default=SCRATCH / "assets/flashable-26C5035r/stage153-16k-daily-gold/ci-download")
     ap.add_argument("--manifest-url", default="", help="Optional remote manifest JSON URL for online updates")
     ap.add_argument("--boot-download-url", default="", help="Optional remote direct download URL for boot image")
     ap.add_argument("--size-mib", type=int, default=184, help="FAT32 payload MiB if auto-repacking (must keep boot.img <= 192 MiB)")
-    ap.add_argument("--zip-upgrade", action="store_true", help="Also compress the lightweight upgrade package into a ready-to-share .zip")
+    ap.add_argument("--zip-upgrade", action="store_true", help="Also compress the lightweight upgrade or flasher package into a ready-to-share .zip")
     args = ap.parse_args()
 
     modes = ("full", "upgrade") if args.mode == "both" else (args.mode,)
     for m in modes:
-        suffix = "完整版" if m == "full" else "轻量升级包-保留数据"
+        suffix = {"full": "完整版", "upgrade": "轻量升级包-保留数据", "flasher": "纯开源一键刷机工具箱"}[m]
         out_dir = args.out_root / f"XiaomiPad6Max14-macOS27.3-一键刷入包-{args.version}-{suffix}"
         built = build_package(
             mode=m,
@@ -1367,12 +1554,12 @@ def main() -> int:
             boot_download_url=args.boot_download_url,
             size_mib=args.size_mib,
         )
-        if m == "upgrade" and args.zip_upgrade:
+        if m in ("upgrade", "flasher") and args.zip_upgrade:
             zip_base = args.out_root / built.name
             zip_path = Path(shutil.make_archive(str(zip_base), "zip", root_dir=str(args.out_root), base_dir=built.name))
             print(f"  ZIP READY: {zip_path} ({zip_path.stat().st_size / 1048576:.1f} MiB)")
-            # Also drop standalone manifest for easy upload to GitHub Release / CDN
-            shutil.copy2(built / "manifest.json", args.out_root / "yudi-oneclick-manifest.json")
+            if m == "upgrade":
+                shutil.copy2(built / "manifest.json", args.out_root / "yudi-oneclick-manifest.json")
     return 0
 
 
