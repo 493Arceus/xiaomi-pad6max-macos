@@ -201,24 +201,65 @@ if [ -f "$CONSOLE_HOME/Library/LaunchAgents/com.yudi.bootlock.plist" ]; then
   rm -f "$CONSOLE_HOME/Library/LaunchAgents/com.yudi.bootlock.plist"
   echo "OK: Removed ~/Library/LaunchAgents/com.yudi.bootlock.plist"
 fi
-rm -f "$CONSOLE_HOME/.local/bin/yudi-bootlock" "$CONSOLE_HOME/.local/bin/install-bootlock.sh" /tmp/yudi-bootlock.log
+rm -f "$CONSOLE_HOME/.local/bin/yudi-bootlock" \
+  "$CONSOLE_HOME/.local/bin/com.yudi.bootlock.daemon.plist" \
+  "$CONSOLE_HOME/.local/bin/install-bootlock.sh" \
+  /tmp/yudi-bootlock.log
+
+# Retire duplicate legacy TCP sysctl LaunchDaemons (consolidated into /var/ngpu/bin/yudi-prewarm.sh)
+for dup in com.yudi.tuning com.yudi.tcpkeepalive; do
+  if [ -f "/Library/LaunchDaemons/${dup}.plist" ]; then
+    launchctl bootout "system/${dup}" 2>/dev/null || true
+    rm -f "/Library/LaunchDaemons/${dup}.plist"
+    echo "OK: Retired duplicate /Library/LaunchDaemons/${dup}.plist (consolidated into com.yudi.prewarm)"
+  fi
+done
 
 # Disable autoLoginUser so cold boot goes straight from Apple logo -> native Lock Screen (zero desktop flash)
 defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true
 if [ -f /etc/kcpassword ]; then
   mv -f /etc/kcpassword /etc/kcpassword.disabled-by-yudi 2>/dev/null || true
 fi
-# Keep login/logout fast: no relaunch window restoration overhead & snappy desktop animations
+# Keep login/logout fast, snappy desktop animations, disable heavy Stage Manager + enable Reduce Transparency
 run_as_user defaults write com.apple.loginwindow TALLogoutSavesState -bool false || true
 run_as_user defaults write com.apple.loginwindow LoginwindowLaunchesRelaunchApps -bool false || true
+run_as_user defaults write NSGlobalDomain NSAutomaticWindowAnimationsEnabled -bool false || true
 run_as_user defaults write NSGlobalDomain NSWindowResizeTime -float 0.001 || true
 run_as_user defaults write com.apple.dock expose-animation-duration -float 0.1 || true
 run_as_user defaults write com.apple.dock autohide-delay -float 0 || true
-for bloat in com.apple.feedbackd com.apple.betaenrollmentagent; do
+run_as_user defaults write com.apple.WindowManager GloballyEnabled -bool false || true
+run_as_user defaults write com.apple.universalaccess reduceTransparency -bool true || true
+
+# Daily-use power policy: 5-min auto screen-off on battery (saves battery), stay awake on AC charger
+pmset -b displaysleep 5 sleep 0 disksleep 0 powernap 0 standby 0 autopoweroff 0 2>/dev/null || true
+pmset -c displaysleep 0 sleep 0 disksleep 0 powernap 0 standby 0 autopoweroff 0 2>/dev/null || true
+
+# Fix Apple TV 9099 & Apple Music: ensure AMPLibraryAgent is enabled
+launchctl enable "gui/$CONSOLE_UID/com.apple.AMPLibraryAgent" 2>/dev/null || true
+launchctl bootstrap "gui/$CONSOLE_UID" /System/Library/LaunchAgents/com.apple.AMPLibraryAgent.plist 2>/dev/null || true
+
+# Stop crash-looping / useless background agents
+for bloat in com.apple.spotlightknowledged.updater com.apple.feedbackd com.apple.betaenrollmentagent; do
   launchctl disable "gui/$CONSOLE_UID/$bloat" 2>/dev/null || true
   launchctl bootout "gui/$CONSOLE_UID/$bloat" 2>/dev/null || true
 done
-echo "OK: Native macOS Lock Screen enabled (zero desktop flash, zero bootlock login-item popups)."
+
+# Disable UURemote boot auto-start (keeps /Applications/UURemote.app usable on demand, saves ~295 MB RAM)
+if [ -f /Library/LaunchDaemons/com.netease.uuremote.daemon.plist ]; then
+  launchctl disable system/com.netease.uuremote.daemon 2>/dev/null || true
+  launchctl bootout system/com.netease.uuremote.daemon 2>/dev/null || true
+fi
+if [ -f /Library/LaunchAgents/com.netease.uuremote.agent.plist ]; then
+  launchctl disable "gui/$CONSOLE_UID/com.netease.uuremote.agent" 2>/dev/null || true
+  launchctl bootout "gui/$CONSOLE_UID/com.netease.uuremote.agent" 2>/dev/null || true
+fi
+
+# Clean accumulated debug crash/analytics logs (reclaims ~200 MB)
+rm -f /Library/Logs/DiagnosticReports/*.core_analytics \
+      /Library/Logs/DiagnosticReports/*.shutdownStall \
+      /Library/Logs/DiagnosticReports/*.ips \
+      "$CONSOLE_HOME"/Library/Logs/DiagnosticReports/*.ips 2>/dev/null || true
+echo "OK: Daily-use tuning complete (5m battery displaysleep, Apple TV AMP enabled, Stage Manager off, Reduce Transparency on, UURemote auto-start off, debug logs cleaned)."
 
 # ----------------------------------------------------------------------------
 # 5. Diagnose & fix shutdown stall, Wi-Fi/Mini-Program 2.1x IPv6 stall, & upgrade tools

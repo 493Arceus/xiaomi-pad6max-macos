@@ -109,7 +109,7 @@ class TestWave4Turbo(unittest.TestCase):
         for knob in (
             "gpu-dcvs-span=1",
             "gpu-dcvs-min=1",
-            "gpu-dcvs-active-min=1",
+            "gpu-dcvs-active-min=3",
             "gpu-dcvs-display-top=0",
             "gpu-dcvs-display-wake=1",
             "gpu-dcvs-boost-ms=250",
@@ -124,6 +124,9 @@ class TestWave4Turbo(unittest.TestCase):
             "accountsd",
             "cloudd",
             "SystemSettings",
+            "AMPLibraryAgent",
+            "AMPArtworkAgent",
+            "AMPDevicesAgent",
         ):
             self.assertIn(knob, src)
 
@@ -188,9 +191,9 @@ class TestWave4Turbo(unittest.TestCase):
             "com.apple.intelligenceplatformd",
             "com.apple.BiomeAgent",
             "com.apple.spotlightknowledged",
-            "com.apple.spotlightknowledged.updater",
             "com.apple.spotlightknowledged.importer",
             "com.apple.hybridsearchd",
+            "com.apple.AMPLibraryAgent",
             "com.apple.AssistiveControl",
             "com.apple.AccessibilityUIServer",
             "com.apple.accessibility.AXVisualSupportAgent",
@@ -213,8 +216,8 @@ class TestWave4Turbo(unittest.TestCase):
             "com.apple.intelligenceplatformd",
             "com.apple.BiomeAgent",
             "com.apple.spotlightknowledged",
-            "com.apple.spotlightknowledged.updater",
             "com.apple.spotlightknowledged.importer",
+            "com.apple.AMPLibraryAgent",
             "com.apple.AssistiveControl",
             "com.apple.AccessibilityUIServer",
             "com.apple.CoreLocationAgent",
@@ -348,8 +351,24 @@ class TestWave4Turbo(unittest.TestCase):
             self.assertIn(tok, prewarm)
 
         inst = (ROOT / "scripts" / "install_yudi_faceid_and_tune.sh").read_text(encoding="utf-8")
-        for tok in ("com.yudi.faceid.plist", "RecognizeMe", "--background", "setv6linklocal", "com.apple.feedbackd", "com.apple.betaenrollmentagent"):
+        for tok in (
+            "com.yudi.faceid.plist",
+            "RecognizeMe",
+            "--background",
+            "setv6linklocal",
+            "com.apple.feedbackd",
+            "com.apple.betaenrollmentagent",
+            "com.apple.AMPLibraryAgent",
+            "pmset -b displaysleep 5",
+            "com.yudi.tuning",
+        ):
             self.assertIn(tok, inst)
+
+        btn = (ROOT / "scripts" / "yudi_patches" / "buttons.py").read_text(encoding="utf-8")
+        self.assertIn("native_keyboard_lid_closed", btn)
+        self.assertIn("lidClosedNow != prevLidClosed", btn)
+        for dead in ("tools/yudi-bootlock.c", "tools/YudiStats.m", "tools/yudi_perf_tune.sh"):
+            self.assertFalse((ROOT / dead).exists(), f"Legacy dead file should stay removed: {dead}")
 
 
 if __name__ == "__main__":

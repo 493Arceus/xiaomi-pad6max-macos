@@ -7,12 +7,17 @@ set -eu
 # Exit instantaneously on shutdown/reboot so launchd never waits on prewarm.
 trap 'exit 0' TERM INT HUP
 
-# 1. Low-latency Wi-Fi / TCP buffer tuning
+# 1. Consolidated low-latency Wi-Fi / TCP buffer & keepalive tuning
+#    (replaces legacy com.yudi.tuning + com.yudi.tcpkeepalive duplicate daemons)
 /usr/sbin/sysctl -w \
   net.inet.tcp.sendspace=524288 \
   net.inet.tcp.recvspace=524288 \
   net.inet.tcp.delayed_ack=0 \
-  net.inet.tcp.log.enable=0 >/dev/null 2>&1 || true
+  net.inet.tcp.log.enable=0 \
+  net.inet.tcp.always_keepalive=1 \
+  net.inet.tcp.keepidle=30000 \
+  net.inet.tcp.keepintvl=10000 \
+  net.inet.tcp.keepcnt=3 >/dev/null 2>&1 || true
 
 # 2. Warm persistent NativeAdrenoMetalV2 / ir3 shader caches into APFS UBC
 #    so first cold app launches after boot hit 100% RAM cache (< 1s open).
