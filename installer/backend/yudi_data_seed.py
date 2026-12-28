@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Build a real first-install macOS 27.3 APFS Data seed (DBRDISK1) directly on Linux.
+
+Mounts the decrypted official Apple OS DMG read-only via linux-apfs-rw (apfs.ko),
+formats a sparse APFS container via apfsprogs (mkapfs) with yudi's exact
+OWNER_DATA_VOLUME_UUID (79157BD4-6A8C-45D6-A0EB-11FEA89BDE46), populates
+/System/Library/Templates/Data (collapsing READONLY/non-KEEP entries to template
+symlinks so the packed seed stays ~20 MiB), creates a clean local admin account
+(yudi / 1234, zero personal info, .AppleSetupDone + .skipbuddy + zh-Hans/zh_CN),
+and packs the sparse raw container into DBRDISK1 via packed_ramdisk.pack().
+"""
+from __future__ import annotations
+
+import datetime
+import hashlib
+import os
+import plistlib
+import shutil
+import stat
+import struct
+import subprocess
+import uuid
+from pathlib import Path
+
+import packed_ramdisk
+
+OWNER_DATA_UUID = "79157BD4-6A8C-45D6-A0EB-11FEA89BDE46"
+TEMPLATE = "System/Library/Templates/Data"
+KEEP = ("private/", "Users/", "Library/Preferences/", "Library/Keychains/")
+READONLY = ("Library/Apple", "Library/Application Support/Apple", "Library/Documentation", "Library/WebServer")
+DSLOCAL = "private/var/db/dslocal/nodes/Default"
+SETUP_SKIP = "Library/Managed Preferences/com.apple.SetupAssistant.managed.plist"
+GLOBAL_PREFS = "Library/Preferences/.GlobalPreferences.plist"
+WALLPAPER = "file:///System/Library/Desktop%20Pictures/Mac%20Blue.heic"
+WALLPAPER_INDEX = "Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+USER_TEMPLATE = "Library/User Template"
+
+SETUP_SKIP_ITEMS = [
+    "Accessibility", "AdditionalPrivacySettings", "Appearance", "AppleID", "AppStore", "Biometric",
+    "Diagnostics", "DisplayTone", "EnableLockdownMode", "FileVault", "iCloudDiagnostics", "iCloudStorage",
+    "Intelligence", "Location", "OSShowcase", "Privacy", "Restore", "Safety", "ScreenTime", "Siri",
+    "SoftwareUpdate", "TermsOfAddress", "TextSize", "TOS", "TouchIDPrompt", "UnlockWithWatch",
+    "Wallpaper", "Welcome",
+]
+
+SKIP_XATTRS = {
+    "osx.com.apple.decmpfs",
+    "osx.com.apple.fs.symlink",
+    "osx.com.apple.fs.firmlink",
+    "osx.com.apple.ResourceFork",
+}
+
+
+def compute_data_gib(userdata_bytes: int, root_img_bytes: int = 17_603_493_888, reserve_mib: int = 1024) -> int:
+    """Compute safe APFS Data container GiB for 256 GB / 512 GB / 1 TB yudi userdata partitions."""
+    gib = 1024 ** 3
+    guard_bytes = 1024 * 4096
+    avail = userdata_bytes - (((root_img_bytes + 4095) // 4096) * 4096 + guard_bytes) - reserve_mib * (1024 ** 2)
+    if avail <= 8 * gib:
+        raise RuntimeError(f"userdata too small ({userdata_bytes} B) for persistent macOS Data volume")
+    n = min(900, avail // gib)
+    while n > 8:
+        pages = (n * gib) // 4096
+        bitmap = (pages + 8 * 4096 - 1) // (8 * 4096)
+        if (1 + bitmap + pages) * 4096 <= avail:
+            break
+        n -= 1
+    return max(8, n - 1)
+
+
+def _copy_xattrs(src: Path, dst: Path) -> None:
+    if not hasattr(os, "listxattr"):
+        return
+    try:
+        names = os.listxattr(src, follow_symlinks=False)
+    except OSError:
+        return
+    for name in names:
+        if name in SKIP_XATTRS:
+            continue
+        if not (name == "trusted.apfs.archive_flags" or name.startswith("osx.")):
+            continue
+        try:
+            val = os.getxattr(src, name, follow_symlinks=False)
+            os.setxattr(dst, name, val, follow_symlinks=False)
+        except OSError:
+            pass
+
+
+def _write_root(path: Path, data: bytes, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    os.chown(path, 0, 0)
+    os.chmod(path, mode)
+
+
+def _copy_entry(src: Path, dst: Path) -> None:
+    st = os.lstat(src)
+    mode = stat.S_IMODE(st.st_mode)
+    if stat.S_ISLNK(st.st_mode):
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        os.symlink(os.readlink(src), dst)
+        os.lchown(dst, st.st_uid, st.st_gid)
+    elif stat.S_ISDIR(st.st_mode):
+        dst.mkdir(parents=True, exist_ok=True)
+        os.chown(dst, st.st_uid, st.st_gid)
+        os.chmod(dst, mode)
+        _copy_xattrs(src, dst)
+    elif stat.S_ISREG(st.st_mode):
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with src.open("rb") as fin, dst.open("wb") as fout:
+            shutil.copyfileobj(fin, fout, length=256 * 1024)
+        os.chown(dst, st.st_uid, st.st_gid)
+        os.chmod(dst, mode)
+        _copy_xattrs(src, dst)
+
+
+def _populate_template(os_root: Path, data_root: Path) -> tuple[int, int]:
+    tpl = os_root / TEMPLATE
+    if not (tpl / "private/var").is_dir():
+        raise RuntimeError(f"Apple OS volume missing /{TEMPLATE}/private/var")
+
+    kept = linked = 0
+    readonly_set = set(READONLY)
+
+    for cur_str, dirs, files in os.walk(tpl, topdown=True, followlinks=False):
+        cur = Path(cur_str)
+        rel_dir = cur.relative_to(tpl).as_posix()
+        rel_dir = "" if rel_dir == "." else rel_dir
+        dst_dir = data_root / rel_dir if rel_dir else data_root
+        if rel_dir:
+            _copy_entry(cur, dst_dir)
+
+        pruned = []
+        for dname in dirs:
+            drel = f"{rel_dir}/{dname}" if rel_dir else dname
+            dsrc = cur / dname
+            ddst = data_root / drel
+            if drel in readonly_set:
+                st = os.lstat(dsrc)
+                os.symlink(f"/{TEMPLATE}/{drel}", ddst)
+                os.lchown(ddst, st.st_uid, st.st_gid)
+                linked += 1
+            elif os.path.islink(dsrc):
+                _copy_entry(dsrc, ddst)
+            else:
+                pruned.append(dname)
+        dirs[:] = pruned
+
+        for fname in files:
+            frel = f"{rel_dir}/{fname}" if rel_dir else fname
+            fsrc = cur / fname
+            fdst = data_root / frel
+            st = os.lstat(fsrc)
+            if stat.S_ISREG(st.st_mode) and not frel.startswith(KEEP):
+                os.symlink(f"/{TEMPLATE}/{frel}", fdst)
+                os.lchown(fdst, st.st_uid, st.st_gid)
+                linked += 1
+            else:
+                _copy_entry(fsrc, fdst)
+                if stat.S_ISREG(st.st_mode):
+                    kept += 1
+
+    # Ensure every firmlink target exists on Data volume
+    firmlinks = os_root / "usr/share/firmlinks"
+    if firmlinks.is_file():
+        for line in firmlinks.read_text(errors="ignore").splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and (os_root / parts[0].lstrip("/")).exists():
+                (data_root / parts[1].lstrip("/")).mkdir(parents=True, exist_ok=True)
+    for p in ("private/var/tmp", "private/var/log", "private/var/run", "private/var/vm",
+              "private/var/folders", f"{DSLOCAL}/users", f"{DSLOCAL}/groups", "private/tmp", "Volumes"):
+        (data_root / p).mkdir(parents=True, exist_ok=True)
+    for sticky in ("private/var/tmp", "private/tmp", "Volumes"):
+        os.chmod(data_root / sticky, 0o1777)
+    return kept, linked
+
+
+def _add_clean_user_and_settings(os_root: Path, data_root: Path, username: str = "yudi", password: str = "1234", real_name: str = "Yudi Pad") -> None:
+    tpl = os_root / TEMPLATE
+    _write_root(data_root / "private/var/db/.AppleSetupDone", b"", 0o644)
+    _write_root(data_root / SETUP_SKIP, plistlib.dumps({"SkipSetupItems": SETUP_SKIP_ITEMS}, fmt=plistlib.FMT_XML), 0o644)
+
+    # zh-Hans / zh_CN localization & Asia/Shanghai timezone
+    gpath = data_root / GLOBAL_PREFS
+    gvals = plistlib.loads(gpath.read_bytes()) if gpath.is_file() else {}
+    gvals.update({"AppleLanguages": ["zh-Hans-CN", "en-CN"], "AppleLocale": "zh_CN"})
+    _write_root(gpath, plistlib.dumps(gvals, fmt=plistlib.FMT_BINARY), 0o644)
+
+    lt = data_root / "private/etc/localtime"
+    if lt.exists() or lt.is_symlink():
+        lt.unlink()
+    os.symlink("/var/db/timezone/zoneinfo/Asia/Shanghai", lt)
+
+    # Static Mac Blue wallpaper (avoids dynamic wallpaper GPU/CPU overhead on first boot)
+    now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
+    wp_cfg = plistlib.dumps({"type": "imageFile", "url": {"relative": WALLPAPER}}, fmt=plistlib.FMT_BINARY)
+    wp_idx = plistlib.dumps({
+        "AllSpacesAndDisplays": {
+            "Desktop": {
+                "Content": {"Choices": [{"Configuration": wp_cfg, "Files": [{"relative": WALLPAPER}], "Provider": "com.apple.wallpaper.choice.image"}], "Shuffle": "$null"},
+                "LastSet": now,
+                "LastUse": now,
+            },
+            "Type": "individual",
+        },
+        "Displays": {},
+        "Spaces": {},
+    }, fmt=plistlib.FMT_BINARY)
+    _write_root(data_root / USER_TEMPLATE / "Non_localized" / WALLPAPER_INDEX, wp_idx, 0o644)
+
+    # Disable automatic macOS OTA (not supported on non-Apple hardware)
+    _write_root(
+        data_root / "Library/Preferences/com.apple.SoftwareUpdate.plist",
+        plistlib.dumps({
+            "AutomaticDownload": False,
+            "AutomaticallyInstallMacOSUpdates": False,
+            "ConfigDataInstall": True,
+            "CriticalUpdateInstall": True,
+        }, fmt=plistlib.FMT_BINARY),
+        0o644,
+    )
+
+    # Local administrator account (uid 501, staff + admin, clean default credentials)
+    salt = os.urandom(32)
+    iterations = 50000
+    entropy = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, iterations, 128)
+    shadow = plistlib.dumps({"SALTED-SHA512-PBKDF2": {"entropy": entropy, "iterations": iterations, "salt": salt}}, fmt=plistlib.FMT_BINARY)
+    guid = str(uuid.uuid4()).upper()
+    dslocal = data_root / DSLOCAL
+    _write_root(
+        dslocal / "users" / f"{username}.plist",
+        plistlib.dumps({
+            "name": [username],
+            "realname": [real_name],
+            "uid": ["501"],
+            "gid": ["20"],
+            "home": [f"/Users/{username}"],
+            "shell": ["/bin/zsh"],
+            "generateduid": [guid],
+            "passwd": ["********"],
+            "authentication_authority": [";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"],
+            "ShadowHashData": [shadow],
+            "_writers_passwd": [username],
+            "_writers_realname": [username],
+            "_writers_hint": [username],
+        }, fmt=plistlib.FMT_BINARY),
+        0o600,
+    )
+    for grp in ("admin", "staff"):
+        gp = dslocal / "groups" / f"{grp}.plist"
+        rec = plistlib.loads(gp.read_bytes()) if gp.is_file() else {"name": [grp], "users": [], "groupmembers": []}
+        rec["users"] = [u for u in rec.get("users", []) if u != username] + [username]
+        rec["groupmembers"] = [g for g in rec.get("groupmembers", []) if g != guid] + [guid]
+        _write_root(gp, plistlib.dumps(rec, fmt=plistlib.FMT_BINARY), 0o600)
+
+    # Create user home from User Template with .skipbuddy + static wallpaper + zh-Hans prefs
+    home = data_root / "Users" / username
+    home.mkdir(parents=True, exist_ok=True)
+    for part in ("Non_localized", "zh_CN.lproj", "English.lproj"):
+        src_part = tpl / USER_TEMPLATE / part
+        if not src_part.is_dir():
+            continue
+        for c_str, ds, fs in os.walk(src_part, followlinks=False):
+            c = Path(c_str)
+            rel = c.relative_to(src_part)
+            tdir = home / rel
+            tdir.mkdir(parents=True, exist_ok=True)
+            for fn in fs:
+                _copy_entry(c / fn, tdir / fn)
+        if part == "zh_CN.lproj":
+            break
+    (home / ".skipbuddy").write_bytes(b"\n")
+    (home / "Library/Preferences").mkdir(parents=True, exist_ok=True)
+    (home / GLOBAL_PREFS).write_bytes(plistlib.dumps({"AppleLanguages": ["zh-Hans-CN", "en-CN"], "AppleLocale": "zh_CN"}, fmt=plistlib.FMT_BINARY))
+    (home / WALLPAPER_INDEX).parent.mkdir(parents=True, exist_ok=True)
+    (home / WALLPAPER_INDEX).write_bytes(wp_idx)
+    for root_s, ds, fs in os.walk(home):
+        os.chown(root_s, 501, 20)
+        for fn in fs:
+            p = Path(root_s) / fn
+            os.lchown(p, 501, 20)
+    os.chmod(home, 0o750)
+    for priv in ("Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures"):
+        if (home / priv).is_dir():
+            os.chmod(home / priv, 0o700)
+
+
+def build_data_seed_from_os_window(
+    userdata_dev: Path,
+    os_win_off: int,
+    os_win_sz: int,
+    userdata_bytes: int,
+    out_dbr: Path,
+    work_dir: Path,
+    volume_uuid: str = OWNER_DATA_UUID,
+) -> Path:
+    """Create a real ~20 MiB DBRDISK1 APFS Data seed from userdata's decrypted OS window."""
+    subprocess.run(["modprobe", "apfs"], check=True)
+    gib = compute_data_gib(userdata_bytes)
+    raw_img = work_dir / "data-seed-raw.img"
+    raw_img.unlink(missing_ok=True)
+    with raw_img.open("wb") as f:
+        f.truncate(gib * (1024 ** 3))
+
+    subprocess.run(["/bin/mkapfs", "-L", "Data", "-u", volume_uuid, str(raw_img)], check=True)
+
+    os_mp = work_dir / "mnt-os"
+    data_mp = work_dir / "mnt-data"
+    os_mp.mkdir(parents=True, exist_ok=True)
+    data_mp.mkdir(parents=True, exist_ok=True)
+
+    for lp in ("/dev/loop3", "/dev/loop4"):
+        subprocess.run(["/bin/losetup", "-d", lp], stderr=subprocess.DEVNULL)
+    subprocess.run(["/bin/losetup", "-r", "-o", str(os_win_off), "--sizelimit", str(os_win_sz), "/dev/loop3", str(userdata_dev)], check=True)
+    subprocess.run(["/bin/losetup", "/dev/loop4", str(raw_img)], check=True)
+    try:
+        subprocess.run(["mount", "-t", "apfs", "-o", "ro", "/dev/loop3", str(os_mp)], check=True)
+        try:
+            subprocess.run(["mount", "-t", "apfs", "-o", "readwrite", "/dev/loop4", str(data_mp)], check=True)
+            try:
+                kept, linked = _populate_template(os_mp, data_mp)
+                _add_clean_user_and_settings(os_mp, data_mp)
+                subprocess.run(["sync"], check=False)
+                print(f"APFS Data seed populated ({gib} GiB container): {kept} kept files, {linked} template symlinks", flush=True)
+            finally:
+                subprocess.run(["umount", str(data_mp)], check=True)
+        finally:
+            subprocess.run(["umount", str(os_mp)], check=True)
+    finally:
+        subprocess.run(["/bin/losetup", "-d", "/dev/loop4"], stderr=subprocess.DEVNULL)
+        subprocess.run(["/bin/losetup", "-d", "/dev/loop3"], stderr=subprocess.DEVNULL)
+
+    out_dbr.unlink(missing_ok=True)
+    meta = packed_ramdisk.pack(raw_img, out_dbr)
+    raw_img.unlink(missing_ok=True)
+    print(f"Packed DBRDISK1 Data seed: {out_dbr} ({meta['encoded_bytes']} B for {meta['bytes'] >> 30} GiB)", flush=True)
+    return out_dbr

@@ -17,6 +17,10 @@ import time
 import traceback
 from pathlib import Path
 
+os.environ.setdefault("CRYPTOGRAPHY_OPENSSL_NO_LEGACY", "1")
+os.environ.setdefault("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+os.environ.setdefault("GCONV_PATH", "/usr/lib/aarch64-linux-gnu/gconv")
+
 sys.path.insert(0, "/opt/yudi")
 import yudi_assemble  # noqa: E402
 
@@ -81,6 +85,7 @@ class InstallerApp:
         self.lock = threading.Lock()
         self.info = read_device_info()
         self.mode = "install"
+        self.cur_screen = "welcome"
         self.networks: list[dict] = []
         self.connected_ssid: str | None = None
         self.proxy: str = ""
@@ -100,11 +105,13 @@ class InstallerApp:
 
     def send(self, obj: dict) -> None:
         with self.lock:
+            if "screen" in obj:
+                self.cur_screen = obj["screen"]
             if self.ui.stdin:
                 self.ui.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
                 self.ui.stdin.flush()
 
-    def show_welcome(self) -> None:
+    def show_welcome(self, update_check: dict | None = None) -> None:
         modes = ["update", "install"] if self.info["installed"] else ["install"]
         self.send({
             "screen": "welcome",
@@ -121,7 +128,7 @@ class InstallerApp:
             "installed": self.info["installed"],
             "modes": modes,
             "change": None,
-            "update_check": None,
+            "update_check": update_check,
         })
 
     def scan_wifi(self) -> list[dict]:
@@ -176,12 +183,17 @@ class InstallerApp:
     def run_connect_bg(self, ssid: str, password: str, proxy: str) -> None:
         self.show_wifi(connecting=ssid, error=None)
         env = dict(os.environ)
+        proxy = (proxy or "").strip()
         if proxy:
-            url = proxy if proxy.startswith("http") else f"http://{proxy}"
+            url = proxy if "://" in proxy else f"http://{proxy}"
             env["http_proxy"] = url
             env["https_proxy"] = url
             os.environ["http_proxy"] = url
             os.environ["https_proxy"] = url
+        else:
+            for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+                env.pop(k, None)
+                os.environ.pop(k, None)
         args = ["/bin/yudi-net", "connect", ssid]
         if password:
             args.append(password)
@@ -264,20 +276,34 @@ class InstallerApp:
             act = msg.get("action")
             print(f"[ui->backend] {msg}", flush=True)
             if act in ("start", "mode"):
-                self.mode = msg.get("mode") or ("update" if self.info["installed"] else "install")
+                chosen = msg.get("value") or msg.get("mode")
+                self.mode = chosen if chosen in ("update", "install") else ("update" if self.info["installed"] else "install")
                 self.show_wifi(connecting=None, error=None)
-                threading.Thread(target=lambda: (self.scan_wifi(), self.show_wifi()), daemon=True).start()
-            elif act == "scan":
-                threading.Thread(target=lambda: (self.scan_wifi(), self.show_wifi()), daemon=True).start()
-            elif act == "connect":
+                def _scan_refresh():
+                    self.scan_wifi()
+                    if self.cur_screen == "wifi":
+                        self.show_wifi()
+                threading.Thread(target=_scan_refresh, daemon=True).start()
+            elif act in ("wifi_scan", "scan"):
+                def _scan_again():
+                    self.scan_wifi()
+                    if self.cur_screen == "wifi":
+                        self.show_wifi()
+                threading.Thread(target=_scan_again, daemon=True).start()
+            elif act in ("wifi_connect", "connect"):
                 ssid = msg.get("ssid", "")
-                pw = msg.get("password", "")
+                pw = msg.get("psk") if "psk" in msg else msg.get("password", "")
                 proxy = msg.get("proxy", "")
-                threading.Thread(target=self.run_connect_bg, args=(ssid, pw, proxy), daemon=True).start()
+                threading.Thread(target=self.run_connect_bg, args=(ssid, pw or "", proxy or ""), daemon=True).start()
+            elif act == "check_update":
+                self.show_welcome(update_check={"state": "up_to_date", "version": VERSION})
             elif act == "confirm":
                 threading.Thread(target=self.run_transaction_bg, daemon=True).start()
             elif act == "back":
-                self.show_welcome()
+                if self.cur_screen == "confirm":
+                    self.show_wifi()
+                else:
+                    self.show_welcome()
             elif act == "change_network":
                 self.cancel_evt.set()
                 self.show_wifi()

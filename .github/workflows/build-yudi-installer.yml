@@ -23,7 +23,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libssl-dev libelf-dev dwarves cpio kmod zstd \
+            bc bison flex libssl-dev libelf-dev dwarves cpio kmod zstd zlib1g-dev \
             build-essential clang lld ninja-build device-tree-compiler \
             python3 python3-cryptography python3-pip \
             busybox-static dosfstools mtools wpasupplicant openssl \
@@ -34,7 +34,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/out/kernel-cache
-          key: yudi-installer-kernel-arm64-${{ hashFiles('installer/kernel/**') }}
+          key: yudi-installer-kernel-arm64-${{ hashFiles('installer/kernel/**', 'installer/apfs-patches/**') }}
 
       - name: Shallow-clone sm8450-mainline/linux (next-new) & patch yudi DTS + NT36532 driver
         if: steps.kernel-cache.outputs.cache-hit != 'true'
@@ -92,6 +92,16 @@ jobs:
           PY
           mkdir -p /tmp/out/kernel-cache/modules
           make ARCH=arm64 INSTALL_MOD_PATH=/tmp/out/kernel-cache/modules INSTALL_MOD_STRIP=1 modules_install
+          # Build out-of-tree linux-apfs-rw (apfs.ko) against this exact kernel for on-tablet APFS Data seeding
+          git clone https://github.com/linux-apfs/linux-apfs-rw.git /tmp/linux-apfs-rw
+          cd /tmp/linux-apfs-rw
+          git checkout 03187127cd2e62cf78321cdb942eb3a7b17981f9
+          git apply "$GITHUB_WORKSPACE/installer/apfs-patches/linux-apfs-rw-user-data-block-counters.patch"
+          git apply "$GITHUB_WORKSPACE/installer/apfs-patches/linux-apfs-rw-archive-flags.patch"
+          printf '#define GIT_COMMIT "03187127"\n' > version.h
+          make -C /tmp/linux M=/tmp/linux-apfs-rw ARCH=arm64 -j"$(nproc)" modules
+          make -C /tmp/linux M=/tmp/linux-apfs-rw ARCH=arm64 INSTALL_MOD_PATH=/tmp/out/kernel-cache/modules INSTALL_MOD_STRIP=1 modules_install
+          cd /tmp/linux
           cp arch/arm64/boot/Image /tmp/out/kernel-cache/Image
           cp arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dtb /tmp/out/kernel-cache/sm8475-xiaomi-yudi.dtb
 
@@ -108,13 +118,13 @@ jobs:
         run: |
           mkdir -p /tmp/ui-build
           cd /tmp/ui-build
-          curl -fSL -o lvgl.zip https://github.com/lvgl/lvgl/releases/download/v9.6.1/lvgl-v9.6.1-lite.zip
+          curl -fSL --retry 5 --retry-all-errors -o lvgl.zip https://github.com/lvgl/lvgl/releases/download/v9.6.1/lvgl-v9.6.1-lite.zip
           echo "c71a380f5cd5f693193de28a97f88d0bd9355253c222f4f51c55e405a60db2ac  lvgl.zip" | sha256sum -c -
           unzip -q lvgl.zip
           mkdir -p cjson
-          curl -fSL -o cjson/cJSON.c https://raw.githubusercontent.com/DaveGamble/cJSON/c859b25da02955fef659d658b8f324b5cde87be3/cJSON.c
-          curl -fSL -o cjson/cJSON.h https://raw.githubusercontent.com/DaveGamble/cJSON/c859b25da02955fef659d658b8f324b5cde87be3/cJSON.h
-          curl -fSL -o /tmp/out/NotoSansCJKsc-Regular.otf https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf
+          curl -fSL --retry 5 --retry-all-errors -o cjson/cJSON.c https://raw.githubusercontent.com/DaveGamble/cJSON/c859b25da02955fef659d658b8f324b5cde87be3/cJSON.c
+          curl -fSL --retry 5 --retry-all-errors -o cjson/cJSON.h https://raw.githubusercontent.com/DaveGamble/cJSON/c859b25da02955fef659d658b8f324b5cde87be3/cJSON.h
+          curl -fSL --retry 5 --retry-all-errors -o /tmp/out/NotoSansCJKsc-Regular.otf https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf
 
           python3 - <<'PY'
           import os, pathlib, subprocess
@@ -148,7 +158,7 @@ jobs:
           head -n 3 /tmp/out/ui_welcome_2880x1800.ppm
           ls -lh /tmp/out/yudi-installer-ui /tmp/out/ui_welcome_2880x1800.ppm
 
-      - name: Compile native ARM64 vroot_fast & reboot-bootloader
+      - name: Compile native ARM64 vroot_fast, mkapfs & reboot-bootloader
         run: |
           clang -O3 -std=c11 -Wall -Wextra -Iinstaller/vroot \
             installer/vroot/vroot_fast_window.c \
@@ -157,7 +167,13 @@ jobs:
             -lcrypto -o /tmp/out/vroot_fast
           clang -nostdlib -static -fuse-ld=lld -Wl,-s \
             installer/backend/reboot-bootloader.S -o /tmp/out/reboot-bootloader
-          file /tmp/out/vroot_fast /tmp/out/reboot-bootloader
+          git clone https://github.com/linux-apfs/apfsprogs.git /tmp/apfsprogs
+          (cd /tmp/apfsprogs && git checkout 1bd1c1c2140d13d1b6d2e03379316572bee70aa3 && \
+            git apply "$GITHUB_WORKSPACE/installer/apfs-patches/apfsprogs-root-owner.patch" && \
+            git apply "$GITHUB_WORKSPACE/installer/apfs-patches/apfsprogs-volume-limit.patch" && \
+            make -C mkapfs -j"$(nproc)" CC=gcc GIT_COMMIT=1bd1c1c2)
+          cp /tmp/apfsprogs/mkapfs/mkapfs /tmp/out/mkapfs
+          file /tmp/out/vroot_fast /tmp/out/mkapfs /tmp/out/reboot-bootloader
 
       - name: Assemble ARM64 initramfs & pack Android boot v2 yudi-installer.img
         run: |
@@ -194,7 +210,21 @@ jobs:
           copy_with_libs /usr/sbin/losetup bin/losetup
           copy_with_libs /tmp/out/yudi-installer-ui bin/yudi-installer-ui
           copy_with_libs /tmp/out/vroot_fast bin/vroot_fast
+          copy_with_libs /tmp/out/mkapfs bin/mkapfs
           cp /tmp/out/reboot-bootloader "$ROOT/bin/reboot-bootloader"
+
+          # GNU gconv modules required by mformat/mcopy (codepage IBM850 / CP437 / UTF-16)
+          mkdir -p "$ROOT/usr/lib/aarch64-linux-gnu/gconv/gconv-modules.d"
+          cp -a /usr/lib/aarch64-linux-gnu/gconv/gconv-modules "$ROOT/usr/lib/aarch64-linux-gnu/gconv/" 2>/dev/null || true
+          cp -a /usr/lib/aarch64-linux-gnu/gconv/gconv-modules.d/* "$ROOT/usr/lib/aarch64-linux-gnu/gconv/gconv-modules.d/" 2>/dev/null || true
+          for gc in IBM850.so CP437.so UTF-16.so UTF-32.so UNICODE.so ISO8859-1.so; do
+            [ -f "/usr/lib/aarch64-linux-gnu/gconv/$gc" ] && cp -L "/usr/lib/aarch64-linux-gnu/gconv/$gc" "$ROOT/usr/lib/aarch64-linux-gnu/gconv/"
+          done
+          # Hard CI gate: verify mformat & mcopy work with ONLY our staged gconv dir!
+          rm -f /tmp/test-gconv.fat
+          GCONV_PATH="$ROOT/usr/lib/aarch64-linux-gnu/gconv" MTOOLS_SKIP_CHECK=1 mformat -C -F -T 4096 -v TEST -i /tmp/test-gconv.fat ::
+          GCONV_PATH="$ROOT/usr/lib/aarch64-linux-gnu/gconv" MTOOLS_SKIP_CHECK=1 mcopy -i /tmp/test-gconv.fat /etc/hosts ::/hosts
+          rm -f /tmp/test-gconv.fat
 
           # Python stdlib + cryptography + liblzfse + CA certs
           mkdir -p "$ROOT/usr/lib/python3.12" "$ROOT/usr/lib/python3/dist-packages" "$ROOT/etc/ssl/certs"
@@ -214,8 +244,11 @@ jobs:
             [ -e "$lzf" ] && mkdir -p "$ROOT/usr/lib/aarch64-linux-gnu" && cp -a "$lzf" "$ROOT/usr/lib/aarch64-linux-gnu/"
           done
           cp -a /etc/ssl/certs/ca-certificates.crt "$ROOT/etc/ssl/certs/"
+          mkdir -p "$ROOT/usr/lib/ssl"
+          ln -sf /etc/ssl/certs/ca-certificates.crt "$ROOT/usr/lib/ssl/cert.pem"
+          ln -sf /etc/ssl/certs "$ROOT/usr/lib/ssl/certs"
 
-          # Kernel modules: keep exact transitive closure for ath11k_pci + yudi_nt36532 + crypto/lib/usb-gadget
+          # Kernel modules: keep exact transitive closure for ath11k_pci + yudi_nt36532 + apfs + crypto/lib/usb-gadget
           cp -a /tmp/out/modules/lib/modules "$ROOT/lib/"
           KREL=$(ls "$ROOT/lib/modules" | head -n 1)
           depmod -b "$ROOT" "$KREL"
@@ -225,7 +258,7 @@ jobs:
           krel = sys.argv[2]
           mod_dir = root / "lib/modules" / krel
           keep = set()
-          for mod in ("ath11k_pci", "yudi_nt36532", "mhi_pci_generic", "qrtr-mhi"):
+          for mod in ("ath11k_pci", "yudi_nt36532", "mhi_pci_generic", "qrtr-mhi", "apfs"):
               out = subprocess.check_output(
                   ["modprobe", "-d", str(root), "-S", krel, "--show-depends", mod],
                   text=True,
@@ -234,8 +267,8 @@ jobs:
                   parts = line.split()
                   if len(parts) >= 2 and parts[0] == "insmod":
                       keep.add(pathlib.Path(parts[1]).resolve())
-          # Also keep pci/pwrctrl, power/sequencing, crypto + lib/crypto + usb gadget modules
-          for sub in ("kernel/drivers/pci/pwrctrl", "kernel/drivers/power/sequencing", "kernel/crypto", "kernel/lib", "kernel/drivers/usb/gadget"):
+          # Also keep pci/pwrctrl, power/sequencing, crypto + lib/crypto + usb gadget + extra modules
+          for sub in ("kernel/drivers/pci/pwrctrl", "kernel/drivers/power/sequencing", "kernel/crypto", "kernel/lib", "kernel/drivers/usb/gadget", "extra", "updates"):
               p = mod_dir / sub
               if p.is_dir():
                   for ko in p.rglob("*.ko*"):
@@ -260,9 +293,10 @@ jobs:
           print(f"Kept {len(keep)} required kernel modules (pruned {removed} unused modules)")
           PY
           depmod -b "$ROOT" "$KREL"
-          # Hard CI gate: verify zero missing dependencies for Wi-Fi and Touch!
+          # Hard CI gate: verify zero missing dependencies for Wi-Fi, Touch, and APFS!
           modprobe -d "$ROOT" -S "$KREL" --show-depends ath11k_pci
           modprobe -d "$ROOT" -S "$KREL" --show-depends yudi_nt36532
+          modprobe -d "$ROOT" -S "$KREL" --show-depends apfs
           du -sh "$ROOT/lib/modules/$KREL"
 
           # Standard redistributable linux-firmware WCN6855 hw2.0/hw2.1 Wi-Fi + regulatory.db (decompressed)
@@ -288,17 +322,21 @@ jobs:
           cp installer/backend/yudi-net "$ROOT/bin/yudi-net"
           cp installer/backend/udhcpc.script "$ROOT/etc/udhcpc.script"
           chmod 0755 "$ROOT/init" "$ROOT/bin/yudi-net" "$ROOT/etc/udhcpc.script"
-          cp installer/backend/apple_aea.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py installer/backend/mkbootimg_v4.py "$ROOT/opt/yudi/"
+          cp installer/backend/apple_aea.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py installer/backend/mkbootimg_v4.py installer/backend/packed_ramdisk.py installer/backend/yudi_data_seed.py "$ROOT/opt/yudi/"
           chmod 0755 "$ROOT/opt/yudi/mkbootimg_v4.py"
           cp /tmp/out/NotoSansCJKsc-Regular.otf "$ROOT/opt/yudi/"
           cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/patch_yudi_adt.py scripts/merge_addon_trustcache.py scripts/local_prelink_yudi.py "$ROOT/opt/yudi/scripts/"
 
-          # Pure-Python UniXNU XnuPrelink + macOS 27.3 26C5035r profile (pinned commit 6a8a3639)
+          # Pure-Python UniXNU XnuPrelink (submodule!) + macOS 27.3 26C5035r profile
           git clone --depth 1 https://github.com/UniXNU/UniXNU.git /tmp/UniXNU
+          git -C /tmp/UniXNU submodule update --init --depth 1 kits/XnuPrelink
           mkdir -p "$ROOT/opt/yudi/UniXNU/kits" "$ROOT/opt/yudi/UniXNU/profiles/os"
           cp -a /tmp/UniXNU/kits/XnuPrelink "$ROOT/opt/yudi/UniXNU/kits/"
           rm -rf "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink"/{.git,fixtures,test_*.py}
           cp -a /tmp/UniXNU/profiles/os/macos-27.3-26C5035r "$ROOT/opt/yudi/UniXNU/profiles/os/"
+          # Hard CI gate: verify emit_prelink.py submodule is actually present and runnable!
+          test -f "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink/emit_prelink.py"
+          python3 "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink/emit_prelink.py" --help >/dev/null
 
           printf '127.0.0.1 localhost\n' > "$ROOT/etc/hosts"
           printf 'hosts: files dns\n' > "$ROOT/etc/nsswitch.conf"

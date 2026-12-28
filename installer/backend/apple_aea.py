@@ -19,6 +19,7 @@ import hmac
 import http.client
 import json
 import os
+import stat
 import struct
 import sys
 import threading
@@ -28,6 +29,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+os.environ.setdefault("CRYPTOGRAPHY_OPENSSL_NO_LEGACY", "1")
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -236,11 +238,13 @@ def decrypt(source, target, key, offset=0, progress=None, workers=None):
     if profile & 0xFFFFFF != PROFILE_SYMMETRIC:
         raise Invalid("unsupported AEA profile")
     lzfse = _Lzfse()
-    total_in = os.path.getsize(source)
     digest = hashlib.sha256()
     workers = workers or min(4, os.cpu_count() or 1)
     with open(source, "rb") as stream, \
-            os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o644), "r+b") as out:
+            os.fdopen(os.open(target, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644), "r+b") as out:
+        stream.seek(0, os.SEEK_END)
+        total_in = stream.tell()
+        is_blk = stat.S_ISBLK(os.fstat(out.fileno()).st_mode)
         stream.seek(12 + len(auth))
         salt = stream.read(32)
         main = _hkdf(key, salt, b"AEA_AMK" + struct.pack("<I", profile), 32)
@@ -311,9 +315,9 @@ def decrypt(source, target, key, offset=0, progress=None, workers=None):
                     queued += plain_size
                     # Bound memory to a few segments per worker.
                     if len(jobs) >= workers * 2:
-                        done = _drain(jobs[:1], out, offset, done, digest)
+                        done = _drain(jobs[:1], out, offset, done, digest, write_zeros=is_blk)
                         jobs = jobs[1:]
-                done = _drain(jobs, out, offset, done, digest)
+                done = _drain(jobs, out, offset, done, digest, write_zeros=is_blk)
                 if progress:
                     progress(done, size)
                 cluster += 1
@@ -323,23 +327,28 @@ def decrypt(source, target, key, offset=0, progress=None, workers=None):
                                        cluster_mac):
                 raise Invalid("AEA padding authentication failed")
         end = offset + size
-        out.seek(0, os.SEEK_END)
-        if out.tell() < end:
-            out.truncate(end)
+        if not is_blk:
+            out.seek(0, os.SEEK_END)
+            if out.tell() < end:
+                out.truncate(end)
         out.flush()
         os.fsync(out.fileno())
     return size, digest.hexdigest()
 
 
-def _drain(jobs, out, offset, done, digest):
+def _drain(jobs, out, offset, done, digest, write_zeros=False):
     for future, plain_size in jobs:
         plain = future.result()
         digest.update(plain)
         view = memoryview(plain)
-        for at in range(0, len(plain), ZERO_BLOCK):
-            end = min(at + ZERO_BLOCK, len(plain))
-            if plain.count(0, at, end) != end - at:
-                out.seek(offset + done + at)
-                out.write(view[at:end])
+        if write_zeros:
+            out.seek(offset + done)
+            out.write(view)
+        else:
+            for at in range(0, len(plain), ZERO_BLOCK):
+                end = min(at + ZERO_BLOCK, len(plain))
+                if plain.count(0, at, end) != end - at:
+                    out.seek(offset + done + at)
+                    out.write(view[at:end])
         done += plain_size
     return done

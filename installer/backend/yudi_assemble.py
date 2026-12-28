@@ -227,11 +227,12 @@ def extract_existing_boot_payload(slot: str, out_dir: Path) -> dict[str, Path]:
     if idx < 0:
         raise RuntimeError(f"boot_{slot} does not contain an existing UniXNU PONGFAT1 payload; use full install")
     _, _, hdr_len, fat_len, _ = struct.unpack_from("<8sIIQI", raw, idx)
+    out_dir.mkdir(parents=True, exist_ok=True)
     fat_img = out_dir / "existing-payload.fat"
     fat_img.write_bytes(raw[idx + hdr_len : idx + hdr_len + fat_len])
     ext_dir = out_dir / "existing-payloads"
     ext_dir.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1", GCONV_PATH="/usr/lib/aarch64-linux-gnu/gconv")
     subprocess.run(["mcopy", "-i", str(fat_img), "-s", "-o", "::/EFI/UniXNU/Payloads/*", str(ext_dir)], env=env, check=True)
     return {p.name: p for p in ext_dir.iterdir() if p.is_file()}
 
@@ -678,9 +679,18 @@ def run_install(report, cancel_evt) -> None:
     tc_out = WORK / "kernel.macho.trustcache"
     tc_out.write_bytes(struct.pack(f"<{1 + len(tc_mods)}I", len(tc_mods), *starts) + b"".join(tc_mods))
 
-    # Empty DBRDISK1 Data seed (data-persist=2 initializes persistent Data volume on first boot)
-    seed_out = WORK / "scratch-data.img"
-    seed_out.write_bytes(struct.pack("<8sIIQQ", b"DBRDISK1", 1, 4096, 200 << 30, 0))
+    # Build real ~20 MiB DBRDISK1 APFS Data seed from userdata's decrypted OS window (via apfs.ko + mkapfs)
+    import yudi_data_seed
+    ud = PART_DIR / "userdata"
+    ud_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(ud)], text=True).strip())
+    seed_out = yudi_data_seed.build_data_seed_from_os_window(
+        userdata_dev=ud,
+        os_win_off=SHNG_VOLUMES[0][5],
+        os_win_sz=SHNG_VOLUMES[0][4],
+        userdata_bytes=ud_bytes,
+        out_dbr=WORK / "scratch-data.img",
+        work_dir=WORK,
+    )
 
     report("boot", 92)
     subprocess.run([

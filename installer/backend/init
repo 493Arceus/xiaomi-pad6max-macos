@@ -5,6 +5,10 @@
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export LC_ALL=C.UTF-8
 export HOME=/run
+export CRYPTOGRAPHY_OPENSSL_NO_LEGACY=1
+export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+export SSL_CERT_DIR=/etc/ssl/certs
+export GCONV_PATH=/usr/lib/aarch64-linux-gnu/gconv
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
