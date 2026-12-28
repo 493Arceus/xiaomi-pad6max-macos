@@ -1106,14 +1106,16 @@ def render_beginner_guide(version: str, stage: str, mode: str, boot_info: dict, 
    - 双击【03-仅临时试玩(不改写原厂boot分区)】即可通过内存临时启动 macOS。
 
 --------------------------------------------------------------------
-五、已集成核心特性（stage132 16K 终极版）
+五、已集成核心特性（{version} / {stage}）
 --------------------------------------------------------------------
-- 2880x1800 真 120Hz DPU 硬件直出 + Adreno 730 NativeMetal V2 GPU 加速
+- 极简无代码开机引导界面：纯黑居中 Logo + 进度条，零终端代码/菜单/调试块干扰
+- 2880x1800 原生 HiDPI + 真 120Hz DPU 硬件直出 + Adreno 730 NativeMetal GPU（零马赛克修复）
 - 67W MiPPS 快充与空闲功耗深度优化 + 实体音量键/电源键零冲突轮询
-- 前置 10-bit 彩色 ISP 摄像头 (30fps) + Hexagon v69 CDSP NPU
-- 8 扬声器 + 4 麦克风 (ADSP + CS35L43) + Wi-Fi 5GHz + 蓝牙 + 光感/重力传感器
-- SM8475 Venus/Iris2 VPU 2.0 硬件视频编码/解码通路 + 触摸屏/磁吸键盘支持
+- 前置 10-bit 全彩 ISP 摄像头 (30fps) + Hexagon v69 CDSP NPU + Wi-Fi 定位服务修复
+- 8 扬声器 (CS35L43) + WCD938x SWRM 麦克风全双工录音 + Wi-Fi 5GHz + 蓝牙 + 光感/重力传感器
+- SM8475 Venus/Iris2 VPU 2.0 硬件视频编解码通路 + 触摸屏/磁吸键盘与触控板支持
 - extras/ 目录附带最新版 16K 签名 YudiStats.app（状态栏硬件监控/旋转/虚拟键盘）与 ShengAudio.driver
+- 如希望开机后先停留在锁屏界面：进入系统后打开「系统设置 → 用户与群组 → 自动登录：关闭」即可
 """
 
 
