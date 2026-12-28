@@ -527,6 +527,39 @@ def run_update(report, cancel_evt) -> None:
     report("boot", 100)
 
 
+def extract_macho_cdhash(body: bytes) -> bytes | None:
+    """Extract 20-byte AMFI CDHash directly from an arm64 Mach-O LC_CODE_SIGNATURE."""
+    if len(body) < 64 or body[:4] != b"\xcf\xfa\xed\xfe":
+        return None
+    ncmds = struct.unpack_from("<I", body, 16)[0]
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > len(body):
+            break
+        cmd, cmdsize = struct.unpack_from("<II", body, off)
+        if cmd == 0x1D and off + 16 <= len(body):
+            doff, dsz = struct.unpack_from("<II", body, off + 8)
+            sb = body[doff : doff + dsz]
+            if len(sb) >= 12 and sb[:4] == b"\xfa\xde\x0c\xc0":
+                nb = struct.unpack_from(">I", sb, 8)[0]
+                for bi in range(nb):
+                    btype, boff = struct.unpack_from(">II", sb, 12 + bi * 8)
+                    if btype == 0 and boff + 38 <= len(sb):
+                        cdlen = struct.unpack_from(">I", sb, boff + 4)[0]
+                        htype = sb[boff + 37]
+                        cd = sb[boff : boff + cdlen]
+                        return hashlib.sha256(cd).digest()[:20] if htype == 2 else hashlib.sha1(cd).digest()[:20]
+        off += cmdsize
+    return None
+
+
+def build_owner_trustcache_module(hashes: list[bytes]) -> bytes:
+    """Build a strictly-sorted DarwinBoot v2 owner trustcache module from 20-byte CDHashes."""
+    uniq = sorted({h for h in hashes if len(h) == 20})
+    uid = uuid.uuid5(uuid.NAMESPACE_URL, "org.yudi.nativemetal:" + "".join(h.hex() for h in uniq))
+    return struct.pack("<I16sI", 2, uid.bytes, len(uniq)) + b"".join(h + bytes([2, 0, 0, 0]) for h in uniq)
+
+
 def run_install(report, cancel_evt) -> None:
     """Full clean on-tablet install: fetches Apple 26C5035r + GitHub v1.0.1, writes SHNGROOT v2 + boot_<slot>."""
     slot = current_slot()
@@ -559,25 +592,26 @@ def run_install(report, cancel_evt) -> None:
         "--fairplay-defaults", "--maxvnodes", "131072", "--macos27-text-fixups",
     ], check=True)
 
-    # Build clean TrustCache bundle from Apple's 3 IM4P trustcaches
-    tc_mods = [parse_im4p_payload(small[k].read_bytes()) for k in ("tc_os", "tc_sys", "tc_app")]
-    cursor = 4 + 4 * len(tc_mods)
-    starts = []
-    for m in tc_mods:
-        starts.append(cursor)
-        cursor += len(m)
-    tc_out = WORK / "kernel.macho.trustcache"
-    tc_out.write_bytes(struct.pack(f"<{1 + len(tc_mods)}I", len(tc_mods), *starts) + b"".join(tc_mods))
-
-    # Build clean NGPUADD2 addon from open-source userland + tablet's own modem BT firmware
+    # Build clean NGPUADD2 addon from open-source userland + HiDPI override + tablet's own modem BT firmware
     u_dir = pre["userland_dir"]
     addon_entries = []
+    owner_cdhashes: list[bytes] = []
+    seen_names: set[str] = set()
     for rel in sorted(u_dir.rglob("*")):
         if not rel.is_file():
             continue
-        rstr = rel.relative_to(u_dir).as_posix()
-        if rstr.startswith("GPUBundles/") or rstr.startswith("Library/") or rstr == "bin/yudi-npu-cli":
-            addon_entries.append((rstr, rel.stat().st_mode & 0o777, rel.read_bytes()))
+        rstr = rel.relative_to(u_dir).as_posix().lstrip("./")
+        body = rel.read_bytes()
+        cdh = extract_macho_cdhash(body)
+        if cdh:
+            owner_cdhashes.append(cdh)
+        if rstr.startswith("GPUBundles/") or rstr.startswith("Library/") or rstr.startswith("bootshim/") or rstr.startswith("lib/") or rstr == "bin/yudi-npu-cli" or rstr == "bin/unixnu-absentd":
+            if rstr not in STRIPPED_LEGACY_PLISTS:
+                addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
+                seen_names.add(rstr)
+    hidpi_rel = "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e"
+    if hidpi_rel not in seen_names:
+        addon_entries.append((hidpi_rel, 0o644, build_hidpi_override_xml()))
     addon_entries.append(("GPUBundles/NativeAdrenoMetal.publish", 0o644, b"1\n"))
     addon_entries.append(("Library/User Template/Non_localized/.skipbuddy", 0o644, b"\n"))
     modem_img = Path("/mnt/modem/image")
@@ -588,9 +622,21 @@ def run_install(report, cancel_evt) -> None:
     addon_out = WORK / "desktop-addon-clean.bin"
     write_addon(addon_out, addon_entries)
 
+    # Build clean multi-module TrustCache (Apple's 3 IM4P trustcaches + owner CDHashes for addon/userland Mach-Os)
+    tc_mods = [parse_im4p_payload(small[k].read_bytes()) for k in ("tc_os", "tc_sys", "tc_app")]
+    if owner_cdhashes:
+        tc_mods.append(build_owner_trustcache_module(owner_cdhashes))
+    cursor = 4 + 4 * len(tc_mods)
+    starts = []
+    for m in tc_mods:
+        starts.append(cursor)
+        cursor += len(m)
+    tc_out = WORK / "kernel.macho.trustcache"
+    tc_out.write_bytes(struct.pack(f"<{1 + len(tc_mods)}I", len(tc_mods), *starts) + b"".join(tc_mods))
+
     # Empty DBRDISK1 Data seed (data-persist=2 initializes persistent Data volume on first boot)
     seed_out = WORK / "scratch-data.img"
-    seed_out.write_bytes(struct.pack("<8sIIQQ", b"DBRDISK1", 1, 4096, 128 << 20, 0))
+    seed_out.write_bytes(struct.pack("<8sIIQQ", b"DBRDISK1", 1, 4096, 200 << 30, 0))
 
     report("boot", 92)
     subprocess.run([

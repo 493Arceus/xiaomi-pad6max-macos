@@ -187,15 +187,43 @@ jobs:
           done
           cp -a /etc/ssl/certs/ca-certificates.crt "$ROOT/etc/ssl/certs/"
 
-          # Kernel modules (ath11k_pci + deps + yudi_nt36532)
+          # Kernel modules: keep exact transitive closure for ath11k_pci + yudi_nt36532 + crypto/lib/usb-gadget
           cp -a /tmp/out/modules/lib/modules "$ROOT/lib/"
-          # Keep only needed net/wireless/mhi/qrtr/touch modules to keep initramfs lean!
           KREL=$(ls "$ROOT/lib/modules" | head -n 1)
-          find "$ROOT/lib/modules/$KREL/kernel" -mindepth 1 -maxdepth 1 ! -name net ! -name drivers -exec rm -rf {} +
-          find "$ROOT/lib/modules/$KREL/kernel/drivers" -mindepth 1 -maxdepth 1 ! -name net ! -name bus ! -name input -exec rm -rf {} +
-          find "$ROOT/lib/modules/$KREL/kernel/drivers/net" -mindepth 1 -maxdepth 1 ! -name wireless -exec rm -rf {} +
-          find "$ROOT/lib/modules/$KREL/kernel/drivers/net/wireless" -mindepth 1 -maxdepth 1 ! -name ath -exec rm -rf {} +
           depmod -b "$ROOT" "$KREL"
+          python3 - "$ROOT" "$KREL" <<'PY'
+          import pathlib, subprocess, sys
+          root = pathlib.Path(sys.argv[1])
+          krel = sys.argv[2]
+          mod_dir = root / "lib/modules" / krel
+          keep = set()
+          for mod in ("ath11k_pci", "yudi_nt36532", "mhi_pci_generic", "qrtr-mhi"):
+              out = subprocess.check_output(
+                  ["modprobe", "-d", str(root), "-S", krel, "--show-depends", mod],
+                  text=True,
+              )
+              for line in out.splitlines():
+                  parts = line.split()
+                  if len(parts) >= 2 and parts[0] == "insmod":
+                      keep.add(pathlib.Path(parts[1]).resolve())
+          # Also keep crypto + lib/crypto + usb gadget modules needed at runtime by wpa_supplicant & ACM
+          for sub in ("kernel/crypto", "kernel/lib", "kernel/drivers/usb/gadget"):
+              p = mod_dir / sub
+              if p.is_dir():
+                  for ko in p.rglob("*.ko*"):
+                      keep.add(ko.resolve())
+          removed = 0
+          for ko in list((mod_dir / "kernel").rglob("*.ko*")):
+              if ko.resolve() not in keep:
+                  ko.unlink()
+                  removed += 1
+          print(f"Kept {len(keep)} required kernel modules (pruned {removed} unused modules)")
+          PY
+          depmod -b "$ROOT" "$KREL"
+          # Hard CI gate: verify zero missing dependencies for Wi-Fi and Touch!
+          modprobe -d "$ROOT" -S "$KREL" --show-depends ath11k_pci
+          modprobe -d "$ROOT" -S "$KREL" --show-depends yudi_nt36532
+          du -sh "$ROOT/lib/modules/$KREL"
 
           # Standard redistributable linux-firmware WCN6855 Wi-Fi files (decompressed so ath11k loads unconditionally)
           cp -a /lib/firmware/ath11k/WCN6855/hw2.0/* "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/" 2>/dev/null || true
