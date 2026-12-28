@@ -61,6 +61,8 @@ class InstallerAndMultiRamTests(unittest.TestCase):
         self.assertIn("submodule update --init", wf_src)
         self.assertIn("6a8a3639b16b2bae452034e3701b03d8d9a4b111", wf_src)
         self.assertIn("emit_prelink.py", wf_src)
+        self.assertIn("fileset-26C5035r-symbols.json", wf_src)
+        self.assertNotIn("{.git,fixtures,test_*.py}", wf_src)
         self.assertIn("IBM850.so", wf_src)
         self.assertIn("linux-apfs-rw", wf_src)
         self.assertIn("apfsprogs", wf_src)

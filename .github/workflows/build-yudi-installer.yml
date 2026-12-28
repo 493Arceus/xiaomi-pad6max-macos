@@ -333,10 +333,11 @@ jobs:
           git -C /tmp/UniXNU submodule update --init --depth 1 kits/XnuPrelink
           mkdir -p "$ROOT/opt/yudi/UniXNU/kits" "$ROOT/opt/yudi/UniXNU/profiles/os"
           cp -a /tmp/UniXNU/kits/XnuPrelink "$ROOT/opt/yudi/UniXNU/kits/"
-          rm -rf "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink"/{.git,fixtures,test_*.py}
+          rm -rf "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink"/{.git,test_*.py}
           cp -a /tmp/UniXNU/profiles/os/macos-27.3-26C5035r "$ROOT/opt/yudi/UniXNU/profiles/os/"
-          # Hard CI gate: verify pinned emit_prelink.py submodule is actually present and runnable!
+          # Hard CI gate: verify pinned emit_prelink.py AND 26C5035r symbol fixtures are present!
           test -f "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink/emit_prelink.py"
+          test -f "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink/fixtures/fileset-26C5035r-symbols.json"
           python3 "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink/emit_prelink.py" --help >/dev/null
 
           printf '127.0.0.1 localhost\n' > "$ROOT/etc/hosts"
