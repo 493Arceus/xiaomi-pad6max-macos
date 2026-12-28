@@ -2,8 +2,9 @@
 // Xiaomi Pad 6 Max 14 (yudi, SM8475) Audio Driver:
 //   - 8x Cirrus Logic CS35L43 SmartPA speakers on QUP2 SE0 (0x880000, GPIO 56/57)
 //     and QUP2 SE2 (0x888000, GPIO 64/65), Tertiary MI2S (GPIO 121..124 func 1)
-//   - 4x Digital Microphones (DMIC0..3 on SM8475 lpi_pinctrl 0x03440000 LPI GPIO 6..9)
-//     + WCD938x mic bias / SoundWire TX master (0x033b0000, reset GPIO 43, smpb10 1.8V)
+//   - WCD938x analog microphones over SM8475 va_swr_master (0x033b0000, SWRM v1.7,
+//     LPI GPIO 0/1/2/14 + slew 0x034da000, VA mux 0x03420000, reset GPIO 43,
+//     PMIC smpb10 1.8V + bobc1 3.296V; AMIC1/MICBIAS1/ADC1 -> SWRM_TX2_CH1 -> SWR_MIC4)
 //   - AudioReach GPR ("adsp_apps") playback & capture graphs + CoreAudio HAL service
 //     (ShengAudioService.cpp / ShengAudioAbi.h)
 //
@@ -34,6 +35,7 @@ extern "C" {
 #include "ShengGpr.h"
 #include "YudiAudioReach.h"
 #include "YudiCs35l43.h"
+#include "YudiMicCodec.h"
 #include "GeniI2c.h"
 #include "TouchBoard.h"
 #include "QcomRpmh.h"
@@ -101,12 +103,14 @@ constexpr unsigned kI2sPins[4] = {121, 122, 123, 124}; // mi2s2_sck/data0/ws/dat
 constexpr unsigned kI2cPins[4] = {56, 57, 64, 65};     // qupv3_se15_i2c + qupv3_se17_i2c func 1
 constexpr unsigned kAmpRst[8]  = {1, 3, 103, 106, 87, 108, 92, 128};
 
-// SM8475 LPASS DMIC + WCD938x
-constexpr uint64_t kLpiTlmm    = 0x03440000ULL;
-constexpr uint64_t kTxMacro    = 0x03220000ULL;
-constexpr uint64_t kVaMacro    = 0x033f0000ULL;
-constexpr uint64_t kSwrVa      = 0x033b0000ULL;
-constexpr unsigned kWcdReset   = 43u;
+// SM8475 LPASS WCD938x analog mic over VA SoundWire master v1.7 (see YudiMicCodec.h)
+constexpr uint64_t kLpiTlmm    = YUDI_MIC_LPASS_LPI_TLMM;
+constexpr uint64_t kLpiSlew    = YUDI_MIC_LPASS_SLEW;
+constexpr uint64_t kVaMux      = YUDI_MIC_VA_ISLAND_MUX;
+constexpr uint64_t kTxMacro    = YUDI_MIC_TX_MACRO;
+constexpr uint64_t kVaMacro    = YUDI_MIC_VA_MACRO;
+constexpr uint64_t kSwrVa      = YUDI_MIC_VA_SWRM;
+constexpr unsigned kWcdReset   = YUDI_MIC_WCD_RESET_PIN;
 
 // GENI I2C 400 kHz from 19.2 MHz
 constexpr uint32_t kSclCounters = (5u << 20) | (11u << 10) | 22u;
@@ -176,7 +180,7 @@ void stage(int step) { native_audio_stats[0] = step; }
 
 // Trivial POD state — zero global C++ destructors!
 struct YudiAudioState {
-    RawWin gcc, tlmm, smmu, se[2], low, lpi, txm, vam, swr;
+    RawWin gcc, tlmm, smmu, se[2], low, lpi, slew, vamux, txm, vam, swr;
     GeniI2c bus[2];
     uint8_t *bufferVa;
     uint64_t bufferPa;
@@ -188,6 +192,7 @@ struct YudiAudioState {
     uint32_t ringHead, ringCount, token, handle;
     volatile uint32_t up;
     uint32_t mode, toneMs, atten, gainDb, sdLine, micDma;
+    uint32_t micRoute, micDec, micGain, micDvol;
     uint32_t smmuApproved, doReset;
     IOBufferMemoryDescriptor *control, *outRing, *inRing;
     ShengAudioControl *ctl;
@@ -201,7 +206,8 @@ struct YudiAudioState {
     uint64_t capNext, capDone, capPos;
     uint32_t capInFlight;
     int64_t baseLead, baseCapture;
-    uint8_t swrCmdId;
+    int32_t lastPrmStatus;
+    YudiMicHwState micHw;
 };
 
 YudiAudioState gAudio;
@@ -288,7 +294,7 @@ bool command(uint32_t len, const uint8_t *pkt, uint32_t opcode) {
         }
         if ((a.opcode == YAR_OP_PRM_REQUEST_DONE && opcode == YAR_OP_PRM_REQUEST) ||
             (a.opcode == YAR_OP_PRM_RELEASE_DONE && opcode == YAR_OP_PRM_RELEASE)) {
-            native_mic_stats[1] = (int32_t)a.status;
+            gAudio.lastPrmStatus = (int32_t)a.status;
             return a.status == 0;
         }
         if (gAudio.serving && (a.opcode == YAR_OP_WRITE_DONE || a.opcode == YAR_OP_READ_DONE)) {
@@ -824,20 +830,36 @@ void stopInput() {
 
 void captured(const YArAnswer &a) {
     if (gAudio.capInFlight) gAudio.capInFlight--;
-    const uint32_t slot = (uint32_t)((a.address - (gAudio.dspAddr + kCapOffset)) / kCapBytes) % kCapSlots;
+    if (!gAudio.capturing) return;
+    if (a.status != 0) {
+        native_mic_capture[1] = (int32_t)a.status;
+        while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) gAudio.capNext++;
+        return;
+    }
+    const uint64_t base = gAudio.dspAddr + kCapOffset;
+    if (a.address < base) return;
+    const uint32_t slot = (uint32_t)((a.address - base) / kCapBytes) % kCapSlots;
     const uint32_t offset = a.offset < kCapBytes ? (a.offset & ~1u) : 0;
     const uint32_t bytes = a.data_bytes < (kCapBytes - offset) ? a.data_bytes : (kCapBytes - offset);
+    __asm__ volatile("dmb oshld" ::: "memory");
     const int16_t *src = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes + offset);
     const uint32_t count = bytes / 2;
     syncCapture();
     const uint64_t t = gAudio.capPos;
-    for (uint32_t i = 0; i < count; ++i) gAudio.in[(t + i) % kRingFrames] = src[i];
+    int32_t pk = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const int16_t s = src[i];
+        gAudio.in[(t + i) % kRingFrames] = s;
+        const int32_t av = s < 0 ? -s : s;
+        if (av > pk) pk = av;
+    }
     if (count) notePeak(src, count, 16);
+    if (pk > native_mic_stats[12]) native_mic_stats[12] = pk;
+    native_mic_stats[13] = native_mic_stats[13] + 1;
     gAudio.capPos = t + count;
-    gAudio.ctl->in_written = gAudio.capPos;
+    __atomic_store_n(&gAudio.ctl->in_written, gAudio.capPos, __ATOMIC_RELEASE);
     gAudio.capDone++;
     gAudio.ctl->in_frames = gAudio.ctl->in_frames + count;
-    native_mic_capture[3] = native_mic_capture[3] + 1;
     if (gAudio.capturing) {
         while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) gAudio.capNext++;
     }
@@ -905,31 +927,67 @@ void playTone() {
     stage(57);
 }
 
-// ---- SM8475 4x DMIC + WCD938x microphone path (audio bit 2) ----
+// ---- SM8475 WCD938x analog microphone over VA SoundWire master v1.7 (audio bit 2) ----
 void micStage(int s) { native_mic_stats[0] = s; }
 void micFail(int s)  { native_mic_stats[0] = -s; }
 
-bool micRailS10b() {
-    // Vote smpb10 (1.8 V) on SM8475 Active TCS 4 under AppsSmmuLock.
+uint32_t micTlmmRd(void *, uint32_t off) { return rd32(gAudio.tlmm.va + kWcdReset * 0x1000u, off); }
+void micTlmmWr(void *, uint32_t off, uint32_t val) { wr32(gAudio.tlmm.va + kWcdReset * 0x1000u, off, val); }
+uint32_t micLpiRd(void *, uint32_t off)  { return rd32(gAudio.lpi.va, off); }
+void micLpiWr(void *, uint32_t off, uint32_t val)  { wr32(gAudio.lpi.va, off, val); }
+uint32_t micSlewRd(void *, uint32_t off) { return rd32(gAudio.slew.va, off); }
+void micSlewWr(void *, uint32_t off, uint32_t val) { wr32(gAudio.slew.va, off, val); }
+uint32_t micMuxRd(void *, uint32_t off)  { return rd32(gAudio.vamux.va, off); }
+void micMuxWr(void *, uint32_t off, uint32_t val)  { wr32(gAudio.vamux.va, off, val); }
+uint32_t micVaRd(void *, uint32_t off)   { return rd32(gAudio.vam.va, off); }
+void micVaWr(void *, uint32_t off, uint32_t val)   { wr32(gAudio.vam.va, off, val); }
+uint32_t micTxRd(void *, uint32_t off)   { return rd32(gAudio.txm.va, off); }
+void micTxWr(void *, uint32_t off, uint32_t val)   { wr32(gAudio.txm.va, off, val); }
+uint32_t micSwrRd(void *, uint32_t off)  { return rd32(gAudio.swr.va, off); }
+void micSwrWr(void *, uint32_t off, uint32_t val)  { wr32(gAudio.swr.va, off, val); }
+void micDelayUs(void *, unsigned us)     { IODelay(us); }
+void micSleepMs(void *, unsigned ms)     { IOSleep(ms); }
+
+const YudiMicHwOps kMicOps = {
+    nullptr,
+    micTlmmRd, micTlmmWr,
+    micLpiRd,  micLpiWr,
+    micSlewRd, micSlewWr,
+    micMuxRd,  micMuxWr,
+    micVaRd,   micVaWr,
+    micTxRd,   micTxWr,
+    micSwrRd,  micSwrWr,
+    micDelayUs,
+    micSleepMs,
+};
+
+bool micRails() {
+    // Vote BOTH smpb10 (1.8 V, cdc-vdd-rxtx/io/buck) AND bobc1 (3.296 V, cdc-vdd-mic-bias)
+    // on SM8475 Active TCS 4 under SmmuRetryGuard (matching yudi-dtbo.dts & ZizhanMicCodec.cpp).
     constexpr size_t kDbSize = 0x20000;
     uint8_t *db = static_cast<uint8_t *>(IOMallocData(kDbSize));
     if (!db) return false;
     RawWin dbw = {}, rsc = {};
+    uint32_t mask = 0;
     bool ok = false;
     if (openWin(dbw, kCmdDbPa, kDbSize)) {
         for (size_t i = 0; i < kDbSize; i += 4) {
             const uint32_t w = rd32(dbw.va, (uint32_t)i);
             memcpy(db + i, &w, 4);
         }
-        QcomRpmhResource res;
-        if (qcom_cmd_db_find(db, kDbSize, "smpb10", &res) == 0) {
-            native_mic_stats[2] = 1;
-            if (openWin(rsc, kRscDrv2Pa, 0x10000)) {
-                const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc.va, 0));
-                AppsSmmuLock tcsGuard;
-                if (tcsGuard.ready()) {
-                    const uint32_t addrs[3] = {res.address + 8u, res.address, res.address + 4u};
-                    const uint32_t vals[3]  = {7u, 1800u, 1u};
+        QcomRpmhResource s10 = {}, bob = {};
+        const bool haveS10 = (qcom_cmd_db_find(db, kDbSize, "smpb10", &s10) == 0 && s10.address != 0u);
+        const bool haveBob = (qcom_cmd_db_find(db, kDbSize, "bobc1", &bob) == 0 && bob.address != 0u);
+        if (haveS10) mask |= 1u;
+        if (haveBob) mask |= 2u;
+        native_mic_stats[2] = (int32_t)mask;
+        if (haveS10 && haveBob && openWin(rsc, kRscDrv2Pa, 0x10000)) {
+            const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc.va, 0));
+            SmmuRetryGuard tcsGuard;
+            if (tcsGuard.ready()) {
+                auto voteRail = [&](uint32_t baseAddr, uint32_t mv) {
+                    const uint32_t addrs[3] = {baseAddr + 8u, baseAddr, baseAddr + 4u};
+                    const uint32_t vals[3]  = {7u, mv, 1u};
                     for (unsigned k = 0; k < 3; ++k) {
                         QcomRpmhWrite wrs[16];
                         const unsigned n = qcom_rpmh_active_request(&layout, 4, &addrs[k], &vals[k], 1, wrs, 16);
@@ -938,9 +996,13 @@ bool micRailS10b() {
                         const unsigned m = qcom_rpmh_finish(&layout, 4, wrs, 16);
                         for (unsigned i = 0; i < m; ++i) wr32(rsc.va, 0xd00u + wrs[i].offset, wrs[i].value);
                     }
-                    native_mic_stats[2] = 3;
-                    ok = true;
-                }
+                };
+                voteRail(s10.address, 1800u);
+                mask |= 4u;
+                voteRail(bob.address, 3296u);
+                mask |= 8u;
+                native_mic_stats[2] = (int32_t)mask;
+                ok = true;
             }
         }
     }
@@ -954,10 +1016,10 @@ bool micPrm() {
     uint8_t b[GPR_MAX_PACKET];
     uint32_t statuses = 0;
     auto runPrm = [&](uint32_t n) -> uint32_t {
-        native_mic_stats[1] = -1;
+        gAudio.lastPrmStatus = -1;
         const bool ok = command(n, b, YAR_OP_PRM_REQUEST);
         if (ok) return 0u;
-        return native_mic_stats[1] == -1 ? 0xffu : (((uint32_t)native_mic_stats[1] & 0xffu) ? ((uint32_t)native_mic_stats[1] & 0xffu) : 0xfeu);
+        return gAudio.lastPrmStatus == -1 ? 0xffu : (((uint32_t)gAudio.lastPrmStatus & 0xffu) ? ((uint32_t)gAudio.lastPrmStatus & 0xffu) : 0xfeu);
     };
     statuses |= runPrm(yar_prm_vote(b, sizeof b, YAR_PRM_IID, ++gAudio.token, YAR_HW_MACRO, 1));
     statuses |= runPrm(yar_prm_vote(b, sizeof b, YAR_PRM_IID, ++gAudio.token, YAR_HW_DCODEC, 1)) << 8;
@@ -967,140 +1029,167 @@ bool micPrm() {
         clk = runPrm(yar_prm_clock(b, sizeof b, YAR_PRM_IID, ++gAudio.token, YAR_CLK_TX_CORE_MCLK, clocks[i].hz, clocks[i].attr));
         if (!clk) taken = i + 1;
     }
-    (void)runPrm(yar_prm_clock(b, sizeof b, YAR_PRM_IID, ++gAudio.token, YAR_CLK_VA_CORE_MCLK, 19200000u, 1u));
-    statuses |= (clk << 16) | (taken << 24);
+    uint32_t vaTaken = 0, vaClk = 0;
+    for (unsigned i = 0; i < 3 && !vaTaken; ++i) {
+        vaClk = runPrm(yar_prm_clock(b, sizeof b, YAR_PRM_IID, ++gAudio.token, YAR_CLK_VA_CORE_MCLK, clocks[i].hz, clocks[i].attr));
+        if (!vaClk) vaTaken = i + 1;
+    }
+    statuses |= (clk << 16) | (taken << 24) | (vaTaken << 28);
     native_mic_stats[1] = (int32_t)statuses;
-    return (statuses & 0xffffu) == 0;
+    return (statuses & 0xffffu) == 0 && taken != 0 && vaTaken != 0;
 }
 
-uint32_t swrPack(uint8_t data, uint8_t dev, uint8_t id, uint16_t reg) {
-    return (uint32_t)reg | ((uint32_t)id << 16) | ((uint32_t)dev << 20) | ((uint32_t)data << 24);
-}
-uint8_t nextSwrId() { gAudio.swrCmdId = gAudio.swrCmdId < 14 ? (uint8_t)(gAudio.swrCmdId + 1) : 0; return gAudio.swrCmdId; }
-bool swrWrite(uint8_t dev, uint16_t reg, uint8_t val) {
-    for (unsigned i = 0; i < 100 && ((rd32(gAudio.swr.va, 0x5050) >> 8) & 0x1fu) >= 8u; ++i) IODelay(50);
-    wr32(gAudio.swr.va, 0x5020, swrPack(val, dev, nextSwrId(), reg));
-    return true;
-}
-bool swrRead(uint8_t dev, uint16_t reg, uint8_t *val) {
-    const uint8_t id = nextSwrId();
-    wr32(gAudio.swr.va, 0x5024, swrPack(1, dev, id, reg));
-    for (unsigned i = 0; i < 200; ++i) {
-        if ((rd32(gAudio.swr.va, 0x5050) >> 16) & 0x1fu) {
-            const uint32_t v = rd32(gAudio.swr.va, 0x5040);
-            if (((v >> 8) & 0xfu) == id) { *val = (uint8_t)v; return true; }
-            wr32(gAudio.swr.va, 0x308, 1);
+bool micSelfTest() {
+    // Verify real physical PCM capture from WCD938x -> SWRM v1.7 -> TX_MACRO -> ADSP CODEC_TX3
+    // before publishing ShengAudioInputReady, then cleanly STOP the capture graph until CoreAudio calls StartIO.
+    uint8_t b[GPR_MAX_PACKET];
+    for (uint32_t sg : kMicUp) {
+        if (!command(yar_graph_command(b, sizeof b, kPort, ++gAudio.token, YAR_OP_GRAPH_PREPARE, sg), b, YAR_OP_GRAPH_PREPARE)) {
+            native_mic_capture[0] = -10;
+            return false;
+        }
+    }
+    for (uint32_t sg : kMicUp) {
+        if (!command(yar_graph_command(b, sizeof b, kPort, ++gAudio.token, YAR_OP_GRAPH_START, sg), b, YAR_OP_GRAPH_START)) {
+            native_mic_capture[0] = -11;
+            return false;
+        }
+    }
+    native_mic_capture[0] = 6;
+    // Wait 150 ms for analog MICBIAS/ADC settle, then clear TX_MACRO decimator mute bit.
+    yudi_mic_hw_unmute(&kMicOps, &gAudio.micHw);
+
+    for (unsigned i = 1; i < 8; ++i) native_mic_capture[i] = 0;
+    constexpr uint32_t kTestPeriods = 60u; // 600 ms (28,800 samples at 48 kHz)
+    uint32_t asked = 0, back = 0;
+    uint64_t sum = 0, samples = 0;
+    int32_t peak = 0, nonzero = 0;
+    auto askOne = [&](uint32_t n) -> bool {
+        const uint32_t slot = n % kCapSlots;
+        volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes);
+        for (uint32_t i = 0; i < kCapBytes / 4u; ++i) dst[i] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (!sendPkt(b, yar_read(b, sizeof b, kPort, 0x79000000u | n,
+                                 gAudio.dspAddr + kCapOffset + slot * kCapBytes, gAudio.handle, kCapBytes))) {
+            return false;
+        }
+        ++asked;
+        native_mic_capture[2] = (int32_t)asked;
+        return true;
+    };
+    for (uint32_t n = 0; n < kInFlight; ++n) {
+        if (!askOne(n)) { native_mic_capture[0] = -12; break; }
+    }
+    const uint64_t deadline = nowMs() + 3000;
+    while (native_mic_capture[0] > 0 && back < kTestPeriods && nowMs() < deadline) {
+        YArAnswer a;
+        if (!nextAnswer(a, 1000)) { native_mic_capture[0] = -12; break; }
+        if (a.opcode == GPR_OP_BASIC_RESULT && a.result_opcode == YAR_OP_READ && a.status != 0) {
+            native_mic_capture[1] = (int32_t)a.status;
+            native_mic_capture[0] = -12;
             break;
         }
-        IODelay(50);
+        if (a.opcode != YAR_OP_READ_DONE) continue;
+        native_mic_capture[1] = (int32_t)a.status;
+        if (a.status != 0 || a.address < gAudio.dspAddr + kCapOffset) {
+            native_mic_capture[0] = -12;
+            break;
+        }
+        const uint32_t slot = (uint32_t)((a.address - (gAudio.dspAddr + kCapOffset)) / kCapBytes) % kCapSlots;
+        const uint32_t bytes = a.data_bytes <= kCapBytes ? a.data_bytes : kCapBytes;
+        __asm__ volatile("dmb oshld" ::: "memory");
+        const int16_t *p = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * kCapBytes);
+        const uint32_t count = bytes / 2u;
+        for (uint32_t i = 0; i < count; ++i) {
+            const int32_t v = p[i] < 0 ? -p[i] : p[i];
+            sum += (uint32_t)v;
+            ++samples;
+            if (v > peak) peak = v;
+            if (v != 0) ++nonzero;
+        }
+        ++back;
+        native_mic_capture[3] = (int32_t)back;
+        native_mic_capture[4] = native_mic_capture[4] + (int32_t)bytes;
+        native_mic_capture[5] = peak;
+        native_mic_capture[6] = samples ? (int32_t)(sum / samples) : 0;
+        native_mic_capture[7] = nonzero;
+        if (asked < kTestPeriods && !askOne(asked)) { native_mic_capture[0] = -12; break; }
     }
-    native_mic_stats[14] = native_mic_stats[14] + 1;
+    if (back != kTestPeriods) native_mic_capture[0] = -12;
+    for (uint32_t sg : kMicDown) {
+        if (!command(yar_graph_command(b, sizeof b, kPort, ++gAudio.token, YAR_OP_GRAPH_STOP, sg), b, YAR_OP_GRAPH_STOP)) {
+            native_mic_capture[0] = -13;
+        }
+    }
+    if (native_mic_capture[0] > 0) {
+        native_mic_capture[0] = 7;
+        return true;
+    }
     return false;
-}
-bool swrUpdate(uint8_t dev, uint16_t reg, uint8_t mask, uint8_t val) {
-    uint8_t v = 0;
-    if (!swrRead(dev, reg, &v)) return false;
-    return swrWrite(dev, reg, (uint8_t)((v & ~mask) | (val & mask)));
 }
 
 bool micBringUp() {
     const uint64_t t0 = nowMs();
     micStage(1);
-    if (!micRailS10b()) { micFail(1); return false; }
-    // Release WCD938x reset (TLMM GPIO 43, active low) for DMIC MIC BIAS1/3
-    tlmmCfg(kWcdReset, (1u << 9) | (7u << 6), 0);
-    IOSleep(20);
-    tlmmCfg(kWcdReset, (1u << 9) | (7u << 6), 1);
-    IOSleep(20);
+    if (!micRails()) { micFail(1); return false; }
     micStage(3);
     if (!micPrm()) { micFail(3); return false; }
     micStage(4);
 
-    // SM8475 LPI TLMM: DMIC01 (LPI GPIO 6/7 func 1) + DMIC23 (LPI GPIO 8/9 func 1) + TX SWR (0/1/2 func 1)
-    if (!openWin(gAudio.lpi, kLpiTlmm, 0x10000)) { micFail(4); return false; }
-    for (unsigned p : (const unsigned[]){0, 1, 2, 6, 7, 8, 9}) {
-        const uint32_t pull = (p == 0 || p == 6 || p == 8) ? 0u : 2u; // clk no-pull, data keeper
-        wr32(gAudio.lpi.va, p * 0x1000u, (1u << 2) | pull);
+    if (!gAudio.tlmm.va && !openWin(gAudio.tlmm, kTlmm, 0xd0000)) { micFail(4); return false; }
+    if (!openWin(gAudio.lpi, kLpiTlmm, 0x10000) ||
+        !openWin(gAudio.slew, kLpiSlew, 0x1000) ||
+        !openWin(gAudio.vamux, kVaMux, 0x1000) ||
+        !openWin(gAudio.vam, kVaMacro, 0x1000) ||
+        !openWin(gAudio.txm, kTxMacro, 0x1000) ||
+        !openWin(gAudio.swr, kSwrVa, 0x2000)) {
+        micFail(5);
+        return false;
     }
-    micStage(5);
-
-    // VA macro + TX macro clocks & DMIC0 PDM decimator
-    if (!openWin(gAudio.vam, kVaMacro, 0x1000) || !openWin(gAudio.txm, kTxMacro, 0x1000)) { micFail(5); return false; }
-    wr32(gAudio.vam.va, 0x0, rd32(gAudio.vam.va, 0x0) | 1u);
-    wr32(gAudio.vam.va, 0x4, rd32(gAudio.vam.va, 0x4) | 3u);
-    wr32(gAudio.vam.va, 0x4, (rd32(gAudio.vam.va, 0x4) & ~2u) | 1u);
-    wr32(gAudio.vam.va, 0x80, rd32(gAudio.vam.va, 0x80) | 2u);
-    wr32(gAudio.vam.va, 0x8, rd32(gAudio.vam.va, 0x8) | 2u);
-    wr32(gAudio.vam.va, 0x8, rd32(gAudio.vam.va, 0x8) | 1u);
-    wr32(gAudio.vam.va, 0x8, rd32(gAudio.vam.va, 0x8) & ~2u);
-
-    wr32(gAudio.txm.va, 0x90, rd32(gAudio.txm.va, 0x90) | 1u);
-    wr32(gAudio.txm.va, 0x0, rd32(gAudio.txm.va, 0x0) | 1u);
-    wr32(gAudio.txm.va, 0x4, rd32(gAudio.txm.va, 0x4) | 1u);
-    wr32(gAudio.txm.va, 0x8, rd32(gAudio.txm.va, 0x8) | 2u);
-    wr32(gAudio.txm.va, 0x8, rd32(gAudio.txm.va, 0x8) | 1u);
-    wr32(gAudio.txm.va, 0x8, rd32(gAudio.txm.va, 0x8) & ~2u);
-    native_mic_stats[10] = (int32_t)rd32(gAudio.txm.va, 0x0);
-    native_mic_stats[11] = (int32_t)rd32(gAudio.vam.va, 0x0);
     micStage(6);
 
-    // Probe VA/TX SoundWire master (0x033b0000) to power WCD938x MIC BIAS1/3 for DMIC0..3
-    if (openWin(gAudio.swr, kSwrVa, 0x10000)) {
-        const uintptr_t m = gAudio.swr.va;
-        native_mic_stats[3] = (int32_t)rd32(m, 0x00);
-        if ((rd32(m, 0x00) >> 24) >= 1u) {
-            wr32(m, 0x008, 1u);
-            IOSleep(1);
-            wr32(m, 0x101c, (1u << 3) | 7u);
-            wr32(m, 0x500, 1u);
-            wr32(m, 0x018, 1u);
-            wr32(m, 0x5060, 1u);
-            wr32(m, 0x314, 7u | (1u << 31));
-            wr32(m, 0x004, 3u);
-            for (unsigned i = 0; i < 200 && !(rd32(m, 0x5064) & 1u); ++i) IOSleep(1);
-            native_mic_stats[4] = (int32_t)rd32(m, 0x5064);
-            uint32_t slaves = 0;
-            for (unsigned i = 0; i < 100 && !((slaves = rd32(m, 0x1090)) & 0x3fffcu); ++i) IOSleep(5);
-            native_mic_stats[5] = (int32_t)slaves;
-            if (slaves & 0x3fffcu) {
-                unsigned dev = 1;
-                while (dev < 11 && (((slaves >> (2 * dev)) & 3u) == 0)) ++dev;
-                uint8_t id0 = 0, id1 = 0;
-                if (swrRead((uint8_t)dev, 0x50, &id0) && swrRead((uint8_t)dev, 0x51, &id1))
-                    native_mic_stats[9] = (int32_t)(id0 | ((uint32_t)id1 << 8));
-                // Enable WCD938x MIC BIAS3 (DMIC0/1) + MIC BIAS1 (DMIC2/3) at 1.8V
-                (void)swrUpdate((uint8_t)dev, 0x3025, 0xc0, 0x40); // MICB3 enable
-                (void)swrUpdate((uint8_t)dev, 0x3023, 0xc0, 0x40); // MICB1 enable
-            }
-        }
+    const int hwOk = yudi_mic_hw_bringup_cfg(&kMicOps, &gAudio.micHw,
+                                             (uint8_t)gAudio.micRoute,
+                                             (uint8_t)gAudio.micDec,
+                                             (uint8_t)gAudio.micGain,
+                                             (uint8_t)gAudio.micDvol);
+    native_mic_stats[3]  = (int32_t)gAudio.micHw.swrm_ver;
+    native_mic_stats[4]  = (int32_t)gAudio.micHw.clk_status;
+    native_mic_stats[5]  = (int32_t)gAudio.micHw.slaves;
+    native_mic_stats[6]  = (int32_t)gAudio.micHw.slave_id0;
+    native_mic_stats[7]  = (int32_t)gAudio.micHw.slave_id1;
+    native_mic_stats[8]  = (int32_t)gAudio.micHw.efuse;
+    native_mic_stats[9]  = (int32_t)gAudio.micHw.dev_id;
+    native_mic_stats[10] = (int32_t)rd32(gAudio.txm.va, 0x0);
+    native_mic_stats[11] = (int32_t)rd32(gAudio.vam.va, 0x0);
+    native_mic_stats[14] = (int32_t)gAudio.micHw.fifo_timeouts;
+    if (!hwOk) {
+        micFail(gAudio.micHw.stage < 0 ? -gAudio.micHw.stage : 7);
+        native_mic_stats[15] = (int32_t)(nowMs() - t0);
+        return false;
     }
     micStage(7);
 
-    // Configure TX macro DMIC0 clock & TX decimator 0 -> DMIC0, 48 kHz, 150 Hz HPF
-    wr32(gAudio.txm.va, 0x100, (rd32(gAudio.txm.va, 0x100) & ~0xfu) | 1u); // DMIC0 source
-    wr32(gAudio.txm.va, 0x104, (rd32(gAudio.txm.va, 0x104) & ~3u) | 1u);
-    wr32(gAudio.txm.va, 0x404, (rd32(gAudio.txm.va, 0x404) & ~((3u << 5) | (3u << 1))) | (2u << 5));
-    wr32(gAudio.txm.va, 0x400, (rd32(gAudio.txm.va, 0x400) & ~0x3fu) | 4u | 0x20u); // 48k + clk on
-
     if (!gAudio.handle) {
+        yudi_mic_hw_unmute(&kMicOps, &gAudio.micHw);
         native_mic_stats[15] = (int32_t)(nowMs() - t0);
         micStage(8);
         return true;
     }
 
-    // Open AudioReach mic capture graphs
+    // Open AudioReach mic capture graphs on LPAIF_RXTX CODEC_TX3
     uint8_t b[GPR_MAX_PACKET];
     const YArFormat f = {kRate, 16, 1};
     native_mic_capture[0] = 5;
     if (!command(yar_open_mic_device(b, sizeof b, kPort, ++gAudio.token), b, YAR_OP_GRAPH_OPEN)) { native_mic_capture[0] = -6; return false; }
-    if (!command(yar_config_mic_device(b, sizeof b, kPort, ++gAudio.token, &f, gAudio.micDma, 1u), b, YAR_OP_SET_CFG)) { native_mic_capture[0] = -7; return false; }
+    if (!command(yar_config_mic_device(b, sizeof b, kPort, ++gAudio.token, &f, gAudio.micDma, gAudio.micHw.channel_mask), b, YAR_OP_SET_CFG)) { native_mic_capture[0] = -7; return false; }
     if (!command(yar_open_capture_stream(b, sizeof b, kPort, ++gAudio.token), b, YAR_OP_GRAPH_OPEN)) { native_mic_capture[0] = -8; return false; }
     if (!command(yar_config_capture_stream(b, sizeof b, kPort, ++gAudio.token, &f), b, YAR_OP_SET_CFG)) { native_mic_capture[0] = -9; return false; }
-    native_mic_capture[0] = 7;
-    gAudio.micReady = true;
+
+    gAudio.micReady = micSelfTest();
     native_mic_stats[15] = (int32_t)(nowMs() - t0);
-    micStage(9);
-    return true;
+    micStage(gAudio.micReady ? 9 : -9);
+    return gAudio.micReady;
 }
 
 bool publishService() {
@@ -1141,7 +1230,8 @@ void audioThread(void *, wait_result_t) {
     if (gAudio.toneMs && gAudio.smmuApproved) playTone();
     if (gAudio.mode & 4u) (void)micBringUp();
     if (!publishService()) { fail(58); thread_terminate(current_thread()); return; }
-    __atomic_store_n(&gAudio.ctl->state, gAudio.ctl->state | ShengAudioOutputReady, __ATOMIC_RELEASE);
+    const uint32_t ready = ShengAudioOutputReady | (gAudio.micReady ? ShengAudioInputReady : 0u);
+    __atomic_or_fetch(&gAudio.ctl->state, ready, __ATOMIC_ACQ_REL);
     __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
     native_audio_stats[15] = (int32_t)(nowMs() - t0);
     stage(60);
@@ -1189,6 +1279,10 @@ extern "C" int yudi_audio_launch(unsigned mode, unsigned smmuOk, unsigned sdLine
     gAudio.smmuApproved = smmuOk ? 1u : 0u;
     gAudio.sdLine = (sdLine == 1u || sdLine == 2u) ? sdLine : 2u;
     gAudio.micDma = 4u; // CODEC_TX3
+    gAudio.micRoute = YudiMicRouteAmic1;
+    gAudio.micDec = 0u;
+    gAudio.micGain = 16u; // +24 dB analog ADC gain (matches calibrated SM8475 WCD9385)
+    gAudio.micDvol = 24u; // +24 dB TX_MACRO decimator gain
     gAudio.toneMs = (mode & 2u) ? 1500u : 0u;
     gAudio.atten = 12u;
     gAudio.gainDb = 16u;
@@ -1198,7 +1292,15 @@ extern "C" int yudi_audio_launch(unsigned mode, unsigned smmuOk, unsigned sdLine
     (void)PE_parse_boot_argn("audio-gain", &gAudio.gainDb, sizeof gAudio.gainDb);
     (void)PE_parse_boot_argn("audio-sd", &gAudio.sdLine, sizeof gAudio.sdLine);
     (void)PE_parse_boot_argn("audio-mic-dma", &gAudio.micDma, sizeof gAudio.micDma);
+    (void)PE_parse_boot_argn("audio-mic-route", &gAudio.micRoute, sizeof gAudio.micRoute);
+    (void)PE_parse_boot_argn("audio-mic-dec", &gAudio.micDec, sizeof gAudio.micDec);
+    (void)PE_parse_boot_argn("audio-mic-gain", &gAudio.micGain, sizeof gAudio.micGain);
+    (void)PE_parse_boot_argn("audio-mic-dvol", &gAudio.micDvol, sizeof gAudio.micDvol);
     (void)PE_parse_boot_argn("audio-reset", &gAudio.doReset, sizeof gAudio.doReset);
+    if (gAudio.micRoute > YudiMicRouteAmic3) gAudio.micRoute = YudiMicRouteAmic1;
+    if (gAudio.micDec > 7u) gAudio.micDec = 0u;
+    if (gAudio.micGain > 20u) gAudio.micGain = 16u;
+    if (gAudio.micDvol > 40u) gAudio.micDvol = 24u;
     native_audio_stats[0] = 1;
     gAudio.lock = IOLockAlloc();
     gAudio.ringLock = IOSimpleLockAlloc();
@@ -1212,13 +1314,17 @@ extern "C" int yudi_audio_launch(unsigned mode, unsigned smmuOk, unsigned sdLine
 extern "C" int yudi_audio_status_text(char *out, size_t cap) {
     if (!out || !cap) return -22;
     snprintf(out, cap,
-             "st=%d dsp=%d ans=%d hdl=0x%x wr=%d/%d amps=0x%02x pll=0x%02x err=0x%02x smmu=0x%x i2c_err=%d svc=%d mic=(st=%d prm=0x%x s10b=%d swr=0x%x cap=%d)",
+             "st=%d dsp=%d ans=%d hdl=0x%x wr=%d/%d amps=0x%02x pll=0x%02x err=0x%02x smmu=0x%x i2c_err=%d svc=%d "
+             "mic=(st=%d prm=0x%x rails=0x%x swrm=0x%x slv=0x%x dev=%u id=0x%x bank=%u cap=%d rd=%d/%d pk=%d mn=%d nz=%d live=%d/%d)",
              (int)native_audio_stats[0], (int)native_audio_stats[1], (int)native_audio_stats[2],
              (unsigned)native_audio_stats[3], (int)native_audio_stats[4], (int)native_audio_stats[5],
              (unsigned)native_audio_stats[6], (unsigned)native_audio_stats[7], (unsigned)native_audio_stats[8],
              (unsigned)native_audio_stats[9], (int)native_audio_stats[13], (int)native_audio_service[0],
-             (int)native_mic_stats[0], (unsigned)native_mic_stats[1], (int)native_mic_stats[2],
-             (unsigned)native_mic_stats[5], (int)native_mic_capture[0]);
+             (int)native_mic_stats[0], (unsigned)native_mic_stats[1], (unsigned)native_mic_stats[2],
+             (unsigned)native_mic_stats[3], (unsigned)native_mic_stats[5], (unsigned)gAudio.micHw.slave_dev,
+             (unsigned)native_mic_stats[9], (unsigned)gAudio.micHw.bank_after, (int)native_mic_capture[0],
+             (int)native_mic_capture[3], (int)native_mic_capture[2], (int)native_mic_capture[5],
+             (int)native_mic_capture[6], (int)native_mic_capture[7], (int)native_mic_stats[13], (int)native_mic_stats[12]);
     return 0;
 }
 

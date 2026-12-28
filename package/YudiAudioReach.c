@@ -425,7 +425,8 @@ int yar_parse(const uint8_t *in, uint32_t length, YArAnswer *a)
         a->address = le32(d + 4) | ((uint64_t)le32(d + 8) << 32);
         a->handle = le32(d + 12);
         a->data_bytes = le32(d + 16);
-        a->offset = p.payload_bytes >= 24 ? le32(d + 20) : 0;
+        /* RD_SH_MEM_EP_DATA_BUFFER_DONE_V2: d+20/d+24 are timestamp_lsw/msw, not byte offset; PCM starts at offset 0. */
+        a->offset = 0;
         return YArReadDone;
     default:
         return YArUnknown;

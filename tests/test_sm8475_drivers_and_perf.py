@@ -1041,6 +1041,76 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("0x21fc7f00u", nm)
         self.assertIn("0x03200000u", nm)
 
+    def test_stage151_sm8475_wcd938x_mic_codec_and_audioreach(self) -> None:
+        mic_h = (REPO / "package/YudiMicCodec.h").read_text(encoding="utf-8")
+        for sym in (
+            "YUDI_SWRM_VER_1_7_HI",
+            "0x033b0000ULL",
+            "0x034da000ULL",
+            "0x03420000ULL",
+            "0x01170220u",
+            "0x031cu",
+            "0x0320u",
+            "0x0328u",
+            "0x0334u",
+            "yudi_mic_hw_bringup_cfg",
+            "yudi_mic_hw_unmute",
+            "yudi_mic_hw_teardown",
+        ):
+            self.assertIn(sym, mic_h)
+
+        probe = (REPO / "package/YudiAudioProbe.cpp").read_text(encoding="utf-8")
+        for sym in (
+            '#include "YudiMicCodec.h"',
+            '"smpb10"',
+            '"bobc1"',
+            "3296u",
+            "ShengAudioInputReady",
+            "YAR_CLK_VA_CORE_MCLK",
+            "YAR_CLK_TX_CORE_MCLK",
+            "micSelfTest()",
+            "yudi_mic_hw_bringup_cfg",
+            "yudi_mic_hw_unmute",
+        ):
+            self.assertIn(sym, probe)
+        # Ensure legacy SM8550 SWRM v2.0 registers are completely gone
+        for bad in ("0x5020", "0x5024", "0x5040", "0x5050", "0x5060", "0x5064"):
+            self.assertNotIn(bad, probe)
+
+        reach = (REPO / "package/YudiAudioReach.c").read_text(encoding="utf-8")
+        self.assertIn("a->offset = 0;", reach)
+        self.assertNotIn("a->offset = p.payload_bytes >= 24 ? le32(d + 20) : 0;", reach)
+
+        # Compile and run host C unit test with strict warnings + sanitizers
+        with tempfile.TemporaryDirectory() as td:
+            inc_dir = Path(td) / "inc"
+            inc_dir.mkdir()
+            (inc_dir / "ShengGpr.h").write_text(
+                "#ifndef SHENG_GPR_H\n#define SHENG_GPR_H\n#include <stdint.h>\n"
+                "#define GPR_VERSION 0u\n#define GPR_HEADER_BYTES 24u\n#define GPR_MAX_PACKET 512u\n"
+                "#define GPR_DOMAIN_ADSP 2u\n#define GPR_DOMAIN_APPS 4u\n"
+                "#define GPR_OP_BASIC_RESULT 0x02001005u\n#define GPR_OP_APM_SPF_STATE 0x02001006u\n"
+                "enum { GprOk = 0 };\n"
+                "typedef struct { uint8_t dst_domain, src_domain; uint32_t src_port, dst_port, token, opcode; "
+                "const uint8_t *payload; uint32_t payload_bytes; } GprPacket;\n"
+                "int gpr_decode(const uint8_t *in, uint32_t length, GprPacket *p);\n#endif\n",
+                encoding="utf-8",
+            )
+            bin_path = Path(td) / "yudi_mic_codec_host_test"
+            cmd = [
+                "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined",
+                f"-I{REPO / 'package'}", f"-I{inc_dir}",
+                str(REPO / "tests/yudi_mic_codec_host_test.c"),
+                str(REPO / "package/YudiAudioReach.c"),
+                "-o", str(bin_path),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"Host C build failed:\n{res.stderr}")
+            run_res = subprocess.run([str(bin_path)], capture_output=True, text=True)
+            self.assertEqual(run_res.returncode, 0, f"Host C test failed:\n{run_res.stdout}\n{run_res.stderr}")
+            self.assertIn("ALL 4 SUITES PASS", run_res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
