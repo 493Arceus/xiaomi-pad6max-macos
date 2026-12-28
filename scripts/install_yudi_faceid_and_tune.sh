@@ -278,6 +278,6 @@ echo "     • 打开「系统与 App 保护覆盖」→ 选中 Face ID → 允�
 echo "  3. 系统设置 → 面容 ID（绿色面容图标）→ 保存登录密码并录入面容！"
 echo "============================================================"
 
-if [ -d /Applications/RecognizeMe.app ]; then
+if [ -d /Applications/RecognizeMe.app ] && [ "${1:-}" != "--tune-only" ]; then
   run_as_user /usr/bin/open -a /Applications/RecognizeMe.app --args --open-setup >/dev/null 2>&1 || true
 fi
