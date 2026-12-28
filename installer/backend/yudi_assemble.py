@@ -293,10 +293,16 @@ def fetch_github_prebuilts(work: Path) -> dict[str, Path]:
         tf.extractall(b_dir)
     with tarfile.open(out[u_name], "r:gz") as tf:
         tf.extractall(u_dir)
+    uefi_fd = (
+        next(b_dir.rglob("SILICIUM_UEFI_yudi_darwinboot_multiram_16k.fd"), None)
+        or next(b_dir.rglob("SILICIUM_UEFI_yudi_darwinboot_10g_16k.fd"))
+    )
+    base_adt = next(b_dir.rglob("yudi-base.adt"), None)
     return {
         "unprelinked": next(k_dir.rglob("mach.development.bcm2837.unstripped.noctf")),
-        "uefi_fd": next(b_dir.rglob("SILICIUM_UEFI_yudi_darwinboot_10g_16k.fd")),
+        "uefi_fd": uefi_fd,
         "bootshim": next(b_dir.rglob("BootShim.bin")),
+        "base_adt": base_adt,
         "userland_dir": u_dir,
     }
 
@@ -601,12 +607,31 @@ def run_install(report, cancel_evt) -> None:
     report("assemble", 78)
     kernel_macho = prelink_kernel_on_tablet(pre["unprelinked"], small["kernelcache"], WORK / "kernel.macho", WORK)
 
-    # Build clean 128K-vnode ADT from Apple DeviceTree.k114cap.im4p
-    raw_adt = decompress_im4p_lzfse(small["devicetree"], WORK / "apple-k114cap.adt", 4 << 20)
+    # Build clean 128K-vnode multi-RAM ADT from open-source UniXNU yudi-base.adt with fresh per-tablet identity
     adt_out = WORK / "kernel.macho.adt"
+    if pre.get("base_adt") and Path(pre["base_adt"]).is_file():
+        import patch_yudi_adt as pa
+        root_adt = pa.parse_adt(Path(pre["base_adt"]).read_bytes())
+        rnd = os.urandom(8)
+        alphabet = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+        ser = ("C02Y" + "".join(alphabet[b % len(alphabet)] for b in rnd[:8])).encode("ascii") + b"\x00"
+        mlb = ("C024" + "".join(alphabet[b % len(alphabet)] for b in os.urandom(13))).encode("ascii")
+        root_adt.set_property("serial-number", ser)
+        root_adt.set_property("mlb-serial-number", mlb + b"\x00")
+        ch = root_adt.find("/chosen")
+        if ch is not None:
+            ch.set_property("unique-chip-id", rnd)
+        opts = root_adt.find("/options")
+        if opts is not None:
+            opts.set_property("MLB", mlb)
+        tmp_adt = WORK / "yudi-base-unique.adt"
+        tmp_adt.write_bytes(pa.serialize_adt(root_adt))
+        adt_src = tmp_adt
+    else:
+        adt_src = decompress_im4p_lzfse(small["devicetree"], WORK / "apple-k114cap.adt", 4 << 20)
     subprocess.run([
         sys.executable, "/opt/yudi/scripts/patch_yudi_adt.py",
-        str(raw_adt), "-o", str(adt_out),
+        str(adt_src), "-o", str(adt_out),
         "--no-camera-housing", "--soc-name", "Snapdragon 8+ Gen 1",
         "--fairplay-defaults", "--maxvnodes", "131072", "--macos27-text-fixups",
     ], check=True)

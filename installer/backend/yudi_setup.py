@@ -32,8 +32,14 @@ def read_device_info() -> dict:
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
             if line.startswith("MemTotal:"):
-                kb = int(line.split()[1])
-                ram_gb = max(8, round(kb / (1024 * 1024)))
+                gib = int(line.split()[1]) / (1024 * 1024)
+                # Map UEFI-exposed high DRAM back to Xiaomi Pad 6 Max 14 physical SKU (8 / 12 / 16 GB)
+                if gib <= 6.8:
+                    ram_gb = 8
+                elif gib <= 10.8:
+                    ram_gb = 12
+                else:
+                    ram_gb = 16
                 break
     except Exception:
         pass

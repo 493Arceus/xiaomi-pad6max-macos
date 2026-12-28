@@ -40,6 +40,7 @@ jobs:
         if: steps.kernel-cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 -b next-new https://github.com/sm8450-mainline/linux.git /tmp/linux
+          python3 installer/kernel/patch_sm8475_pcie_phy.py /tmp/linux/drivers/phy/qualcomm/phy-qcom-qmp-pcie.c
           cp installer/kernel/sm8475-xiaomi-yudi.dts /tmp/linux/arch/arm64/boot/dts/qcom/
           grep -q "sm8475-xiaomi-yudi.dtb" /tmp/linux/arch/arm64/boot/dts/qcom/Makefile || \
             echo 'dtb-$(CONFIG_ARCH_QCOM) += sm8475-xiaomi-yudi.dtb' >> /tmp/linux/arch/arm64/boot/dts/qcom/Makefile
@@ -76,6 +77,7 @@ jobs:
               b"qcom,geni-spi",
               b"qcom,geni-i2c",
               b"qcom,pcie-sm8450-pcie0",
+              b"qcom,sm8475-qmp-gen3x1-pcie-phy",
               b"qcom,wcn6855-pmu",
               b"nxp,eusb2-repeater",
               b"qcom,dwc3",
@@ -168,6 +170,8 @@ jobs:
           for app in sh ash mount umount mkdir ln cat sed head tail tr awk sleep sync stty blockdev dd base64 gzip gunzip sha256sum stat cp mv rm printf reboot poweroff insmod rmmod lsmod readlink ls ip udhcpc date chown du env grep cut wc kill ps pidof dmesg chmod touch mktemp unxz timeout hexdump find sort uniq df free seq setsid depmod modprobe; do
             ln -sf busybox "$ROOT/bin/$app"
           done
+          mkdir -p "$ROOT/usr/bin"
+          ln -sf /bin/busybox "$ROOT/usr/bin/env"
 
           # Copy essential ELF binaries + their shared libraries via ldd
           copy_with_libs() {

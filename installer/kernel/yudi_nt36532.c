@@ -52,6 +52,14 @@
 #define YUDI_SCREEN_H        1800u
 #define YUDI_FW_NAME         "qcom/sm8475/Xiaomi/yudi/novatek_nt36532_m80_fw_csot.bin"
 
+static unsigned int rot = 1;
+module_param(rot, uint, 0644);
+MODULE_PARM_DESC(rot, "Touch coordinate rotation: 1=yudi landscape (default), 0/2/3=alt, 4=direct");
+
+static bool debug;
+module_param(debug, bool, 0644);
+MODULE_PARM_DESC(debug, "Log first touch coordinates to dmesg");
+
 struct nvt_part {
 	u32 bin;
 	u32 sram;
@@ -66,11 +74,16 @@ struct yudi_nvt {
 	struct delayed_work poll_work;
 	u8 *tx_buf;
 	u8 *rx_buf;
+	u8 *fw_buf;
+	size_t fw_size;
 	u32 span_x;
 	u32 span_y;
 	bool cascade_hdr;
 	bool running;
 	bool irq_enabled;
+	bool prev_down;
+	unsigned int zero_streak;
+	unsigned int dbg_count;
 	unsigned int part_count;
 	struct nvt_part parts[NVT_MAX_PARTS];
 };
@@ -388,12 +401,23 @@ static void nvt_read_and_report(struct yudi_nvt *ts)
 {
 	u8 pt[NVT_POINT_LEN];
 	bool active[NVT_MAX_FINGERS] = { false };
-	u32 span_x = ts->span_x > 1 ? ts->span_x : 18000u;
-	u32 span_y = ts->span_y > 1 ? ts->span_y : 28800u;
-	unsigned int i;
+	u32 span_x = ts->span_x > 1 ? ts->span_x : 28800u;
+	u32 span_y = ts->span_y > 1 ? ts->span_y : 18000u;
+	unsigned int i, count = 0;
+	u32 first_x = 0, first_y = 0;
+	bool esd = true;
 
 	mutex_lock(&ts->lock);
 	if (!ts->running || nvt_read(ts, NVT_EVENT_BUF, pt, sizeof(pt))) {
+		mutex_unlock(&ts->lock);
+		return;
+	}
+	for (i = 0; i < 6; i++)
+		esd = esd && (pt[i] == 0x77);
+	if (esd && ts->fw_buf && ts->fw_size) {
+		dev_warn(&ts->spi->dev, "NT36532 ESD recovery -> reloading firmware\n");
+		if (nvt_download_firmware(ts, ts->fw_buf, ts->fw_size))
+			nvt_after_boot(ts);
 		mutex_unlock(&ts->lock);
 		return;
 	}
@@ -415,23 +439,61 @@ static void nvt_read_and_report(struct yudi_nvt *ts)
 			rx = span_x - 1;
 		if (ry >= span_y)
 			ry = span_y - 1;
-		/* Verified yudi landscape mapping (gRot=1): X = sy -> 0..2879, Y = (1799 - sx) -> 0..1799 */
-		sx = (u32)div_u64((u64)rx * (YUDI_SCREEN_H - 1), span_x - 1);
-		sy = (u32)div_u64((u64)ry * (YUDI_SCREEN_W - 1), span_y - 1);
-		px = sy;
-		py = (YUDI_SCREEN_H - 1) - sx;
+		if (rot == 4) {
+			px = (u32)div_u64((u64)rx * (YUDI_SCREEN_W - 1), span_x - 1);
+			py = (u32)div_u64((u64)ry * (YUDI_SCREEN_H - 1), span_y - 1);
+		} else {
+			/* Verified yudi landscape mapping (gRot=1, matching YudiTouchProbe.cpp) */
+			sx = (u32)div_u64((u64)rx * (YUDI_SCREEN_H - 1), span_x - 1);
+			sy = (u32)div_u64((u64)ry * (YUDI_SCREEN_W - 1), span_y - 1);
+			switch (rot & 3u) {
+			case 0: px = sy; py = sx; break;
+			case 1: px = sy; py = (YUDI_SCREEN_H - 1) - sx; break;
+			case 2: px = (YUDI_SCREEN_W - 1) - sy; py = sx; break;
+			default: px = (YUDI_SCREEN_W - 1) - sy; py = (YUDI_SCREEN_H - 1) - sx; break;
+			}
+		}
 
+		if (count == 0) {
+			first_x = px;
+			first_y = py;
+			if (debug && ts->dbg_count < 32) {
+				ts->dbg_count++;
+				dev_info(&ts->spi->dev, "touch raw=(%u,%u) -> screen=(%u,%u) rot=%u\n",
+					 rx, ry, px, py, rot);
+			}
+		}
+		count++;
 		active[id - 1] = true;
 		input_mt_slot(ts->input, id - 1);
 		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
 		input_report_abs(ts->input, ABS_MT_POSITION_X, px);
 		input_report_abs(ts->input, ABS_MT_POSITION_Y, py);
 	}
+
+	/* 2-poll lift debounce matching YudiTouchProbe.cpp prevents mid-scan false tip-up */
+	if (count == 0) {
+		if (!ts->prev_down)
+			return;
+		if (++ts->zero_streak < 2)
+			return;
+		ts->prev_down = false;
+		ts->zero_streak = 0;
+	} else {
+		ts->prev_down = true;
+		ts->zero_streak = 0;
+	}
+
 	for (i = 0; i < NVT_MAX_FINGERS; i++) {
 		if (!active[i]) {
 			input_mt_slot(ts->input, i);
 			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
 		}
+	}
+	input_report_key(ts->input, BTN_TOUCH, count > 0);
+	if (count > 0) {
+		input_report_abs(ts->input, ABS_X, first_x);
+		input_report_abs(ts->input, ABS_Y, first_y);
 	}
 	input_mt_sync_frame(ts->input);
 	input_sync(ts->input);
@@ -449,7 +511,7 @@ static void nvt_poll_work(struct work_struct *work)
 
 	nvt_read_and_report(ts);
 	if (ts->running)
-		schedule_delayed_work(&ts->poll_work, msecs_to_jiffies(16));
+		schedule_delayed_work(&ts->poll_work, msecs_to_jiffies(10));
 }
 
 static int yudi_nvt_probe(struct spi_device *spi)
@@ -470,8 +532,8 @@ static int yudi_nvt_probe(struct spi_device *spi)
 	if (!ts)
 		return -ENOMEM;
 	ts->spi = spi;
-	ts->span_x = 18000;
-	ts->span_y = 28800;
+	ts->span_x = 28800;
+	ts->span_y = 18000;
 	mutex_init(&ts->lock);
 	INIT_DELAYED_WORK(&ts->poll_work, nvt_poll_work);
 
@@ -495,6 +557,9 @@ static int yudi_nvt_probe(struct spi_device *spi)
 		release_firmware(fw);
 		return -EIO;
 	}
+	ts->fw_buf = devm_kmemdup(&spi->dev, fw->data, fw->size, GFP_KERNEL);
+	if (ts->fw_buf)
+		ts->fw_size = fw->size;
 	release_firmware(fw);
 	nvt_after_boot(ts);
 
@@ -503,6 +568,9 @@ static int yudi_nvt_probe(struct spi_device *spi)
 		return -ENOMEM;
 	ts->input->name = "Xiaomi Pad 6 Max 14 NT36532 Touchscreen";
 	ts->input->id.bustype = BUS_SPI;
+	input_set_capability(ts->input, EV_KEY, BTN_TOUCH);
+	input_set_abs_params(ts->input, ABS_X, 0, YUDI_SCREEN_W - 1, 0, 0);
+	input_set_abs_params(ts->input, ABS_Y, 0, YUDI_SCREEN_H - 1, 0, 0);
 	input_set_abs_params(ts->input, ABS_MT_POSITION_X, 0, YUDI_SCREEN_W - 1, 0, 0);
 	input_set_abs_params(ts->input, ABS_MT_POSITION_Y, 0, YUDI_SCREEN_H - 1, 0, 0);
 	ret = input_mt_init_slots(ts->input, NVT_MAX_FINGERS, INPUT_MT_DIRECT);
@@ -522,11 +590,11 @@ static int yudi_nvt_probe(struct spi_device *spi)
 		if (!ret)
 			ts->irq_enabled = true;
 	}
-	if (!ts->irq_enabled)
-		schedule_delayed_work(&ts->poll_work, msecs_to_jiffies(16));
+	/* Always run 10 ms (~100 Hz) polling in addition to IRQ (matches verified macOS touch-poll=1) */
+	schedule_delayed_work(&ts->poll_work, msecs_to_jiffies(10));
 
-	dev_info(&spi->dev, "NT36532 ready (%ux%u, irq=%d)\n",
-		 YUDI_SCREEN_W, YUDI_SCREEN_H, ts->irq_enabled ? spi->irq : 0);
+	dev_info(&spi->dev, "NT36532 ready (%ux%u, irq=%d, poll=10ms, rot=%u)\n",
+		 YUDI_SCREEN_W, YUDI_SCREEN_H, ts->irq_enabled ? spi->irq : 0, rot);
 	return 0;
 }
 
