@@ -1,0 +1,268 @@
+name: yudi Self-Hosted M1 Pro Face ID (RecognizeMe-yudi) Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit of a414339491-source/RecognizeMe-yudi
+        type: string
+        default: feat/yudi-camera-native-ui
+      run_tests:
+        description: Run CoreSecurity, PlatformCompat, AntiSpoof, and Localization verification suites
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yudi-selfhosted-faceid
+  cancel-in-progress: false
+
+jobs:
+  build-faceid-selfhosted:
+    runs-on: self-hosted
+    timeout-minutes: 45
+    env:
+      LC_ALL: C
+      LANG: C
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - name: Configure proxy, Xcode 27, and persistent workspace
+        run: |
+          set -euo pipefail
+          WS="${HOME}/yudi-faceid-ws"
+          mkdir -p "$WS"
+          echo "WS_ROOT=$WS" >> "$GITHUB_ENV"
+
+          # Auto-detect macOS desktop proxy via scutil --proxy (matches build-yudi-selfhosted.yml)
+          PROXY_INFO=$(python3 - <<'PY'
+          import re, subprocess
+          out = subprocess.check_output(["scutil", "--proxy"], text=True)
+          kv = dict(re.findall(r"^\s*(\w+)\s*:\s*(.+?)\s*$", out, re.M))
+          http_url = f"http://{kv['HTTPProxy']}:{kv['HTTPPort']}" if kv.get("HTTPEnable") == "1" and kv.get("HTTPProxy") and kv.get("HTTPPort") else ""
+          https_url = f"http://{kv['HTTPSProxy']}:{kv['HTTPSPort']}" if kv.get("HTTPSEnable") == "1" and kv.get("HTTPSProxy") and kv.get("HTTPSPort") else ""
+          socks_url = f"socks5h://{kv['SOCKSProxy']}:{kv['SOCKSPort']}" if kv.get("SOCKSEnable") == "1" and kv.get("SOCKSProxy") and kv.get("SOCKSPort") else ""
+          chosen = https_url or http_url or socks_url
+          print(f"HTTP={http_url or chosen}")
+          print(f"HTTPS={https_url or chosen}")
+          print(f"ALL={socks_url or chosen}")
+          PY
+          )
+          HTTP_P=$(echo "$PROXY_INFO" | awk -F= '/^HTTP=/{print $2}')
+          HTTPS_P=$(echo "$PROXY_INFO" | awk -F= '/^HTTPS=/{print $2}')
+          ALL_P=$(echo "$PROXY_INFO" | awk -F= '/^ALL=/{print $2}')
+          if [ -n "$HTTPS_P" ] && curl -sf --max-time 8 -x "$HTTPS_P" https://api.github.com/zen >/dev/null 2>&1; then
+            echo "Proxy verified working: $HTTPS_P"
+            echo "http_proxy=$HTTP_P" >> "$GITHUB_ENV"
+            echo "https_proxy=$HTTPS_P" >> "$GITHUB_ENV"
+            echo "HTTP_PROXY=$HTTP_P" >> "$GITHUB_ENV"
+            echo "HTTPS_PROXY=$HTTPS_P" >> "$GITHUB_ENV"
+            if [ -n "$ALL_P" ]; then
+              echo "all_proxy=$ALL_P" >> "$GITHUB_ENV"
+              echo "ALL_PROXY=$ALL_P" >> "$GITHUB_ENV"
+            fi
+          fi
+
+          sw_vers
+          xcodebuild -version
+          xcrun swiftc --version
+
+      - name: Checkout a414339491-source/RecognizeMe-yudi (with AntiSpoofLiveness submodule)
+        run: |
+          set -euo pipefail
+          SRC="$WS_ROOT/RecognizeMe-yudi"
+          REF="${{ inputs.ref || 'feat/yudi-camera-native-ui' }}"
+          if [ ! -d "$SRC/.git" ]; then
+            rm -rf "$SRC"
+            GIT_LFS_SKIP_SMUDGE=1 git clone --branch "$REF" https://github.com/a414339491-source/RecognizeMe-yudi.git "$SRC"
+          else
+            cd "$SRC"
+            git fetch origin "$REF"
+            GIT_LFS_SKIP_SMUDGE=1 git checkout -f -B "$REF" "origin/$REF"
+            git reset --hard "origin/$REF"
+            git clean -fdx -e Resources/Models/FacePrintArcFace.mlmodelc -e Models/AntiSpoofLiveness
+          fi
+          cd "$SRC"
+          git rev-parse HEAD
+          GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --recursive
+
+      - name: Fetch & SHA-256 verify FacePrintArcFace & AntiSpoofLiveness CoreML weights
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT/RecognizeMe-yudi"
+          python3 - <<'PY'
+          import hashlib, json, pathlib, urllib.request
+
+          root = pathlib.Path(".")
+
+          def fetch_lfs_pointers(scan_dir: pathlib.Path, lfs_batch_url: str) -> None:
+              ptrs = []
+              for p in sorted(scan_dir.rglob("*")):
+                  if not p.is_file() or p.stat().st_size > 512:
+                      continue
+                  head = p.read_bytes()[:64]
+                  if head.startswith(b"version https://git-lfs.github.com/spec/v1"):
+                      txt = p.read_text(encoding="utf-8")
+                      oid = [l.split("sha256:", 1)[1].strip() for l in txt.splitlines() if l.startswith("oid sha256:")][0]
+                      sz = int([l.split()[1].strip() for l in txt.splitlines() if l.startswith("size ")][0])
+                      ptrs.append((p, oid, sz))
+              if not ptrs:
+                  print(f"All LFS files already materialized under {scan_dir}")
+                  return
+              batch_req = urllib.request.Request(
+                  lfs_batch_url,
+                  data=json.dumps({
+                      "operation": "download",
+                      "transfers": ["basic"],
+                      "objects": [{"oid": oid, "size": sz} for _, oid, sz in ptrs],
+                  }).encode("utf-8"),
+                  headers={
+                      "Accept": "application/vnd.git-lfs+json",
+                      "Content-Type": "application/vnd.git-lfs+json",
+                  },
+                  method="POST",
+              )
+              with urllib.request.urlopen(batch_req, timeout=30) as resp:
+                  batch = json.loads(resp.read())
+              by_oid = {o["oid"]: o for o in batch["objects"]}
+              for path, oid, exp_size in ptrs:
+                  meta = by_oid[oid]
+                  assert "actions" in meta and "download" in meta["actions"], f"LFS download missing for {path}: {meta}"
+                  dl = meta["actions"]["download"]
+                  dl_req = urllib.request.Request(dl["href"], headers=dl.get("header", {}))
+                  h = hashlib.sha256()
+                  total = 0
+                  tmp = path.with_suffix(path.suffix + ".tmp")
+                  with urllib.request.urlopen(dl_req, timeout=300) as r, tmp.open("wb") as out:
+                      while True:
+                          chunk = r.read(1 << 20)
+                          if not chunk:
+                              break
+                          out.write(chunk)
+                          h.update(chunk)
+                          total += len(chunk)
+                  actual_sha = h.hexdigest().lower()
+                  assert total == exp_size, f"{path}: size mismatch {total} != {exp_size}"
+                  assert actual_sha == oid.lower(), f"{path}: sha256 mismatch {actual_sha} != {oid}"
+                  tmp.replace(path)
+                  print(f"VERIFIED LFS: {path} ({total} B, sha256={actual_sha[:16]}...)")
+
+          fetch_lfs_pointers(
+              root / "Resources" / "Models",
+              "https://github.com/RyoShiori/RecognizeMe.git/info/lfs/objects/batch",
+          )
+          fetch_lfs_pointers(
+              root / "Models" / "AntiSpoofLiveness",
+              "https://huggingface.co/RyouDYFZ/RecognizeMe-AntiSpoofLiveness.git/info/lfs/objects/batch",
+          )
+          PY
+          bash Packaging/verify_antispoof_model.sh
+
+      - name: Verify Localization, CoreSecurity (incl. YudiCameraTrust), PlatformCompat & AntiSpoof
+        if: ${{ inputs.run_tests != false }}
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT/RecognizeMe-yudi"
+          python3 Tools/verify_localization.py
+          bash Tools/CoreSecurityVerification/run_verify_core_security.sh
+          bash Tools/PlatformCompatibilityVerification/run_verify_platform_compat.sh
+          bash Tools/AntiSpoofVerification/run_verify_antispoof.sh
+
+      - name: Regenerate clean-room Face ID icons (YudiFaceID.icns + appiconset)
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT/RecognizeMe-yudi"
+          python3 Packaging/generate_yudi_faceid_icon.py
+          test -f RecognizeMeSettings/Icons/YudiFaceID.icns
+          test -f RecognizeMe/Assets.xcassets/RecognizeMe.appiconset/Contents.json
+
+      - name: Build RecognizeMe.app & RecognizeMe.prefPane (Release, arm64)
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT/RecognizeMe-yudi"
+          DD="$WS_ROOT/DerivedData"
+          rm -rf "$DD"
+          xcodebuild \
+            -project RecognizeMe.xcodeproj \
+            -scheme RecognizeMe \
+            -configuration Release \
+            -arch arm64 \
+            -derivedDataPath "$DD" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            ENABLE_ENHANCED_SECURITY=NO \
+            DEVELOPMENT_TEAM="" \
+            build
+          xcodebuild \
+            -project RecognizeMe.xcodeproj \
+            -scheme RecognizeMeSettings \
+            -configuration Release \
+            -arch arm64 \
+            -derivedDataPath "$DD" \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            ENABLE_ENHANCED_SECURITY=NO \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Sign bundles (zero hardened-process) & gate-audit arm64 + CoreML models
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT/RecognizeMe-yudi"
+          PRODUCTS="$WS_ROOT/DerivedData/Build/Products/Release"
+          STAGE="$RUNNER_TEMP/yudi-faceid-artifacts"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+
+          ditto "$PRODUCTS/RecognizeMe.app" "$STAGE/RecognizeMe.app"
+          ditto "$PRODUCTS/RecognizeMe.prefPane" "$STAGE/RecognizeMe.prefPane"
+
+          codesign --force --deep --sign "-" \
+            --entitlements RecognizeMe/RecognizeMe.entitlements \
+            "$STAGE/RecognizeMe.app"
+          codesign --force --deep --sign "-" \
+            "$STAGE/RecognizeMe.prefPane"
+
+          for BUNDLE in "$STAGE/RecognizeMe.app" "$STAGE/RecognizeMe.prefPane"; do
+            if codesign -d --entitlements - "$BUNDLE" 2>&1 | grep -q "hardened-process"; then
+              echo "::error::Forbidden hardened-process entitlement detected in $BUNDLE!"
+              exit 1
+            fi
+          done
+
+          file "$STAGE/RecognizeMe.app/Contents/MacOS/RecognizeMe" | grep -q "arm64"
+          file "$STAGE/RecognizeMe.prefPane/Contents/MacOS/RecognizeMe" | grep -q "arm64"
+
+          WEIGHT_PATH="$(find "$STAGE/RecognizeMe.app/Contents/Resources" -path '*FacePrintArcFace.mlmodelc/weights/weight.bin' | head -n 1)"
+          test -n "$WEIGHT_PATH"
+          WEIGHT_SIZE="$(stat -f%z "$WEIGHT_PATH")"
+          echo "Bundled FacePrintArcFace weight.bin: $WEIGHT_SIZE B"
+          test "$WEIGHT_SIZE" -eq 87197248
+
+          ANTISPOOF_DIR="$(find "$STAGE/RecognizeMe.app/Contents/Resources" -name 'AntiSpoofLiveness.mlmodelc' -type d | head -n 1)"
+          test -n "$ANTISPOOF_DIR"
+          echo "Bundled AntiSpoofLiveness.mlmodelc: $ANTISPOOF_DIR"
+
+          test -f "$STAGE/RecognizeMe.prefPane/Contents/Resources/YudiFaceID.icns"
+
+          COPYFILE_DISABLE=1 tar -czf "$STAGE/yudi-faceid-arm64.tar.gz" \
+            -C "$STAGE" RecognizeMe.app RecognizeMe.prefPane
+          (
+            cd "$STAGE"
+            shasum -a 256 yudi-faceid-arm64.tar.gz > SHA256SUMS
+            cat SHA256SUMS
+            ls -lh yudi-faceid-arm64.tar.gz
+          )
+
+      - name: Upload yudi-faceid-arm64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yudi-faceid-arm64
+          path: |
+            ${{ runner.temp }}/yudi-faceid-artifacts/yudi-faceid-arm64.tar.gz
+            ${{ runner.temp }}/yudi-faceid-artifacts/SHA256SUMS
+          retention-days: 30
+          if-no-files-found: error
