@@ -28,134 +28,154 @@ jobs:
       LANG: C
       DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
     steps:
-      - name: Configure proxy, Xcode 27, and persistent workspace
+      - name: Configure mirrors, Xcode 27.2, and persistent workspace
         run: |
           set -euo pipefail
           WS="${HOME}/yudi-faceid-ws"
           mkdir -p "$WS"
           echo "WS_ROOT=$WS" >> "$GITHUB_ENV"
 
-          # Auto-detect macOS desktop proxy via scutil --proxy (matches build-yudi-selfhosted.yml)
-          PROXY_INFO=$(python3 - <<'PY'
-          import re, subprocess
-          out = subprocess.check_output(["scutil", "--proxy"], text=True)
-          kv = dict(re.findall(r"^\s*(\w+)\s*:\s*(.+?)\s*$", out, re.M))
-          http_url = f"http://{kv['HTTPProxy']}:{kv['HTTPPort']}" if kv.get("HTTPEnable") == "1" and kv.get("HTTPProxy") and kv.get("HTTPPort") else ""
-          https_url = f"http://{kv['HTTPSProxy']}:{kv['HTTPSPort']}" if kv.get("HTTPSEnable") == "1" and kv.get("HTTPSProxy") and kv.get("HTTPSPort") else ""
-          socks_url = f"socks5h://{kv['SOCKSProxy']}:{kv['SOCKSPort']}" if kv.get("SOCKSEnable") == "1" and kv.get("SOCKSProxy") and kv.get("SOCKSPort") else ""
-          chosen = https_url or http_url or socks_url
-          print(f"HTTP={http_url or chosen}")
-          print(f"HTTPS={https_url or chosen}")
-          print(f"ALL={socks_url or chosen}")
-          PY
-          )
-          HTTP_P=$(echo "$PROXY_INFO" | awk -F= '/^HTTP=/{print $2}')
-          HTTPS_P=$(echo "$PROXY_INFO" | awk -F= '/^HTTPS=/{print $2}')
-          ALL_P=$(echo "$PROXY_INFO" | awk -F= '/^ALL=/{print $2}')
-          if [ -n "$HTTPS_P" ] && curl -sf --max-time 8 -x "$HTTPS_P" https://api.github.com/zen >/dev/null 2>&1; then
-            echo "Proxy verified working: $HTTPS_P"
-            echo "http_proxy=$HTTP_P" >> "$GITHUB_ENV"
-            echo "https_proxy=$HTTPS_P" >> "$GITHUB_ENV"
-            echo "HTTP_PROXY=$HTTP_P" >> "$GITHUB_ENV"
-            echo "HTTPS_PROXY=$HTTPS_P" >> "$GITHUB_ENV"
-            if [ -n "$ALL_P" ]; then
-              echo "all_proxy=$ALL_P" >> "$GITHUB_ENV"
-              echo "ALL_PROXY=$ALL_P" >> "$GITHUB_ENV"
+          # Reset any stale global git insteadOf entries left by earlier runs
+          for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
+            git config --global --unset-all "$k" 2>/dev/null || true
+          done
+          git config --global http.version HTTP/1.1
+          git config --global http.postBuffer 524288000
+          git config --global http.lowSpeedLimit 10000
+          git config --global http.lowSpeedTime 45
+
+          # Probe fast GitHub mirror for git clone & Xcode SPM (Sparkle)
+          FOUND_GIT_PREFIX=""
+          for gp in \
+            "https://kkgithub.com/" \
+            "https://ghfast.top/https://github.com/" \
+            "https://gh-proxy.org/https://github.com/" \
+            "https://bgithub.xyz/" \
+            "https://github.com/"; do
+            echo "Probing git mirror: $gp"
+            if GIT_TERMINAL_PROMPT=0 curl -sf --connect-timeout 6 --max-time 12 "${gp}a414339491-source/RecognizeMe-yudi.git/info/refs?service=git-upload-pack" >/dev/null 2>&1; then
+              FOUND_GIT_PREFIX="$gp"
+              echo "Verified working git prefix: $FOUND_GIT_PREFIX"
+              break
+            fi
+          done
+          if [ -n "$FOUND_GIT_PREFIX" ] && [ "$FOUND_GIT_PREFIX" != "https://github.com/" ]; then
+            git config --global "url.${FOUND_GIT_PREFIX}.insteadOf" "https://github.com/"
+          fi
+          echo "GIT_MIRROR_PREFIX=${FOUND_GIT_PREFIX:-https://github.com/}" >> "$GITHUB_ENV"
+
+          # Probe fast HuggingFace endpoint (direct vs hf-mirror.com)
+          HF_BASE="https://huggingface.co"
+          if ! curl -sf --connect-timeout 5 --max-time 10 "https://huggingface.co/api/models/RyouDYFZ/RecognizeMe-AntiSpoofLiveness" >/dev/null 2>&1; then
+            if curl -sf --connect-timeout 5 --max-time 10 "https://hf-mirror.com/api/models/RyouDYFZ/RecognizeMe-AntiSpoofLiveness" >/dev/null 2>&1; then
+              HF_BASE="https://hf-mirror.com"
+              git config --global "url.https://hf-mirror.com/.insteadOf" "https://huggingface.co/"
             fi
           fi
+          echo "Verified HF_BASE: $HF_BASE"
+          echo "HF_BASE=$HF_BASE" >> "$GITHUB_ENV"
 
           sw_vers
           xcodebuild -version
           xcrun swiftc --version
 
-      - name: Checkout a414339491-source/RecognizeMe-yudi (with AntiSpoofLiveness submodule)
+      - name: Checkout a414339491-source/RecognizeMe-yudi (shallow + AntiSpoofLiveness submodule)
         run: |
           set -euo pipefail
           SRC="$WS_ROOT/RecognizeMe-yudi"
           REF="${{ inputs.ref || 'feat/yudi-camera-native-ui' }}"
           if [ ! -d "$SRC/.git" ]; then
             rm -rf "$SRC"
-            GIT_LFS_SKIP_SMUDGE=1 git clone --branch "$REF" https://github.com/a414339491-source/RecognizeMe-yudi.git "$SRC"
+            GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 --branch "$REF" https://github.com/a414339491-source/RecognizeMe-yudi.git "$SRC"
           else
             cd "$SRC"
-            git fetch origin "$REF"
-            GIT_LFS_SKIP_SMUDGE=1 git checkout -f -B "$REF" "origin/$REF"
-            git reset --hard "origin/$REF"
+            git fetch --depth 1 origin "$REF"
+            GIT_LFS_SKIP_SMUDGE=1 git checkout -f -B "$REF" FETCH_HEAD
+            git reset --hard FETCH_HEAD
             git clean -fdx -e Resources/Models/FacePrintArcFace.mlmodelc -e Models/AntiSpoofLiveness
           fi
           cd "$SRC"
           git rev-parse HEAD
-          GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --recursive
+          GIT_LFS_SKIP_SMUDGE=1 git submodule update --init --depth 1 --recursive
 
       - name: Fetch & SHA-256 verify FacePrintArcFace & AntiSpoofLiveness CoreML weights
         run: |
           set -euo pipefail
           cd "$WS_ROOT/RecognizeMe-yudi"
           python3 - <<'PY'
-          import hashlib, json, pathlib, urllib.request
+          import hashlib, json, os, pathlib, subprocess, urllib.request
 
           root = pathlib.Path(".")
+          hf_base = os.environ.get("HF_BASE", "https://huggingface.co").rstrip("/")
 
-          def fetch_lfs_pointers(scan_dir: pathlib.Path, lfs_batch_url: str) -> None:
-              ptrs = []
-              for p in sorted(scan_dir.rglob("*")):
-                  if not p.is_file() or p.stat().st_size > 512:
-                      continue
-                  head = p.read_bytes()[:64]
-                  if head.startswith(b"version https://git-lfs.github.com/spec/v1"):
-                      txt = p.read_text(encoding="utf-8")
-                      oid = [l.split("sha256:", 1)[1].strip() for l in txt.splitlines() if l.startswith("oid sha256:")][0]
-                      sz = int([l.split()[1].strip() for l in txt.splitlines() if l.startswith("size ")][0])
-                      ptrs.append((p, oid, sz))
-              if not ptrs:
-                  print(f"All LFS files already materialized under {scan_dir}")
-                  return
-              batch_req = urllib.request.Request(
-                  lfs_batch_url,
-                  data=json.dumps({
-                      "operation": "download",
-                      "transfers": ["basic"],
-                      "objects": [{"oid": oid, "size": sz} for _, oid, sz in ptrs],
-                  }).encode("utf-8"),
-                  headers={
-                      "Accept": "application/vnd.git-lfs+json",
-                      "Content-Type": "application/vnd.git-lfs+json",
-                  },
-                  method="POST",
-              )
-              with urllib.request.urlopen(batch_req, timeout=30) as resp:
-                  batch = json.loads(resp.read())
-              by_oid = {o["oid"]: o for o in batch["objects"]}
-              for path, oid, exp_size in ptrs:
-                  meta = by_oid[oid]
-                  assert "actions" in meta and "download" in meta["actions"], f"LFS download missing for {path}: {meta}"
-                  dl = meta["actions"]["download"]
-                  dl_req = urllib.request.Request(dl["href"], headers=dl.get("header", {}))
-                  h = hashlib.sha256()
-                  total = 0
-                  tmp = path.with_suffix(path.suffix + ".tmp")
-                  with urllib.request.urlopen(dl_req, timeout=300) as r, tmp.open("wb") as out:
-                      while True:
-                          chunk = r.read(1 << 20)
-                          if not chunk:
-                              break
-                          out.write(chunk)
-                          h.update(chunk)
-                          total += len(chunk)
-                  actual_sha = h.hexdigest().lower()
-                  assert total == exp_size, f"{path}: size mismatch {total} != {exp_size}"
-                  assert actual_sha == oid.lower(), f"{path}: sha256 mismatch {actual_sha} != {oid}"
-                  tmp.replace(path)
-                  print(f"VERIFIED LFS: {path} ({total} B, sha256={actual_sha[:16]}...)")
+          def verify_file(path: pathlib.Path, exp_size: int, exp_sha: str) -> bool:
+              if not path.is_file() or path.stat().st_size != exp_size:
+                  return False
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              return h.hexdigest().lower() == exp_sha.lower()
 
-          fetch_lfs_pointers(
-              root / "Resources" / "Models",
-              "https://github.com/RyoShiori/RecognizeMe.git/info/lfs/objects/batch",
-          )
-          fetch_lfs_pointers(
-              root / "Models" / "AntiSpoofLiveness",
-              "https://huggingface.co/RyouDYFZ/RecognizeMe-AntiSpoofLiveness.git/info/lfs/objects/batch",
-          )
+          def download_with_failover(path: pathlib.Path, urls: list[str], exp_size: int, exp_sha: str) -> None:
+              tmp = path.with_suffix(path.suffix + ".tmp")
+              last_err = None
+              for u in urls:
+                  print(f"  GET {u} -> {path}", flush=True)
+                  try:
+                      subprocess.run(
+                          ["curl", "-fL", "--connect-timeout", "12", "--speed-time", "30", "--speed-limit", "15000", u, "-o", str(tmp)],
+                          check=True,
+                      )
+                      if verify_file(tmp, exp_size, exp_sha):
+                          tmp.replace(path)
+                          print(f"  VERIFIED: {path} ({exp_size} B, sha256={exp_sha[:16]}...)", flush=True)
+                          return
+                      last_err = f"checksum/size mismatch from {u}"
+                  except Exception as exc:
+                      last_err = str(exc)
+                  tmp.unlink(missing_ok=True)
+              raise RuntimeError(f"Failed to download verified {path}: {last_err}")
+
+          # 1. Materialize all FacePrintArcFace LFS pointer files from upstream RyoShiori/RecognizeMe
+          for p in sorted((root / "Resources" / "Models").rglob("*.bin")):
+              if p.stat().st_size > 512:
+                  continue
+              txt = p.read_text(encoding="utf-8", errors="ignore")
+              if not txt.startswith("version https://git-lfs.github.com/spec/v1"):
+                  continue
+              oid = [l.split("sha256:", 1)[1].strip() for l in txt.splitlines() if l.startswith("oid sha256:")][0]
+              sz = int([l.split()[1].strip() for l in txt.splitlines() if l.startswith("size ")][0])
+              rel = p.relative_to(root).as_posix()
+              media_url = f"https://media.githubusercontent.com/media/RyoShiori/RecognizeMe/main/{rel}"
+              raw_url = f"https://github.com/RyoShiori/RecognizeMe/raw/main/{rel}"
+              urls = [
+                  f"https://ghfast.top/{media_url}",
+                  f"https://gh-proxy.org/{media_url}",
+                  f"https://ghfast.top/{raw_url}",
+                  f"https://gh-proxy.org/{raw_url}",
+                  media_url,
+              ]
+              download_with_failover(p, urls, sz, oid)
+
+          # 2. Materialize all AntiSpoofLiveness LFS pointer files from HuggingFace / hf-mirror
+          sub = root / "Models" / "AntiSpoofLiveness"
+          for p in sorted(sub.rglob("*")):
+              if not p.is_file() or p.stat().st_size > 512:
+                  continue
+              head = p.read_bytes()[:64]
+              if not head.startswith(b"version https://git-lfs.github.com/spec/v1"):
+                  continue
+              txt = p.read_text(encoding="utf-8")
+              oid = [l.split("sha256:", 1)[1].strip() for l in txt.splitlines() if l.startswith("oid sha256:")][0]
+              sz = int([l.split()[1].strip() for l in txt.splitlines() if l.startswith("size ")][0])
+              rel = p.relative_to(sub).as_posix()
+              urls = [
+                  f"{hf_base}/RyouDYFZ/RecognizeMe-AntiSpoofLiveness/resolve/main/{rel}",
+                  f"https://hf-mirror.com/RyouDYFZ/RecognizeMe-AntiSpoofLiveness/resolve/main/{rel}",
+                  f"https://huggingface.co/RyouDYFZ/RecognizeMe-AntiSpoofLiveness/resolve/main/{rel}",
+              ]
+              download_with_failover(p, urls, sz, oid)
           PY
           bash Packaging/verify_antispoof_model.sh
 
