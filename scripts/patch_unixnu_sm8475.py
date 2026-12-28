@@ -207,6 +207,25 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
             hwinit.write_text(ntxt, encoding="utf-8")
             print(f"Patched {hwinit}")
 
+    # Stage 149 (SM8475 / Adreno 730v3 mosaic root cause):
+    # Qualcomm KGSL `adreno_gen7.c` `gen7_0_0_pwrup_reglist[]` includes GEN7_SP_NC_MODE_CNTL
+    # (0x0000ae02) in the preemption/context-reset static power-up list on gen7_0_x (A730),
+    # whereas A740 (`gen7_2_0`, `NativeAdrenoA740PwrupRegs`) omits it. Without 0x0000ae02 in
+    # the pwrup list, `a730_sqe.fw` resets SP_NC_MODE_CNTL back to silicon default HBB=14 on
+    # the very first context switch while RB/TPL1 keep HBB=16 — causing 128x16/256x16/512x16
+    # bank-swizzle checkerboard mosaic on every CS/FS `stib` write to TILE6_3/UBWC textures
+    # with pitch divisible by 1024 B.
+    for pwrup_h in unixnu.rglob("NativeAdrenoPwrupRegs.h"):
+        ptxt = pwrup_h.read_text(encoding="utf-8")
+        if "0x0000ae02" not in ptxt:
+            anchor = "    0x00008e08,\n"
+            assert anchor in ptxt, f"{pwrup_h} missing 0x00008e08 anchor"
+            pwrup_h.write_text(
+                ptxt.replace(anchor, "    0x00008e08,\n    0x0000ae02,\n", 1),
+                encoding="utf-8",
+            )
+            print(f"Patched {pwrup_h} (+0x0000ae02 SP_NC_MODE_CNTL for Adreno 730 gen7_0_0)")
+
     gmu_files = list(unixnu.rglob("ShengGmu.c"))
     assert gmu_files, f"ShengGmu.c not found under {unixnu}"
     for gmu_c in gmu_files:

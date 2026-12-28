@@ -1018,6 +1018,29 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("00000a00000006400000000900a00000", v15_py)
         self.assertIn("00000800000005000000000900a00000", v15_py)
 
+    def test_stage149_a730_mosaic_fixes_pwrup_simd32_and_magic_regs(self) -> None:
+        patcher = (REPO / "scripts/patch_unixnu_sm8475.py").read_text(encoding="utf-8")
+        self.assertIn("NativeAdrenoPwrupRegs.h", patcher)
+        self.assertIn("0x0000ae02", patcher)
+
+        stg = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
+        self.assertIn("SHENG_A740_PWRUP_REG_COUNT 17u", stg)
+        self.assertIn("0x0000ae02u,              /* SP_NC_MODE_CNTL", stg)
+        self.assertIn("rb=0x%x tp=0x%x sp=0x%x uche=0x%x rbbm=0x%x", stg)
+
+        wf = (REPO / ".github/workflows/build-yudi-selfhosted.yml").read_text(encoding="utf-8")
+        self.assertIn("stage149_sp_nc", wf)
+
+        nm = (REPO / "scripts/apply_yudi_nativemetal_a730_patches.py").read_text(encoding="utf-8")
+        self.assertIn("cs_simd32_", nm)
+        self.assertIn("simd32_masked", nm)
+        self.assertIn("simd32_ballot", nm)
+        self.assertIn("+a730simd32", nm)
+        self.assertIn("const bool inv_uche = a730_inv_uche;", nm)
+        self.assertIn("0x00402400u", nm)
+        self.assertIn("0x21fc7f00u", nm)
+        self.assertIn("0x03200000u", nm)
+
 
 if __name__ == "__main__":
     unittest.main()

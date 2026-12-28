@@ -339,7 +339,6 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "      gDeviceInfo.highest_bank_bit = yHbb;\n"
         "      gDeviceInfo.chip_id = yChip;\n"
         "      const uint32_t hbbLo = (yHbb - 13u) & 3u, hbbHi = ((yHbb - 13u) >> 2) & 1u;\n"
-        "      IOLog(\"[YUDI-GPU-CFG] chip=0x%x hbb=%u lo=%u hi=%u\\n\", yChip, yHbb, hbbLo, hbbHi);\n"
         "      gpuWr(A740_RB_NC_MODE_CNTL, (1u << 11) | (hbbHi << 10) | (1u << 4) | (hbbLo << 1));\n"
         "      gpuWr(A740_TPL1_NC_MODE_CNTL, (hbbHi << 4) | (hbbLo << 1));\n"
         "      gpuWr(A740_SP_NC_MODE_CNTL, (hbbHi << 10) | (2u << 4) | (hbbLo << 1));\n"
@@ -349,7 +348,10 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "      }\n"
         "      gpuWr(A740_CP_APERTURE_CNTL_HOST, 0);\n"
         "      gpuWr(A740_UCHE_MODE_CNTL, hbbLo << 21);\n"
-        "      gpuWr(A740_RBBM_NC_MODE_CNTL, 1); }",
+        "      gpuWr(A740_RBBM_NC_MODE_CNTL, 1);\n"
+        "      IOLog(\"[YUDI-GPU-CFG] chip=0x%x hbb=%u rb=0x%x tp=0x%x sp=0x%x uche=0x%x rbbm=0x%x\\n\",\n"
+        "            yChip, yHbb, gpuRd(A740_RB_NC_MODE_CNTL), gpuRd(A740_TPL1_NC_MODE_CNTL),\n"
+        "            gpuRd(A740_SP_NC_MODE_CNTL), gpuRd(A740_UCHE_MODE_CNTL), gpuRd(A740_RBBM_NC_MODE_CNTL)); }",
     ),
     (
         "bool physRead64(uint64_t pa, uint64_t *out) {\n"
@@ -1078,6 +1080,32 @@ def patch_gpu_sources(yudi_dev: Path, unixnu_dir: Path | None = None) -> None:
     dcvs_h = yudi_dev / "package" / "GpuDcvsPolicy.h"
     if dcvs_h.is_file():
         apply_replacements(dcvs_h, GPU_DCVS_POLICY_REPLS, "GpuDcvsPolicy.h")
+    # Stage 149: Adreno 730 (gen7_0_0) requires SP_NC_MODE_CNTL (0x0000ae02) in the
+    # preemption/context-reset pwrup list (`gen7_0_0_pwrup_reglist[]`), not IFPC-only.
+    ifpc_h = yudi_dev / "package" / "GpuIfpc.h"
+    if ifpc_h.is_file():
+        apply_replacements(
+            ifpc_h,
+            [
+                (
+                    "#define SHENG_A740_IFPC_REG_COUNT 58u\n"
+                    "#define SHENG_A740_PWRUP_REG_COUNT 16u",
+                    "#define SHENG_A740_IFPC_REG_COUNT 57u\n"
+                    "#define SHENG_A740_PWRUP_REG_COUNT 17u",
+                ),
+                (
+                    "    0x0000b604u, /* TPL1_NC_MODE_CNTL */\n"
+                    "    0x0000ae02u, /* SP_NC_MODE_CNTL */\n",
+                    "    0x0000b604u, /* TPL1_NC_MODE_CNTL */\n",
+                ),
+                (
+                    "    0x00008e08u,              /* RB_NC_MODE_CNTL */\n",
+                    "    0x00008e08u,              /* RB_NC_MODE_CNTL */\n"
+                    "    0x0000ae02u,              /* SP_NC_MODE_CNTL (gen7_0_0 A730 preemption restore) */\n",
+                ),
+            ],
+            "GpuIfpc.h",
+        )
     therm_pol_h = yudi_dev / "package" / "ThermalPolicy.h"
     if therm_pol_h.is_file():
         apply_replacements(therm_pol_h, THERMAL_POLICY_REPLS, "ThermalPolicy.h")
