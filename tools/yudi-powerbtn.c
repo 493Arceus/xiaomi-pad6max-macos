@@ -82,6 +82,48 @@ static void trigger_display_sleep(void) {
     }
 }
 
+/* Folded from legacy com.yudi.virtualkeyboard.plist (eliminates redundant "sh" Login Item):
+ * if Accessibility Virtual Keyboard is enabled, ensure AssistiveControl is running at login. */
+static void maybe_start_virtual_keyboard(void) {
+    CFTypeRef pref = CFPreferencesCopyAppValue(
+        CFSTR("virtualKeyboardOnOff"), CFSTR("com.apple.universalaccess"));
+    if (!pref) return;
+    int enabled = 0;
+    if (CFGetTypeID(pref) == CFBooleanGetTypeID()) {
+        enabled = CFBooleanGetValue((CFBooleanRef)pref) ? 1 : 0;
+    } else if (CFGetTypeID(pref) == CFNumberGetTypeID()) {
+        int val = 0;
+        if (CFNumberGetValue((CFNumberRef)pref, kCFNumberIntType, &val)) {
+            enabled = (val == 1);
+        }
+    }
+    CFRelease(pref);
+    if (!enabled) return;
+
+    char target[64];
+    snprintf(target, sizeof(target), "gui/%u/com.apple.AssistiveControl", (unsigned)getuid());
+    char *kargv[] = {"/bin/launchctl", "kickstart", "-k", target, NULL};
+    pid_t pid = 0;
+    int ok = 0;
+    if (posix_spawn(&pid, "/bin/launchctl", NULL, NULL, kargv, environ) == 0 && pid > 0) {
+        int status = 0;
+        if (waitpid(pid, &status, 0) > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            ok = 1;
+        }
+    }
+    if (!ok) {
+        char *oargv[] = {
+            "/usr/bin/open", "-g", "-a",
+            "/System/Library/Input Methods/Assistive Control.app", NULL
+        };
+        pid_t opid = 0;
+        if (posix_spawn(&opid, "/usr/bin/open", NULL, NULL, oargv, environ) == 0 && opid > 0) {
+            int status = 0;
+            (void)waitpid(opid, &status, 0);
+        }
+    }
+}
+
 static void on_platform_interest(void *refcon, io_service_t service,
                                  natural_t message_type, void *message_arg) {
     (void)refcon;
@@ -152,6 +194,13 @@ int main(void) {
         });
         dispatch_resume(int_src);
     }
+
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+        dispatch_get_main_queue(),
+        ^{
+            maybe_start_virtual_keyboard();
+        });
 
     CFRunLoopRun();
 

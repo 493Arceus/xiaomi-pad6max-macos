@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Assemble the Xiaomi Pad 6 Max 14 (yudi) 16K NativeMetal v15 + 5-tier Retina HiDPI + Display P3 addon.
+"""Assemble the Xiaomi Pad 6 Max 14 (yudi) 16K NativeMetal v15/v16 + 5-tier Retina HiDPI addon.
 
-Layers on top of CI-built `desktop-addon.bin` (NativeMetal v15 @ 5b45554 + A730 2 MiB GMEM UI blend):
+Layers on top of CI-built `desktop-addon.bin` (NativeMetal + A730 2 MiB GMEM UI blend):
   - Preserves all non-overlapping yudi runtime extras from the base bt-lean addon
-    (WCN6855 Bluetooth stack/firmware, Hexagon v69 CDSP NPU CLI/dylib, spotlight-off plist)
+    (WCN6855 Bluetooth stack/firmware, Hexagon v69 CDSP NPU CLI/dylib)
   - Installs Apple DisplayProductID-a00e-derived 5-tier 2.0x Retina HiDPI @ 120 Hz override at
     Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e
     (1024x640, 1280x800, 1440x900 [Default], 1680x1050, 1920x1200 — all 2x HiDPI @ 120 Hz)
-  - Installs one-shot root LaunchDaemon Library/LaunchDaemons/org.unixnu.yudi-display-p3.plist
-    to upgrade legacy pre-P3 sRGB display ICC profiles to Apple Display P3.icc
+  - Strips legacy clutter LaunchDaemons/LaunchAgents (org.unixnu.ShaderCache.register,
+    org.unixnu.spotlight-off, org.unixnu.yudi-display-p3) so macOS Login Items stays spotless
+    (Display P3 one-time ICC upgrade is consolidated into /var/ngpu/bin/yudi-init)
 """
 from __future__ import annotations
 
@@ -101,40 +102,21 @@ def build_hidpi_override_xml() -> bytes:
     )
 
 
-def build_display_p3_daemon_plist() -> bytes:
-    script = (
-        'P3="/System/Library/ColorSync/Profiles/Display P3.icc"\n'
-        '[ -f "$P3" ] || exit 0\n'
-        'for attempt in 1 2 3 4 5; do\n'
-        '  FOUND=0\n'
-        '  for f in /Library/ColorSync/Profiles/Displays/*.icc; do\n'
-        '    [ -f "$f" ] || continue\n'
-        '    FOUND=1\n'
-        '    if ! /usr/bin/grep -qa "D.i.s.p.l.a.y. .P.3" "$f" 2>/dev/null; then\n'
-        '      /bin/cp -n "$f" "${f}.srgb.bak" 2>/dev/null || true\n'
-        '      /bin/cp -f "$P3" "$f" 2>/dev/null || true\n'
-        '      /bin/chmod 0644 "$f" 2>/dev/null || true\n'
-        '    fi\n'
-        '  done\n'
-        '  [ "$FOUND" -eq 1 ] && break\n'
-        '  /bin/sleep 2\n'
-        'done\n'
-        'exit 0\n'
-    )
-    return plistlib.dumps(
-        {
-            "Label": "org.unixnu.yudi-display-p3",
-            "ProgramArguments": ["/bin/sh", "-c", script],
-            "RunAtLoad": True,
-        },
-        fmt=plistlib.FMT_XML,
-    )
+STRIPPED_LEGACY_PLISTS = {
+    "Library/LaunchAgents/org.unixnu.ShaderCache.register.plist",
+    "Library/LaunchDaemons/org.unixnu.spotlight-off.plist",
+    "Library/LaunchDaemons/org.unixnu.yudi-display-p3.plist",
+}
 
 
 def assemble(base_addon: Path, extras_addon: Path, out_addon: Path) -> dict[str, int]:
-    base_files = read_addon(base_addon)
+    base_files = [e for e in read_addon(base_addon) if e[0] not in STRIPPED_LEGACY_PLISTS]
     base_names = {n for n, _, _ in base_files}
-    extras = [(n, m, b) for (n, m, b) in read_addon(extras_addon) if n not in base_names]
+    extras = [
+        (n, m, b)
+        for (n, m, b) in read_addon(extras_addon)
+        if n not in base_names and n not in STRIPPED_LEGACY_PLISTS
+    ]
 
     new_entries = [
         (
@@ -142,18 +124,18 @@ def assemble(base_addon: Path, extras_addon: Path, out_addon: Path) -> dict[str,
             0o644,
             build_hidpi_override_xml(),
         ),
-        (
-            "Library/LaunchDaemons/org.unixnu.yudi-display-p3.plist",
-            0o644,
-            build_display_p3_daemon_plist(),
-        ),
     ]
     new_names = {n for n, _, _ in new_entries}
-    merged = base_files + [e for e in extras if e[0] not in new_names] + new_entries
+    merged = (
+        [e for e in base_files if e[0] not in new_names]
+        + [e for e in extras if e[0] not in new_names]
+        + new_entries
+    )
     write_addon(out_addon, merged)
     return {
         "base_entries": len(base_files),
         "preserved_extras": len(extras),
+        "stripped_legacy_plists": len(STRIPPED_LEGACY_PLISTS),
         "total_entries": len(merged),
         "output_bytes": out_addon.stat().st_size,
     }

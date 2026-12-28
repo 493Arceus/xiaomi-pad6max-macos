@@ -7,8 +7,24 @@ set -eu
 # Exit instantaneously on shutdown/reboot so launchd never waits on prewarm.
 trap 'exit 0' TERM INT HUP
 
-# 1. Consolidated low-latency Wi-Fi / TCP buffer & keepalive tuning
-#    (replaces legacy com.yudi.tuning + com.yudi.tcpkeepalive duplicate daemons)
+# 1. Consolidated boot one-shots + low-latency Wi-Fi / TCP tuning
+#    Replaces legacy com.yudi.tuning, com.yudi.tcpkeepalive, com.yudi.sshd-autostart ("bash"),
+#    and org.unixnu.yudi-display-p3 ("sh") daemons with a single clean yudi-init entry.
+/bin/launchctl enable system/com.openssh.sshd >/dev/null 2>&1 || true
+
+# One-time Display P3 color profile upgrade for fresh installs (preserves user overrides)
+P3="/System/Library/ColorSync/Profiles/Display P3.icc"
+if [ -f "$P3" ]; then
+  for icc in /Library/ColorSync/Profiles/Displays/*.icc; do
+    [ -f "$icc" ] || continue
+    if [ ! -f "${icc}.srgb.bak" ]; then
+      /bin/cp -n "$icc" "${icc}.srgb.bak" 2>/dev/null || true
+      /bin/cp -f "$P3" "$icc" 2>/dev/null || true
+      /bin/chmod 0644 "$icc" 2>/dev/null || true
+    fi
+  done
+fi
+
 /usr/sbin/sysctl -w \
   net.inet.tcp.sendspace=524288 \
   net.inet.tcp.recvspace=524288 \

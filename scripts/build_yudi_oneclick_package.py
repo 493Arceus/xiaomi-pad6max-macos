@@ -1153,7 +1153,7 @@ def repack_stage_if_needed(stage_dir: Path, size_mib: int) -> tuple[Path, Path]:
         "--uefi-fd", vm_path(SCRATCH / "assets/SILICIUM_UEFI_yudi_darwinboot_10g_16k.fd"),
         "--stock-dtb", vm_path(SCRATCH / "assets/yudi-stock/yudi-capep-0x213.dtb"),
         "--kernel-macho", vm_path(repack_dir / "kernel.macho"),
-        "--adt", vm_path(SCRATCH / "assets/flashable-26C5035r/kernel-desktop-10g-pure-id-soc-bt-noisland-vnodes64k.adt"),
+        "--adt", vm_path(SCRATCH / "assets/flashable-26C5035r/kernel-desktop-10g-pure-id-soc-bt-noisland-vnodes128k.adt"),
         "--root-policies", vm_path(SCRATCH / "assets/vroot-26C5035r/root-policies.bin"),
         "--trustcache", vm_path(SCRATCH / "assets/flashable-26C5035r/trustcache-nativemetal-v16-bt-audio16k-npu-p16384.bin"),
         "--data-ramdisk", vm_path(SCRATCH / "assets/flashable-26C5035r/data-seed/scratch-data.img"),

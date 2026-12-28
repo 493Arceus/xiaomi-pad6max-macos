@@ -206,14 +206,24 @@ rm -f "$CONSOLE_HOME/.local/bin/yudi-bootlock" \
   "$CONSOLE_HOME/.local/bin/install-bootlock.sh" \
   /tmp/yudi-bootlock.log
 
-# Retire duplicate legacy TCP sysctl LaunchDaemons (consolidated into /var/ngpu/bin/yudi-prewarm.sh)
-for dup in com.yudi.tuning com.yudi.tcpkeepalive; do
+# Retire duplicate / legacy shell & no-op LaunchDaemons/LaunchAgents (eliminates bash, 4x sh, true in Login Items)
+for dup in com.yudi.tuning com.yudi.tcpkeepalive com.yudi.sshd-autostart org.unixnu.spotlight-off org.unixnu.yudi-display-p3; do
   if [ -f "/Library/LaunchDaemons/${dup}.plist" ]; then
     launchctl bootout "system/${dup}" 2>/dev/null || true
     rm -f "/Library/LaunchDaemons/${dup}.plist"
-    echo "OK: Retired duplicate /Library/LaunchDaemons/${dup}.plist (consolidated into com.yudi.prewarm)"
+    echo "OK: Retired legacy /Library/LaunchDaemons/${dup}.plist (consolidated into yudi-init)"
   fi
 done
+if [ -f /Library/LaunchAgents/org.unixnu.ShaderCache.register.plist ]; then
+  launchctl bootout "gui/$CONSOLE_UID/org.unixnu.ShaderCache.register" 2>/dev/null || true
+  rm -f /Library/LaunchAgents/org.unixnu.ShaderCache.register.plist
+  echo "OK: Removed dead no-op /Library/LaunchAgents/org.unixnu.ShaderCache.register.plist (true)"
+fi
+if [ -f "$CONSOLE_HOME/Library/LaunchAgents/com.yudi.virtualkeyboard.plist" ]; then
+  launchctl bootout "gui/$CONSOLE_UID/com.yudi.virtualkeyboard" 2>/dev/null || true
+  rm -f "$CONSOLE_HOME/Library/LaunchAgents/com.yudi.virtualkeyboard.plist"
+  echo "OK: Retired $CONSOLE_HOME/Library/LaunchAgents/com.yudi.virtualkeyboard.plist (folded into yudi-powerbtn)"
+fi
 
 # Disable autoLoginUser so cold boot goes straight from Apple logo -> native Lock Screen (zero desktop flash)
 defaults delete /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || true
@@ -303,10 +313,38 @@ if [ -x "$SCRIPT_DIR/YudiStats" ] && [ -d "$CONSOLE_HOME/Applications/YudiStats.
   echo "OK: Upgraded YudiStats (cached ArmDTPlatform + 0.55s sensors + instant SIGTERM exit)."
 fi
 
-# Upgrade /var/ngpu/bin/yudi-prewarm.sh if companion file is alongside script
+# Upgrade unified /var/ngpu/bin/yudi-init & rewrite com.yudi.prewarm.plist without /bin/sh argv[0]
+# (displays clean "yudi-init" instead of "sh" in System Settings -> Login Items).
 if [ -f "$SCRIPT_DIR/yudi-prewarm.sh" ] && [ -d /var/ngpu/bin ]; then
-  install -m 0755 "$SCRIPT_DIR/yudi-prewarm.sh" /var/ngpu/bin/yudi-prewarm.sh
-  echo "OK: Upgraded /var/ngpu/bin/yudi-prewarm.sh (parallel Dock/Finder/Face ID/WeChatAppEx prewarm + SIGTERM trap)."
+  install -m 0755 "$SCRIPT_DIR/yudi-prewarm.sh" /var/ngpu/bin/yudi-init
+  ln -sf /var/ngpu/bin/yudi-init /var/ngpu/bin/yudi-prewarm.sh
+  cat > /Library/LaunchDaemons/com.yudi.prewarm.plist <<'INITPLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.yudi.prewarm</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/var/ngpu/bin/yudi-init</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>ExitTimeOut</key>
+  <integer>2</integer>
+</dict>
+</plist>
+INITPLIST
+  chown root:wheel /Library/LaunchDaemons/com.yudi.prewarm.plist
+  chmod 0644 /Library/LaunchDaemons/com.yudi.prewarm.plist
+  launchctl bootout system/com.yudi.prewarm 2>/dev/null || true
+  launchctl bootstrap system /Library/LaunchDaemons/com.yudi.prewarm.plist 2>/dev/null || true
+  echo "OK: Upgraded /var/ngpu/bin/yudi-init + com.yudi.prewarm.plist (clean Login Item name, unified boot init)."
 fi
 
 echo ""
