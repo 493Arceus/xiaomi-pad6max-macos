@@ -29,6 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, "/opt/yudi")
 sys.path.insert(0, "/opt/yudi/scripts")
+import boot_slot  # noqa: E402
 from build_yudi_v15_addon import STRIPPED_LEGACY_PLISTS, build_hidpi_override_xml, read_addon, write_addon  # noqa: E402
 
 RELEASE_BASE = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2"
@@ -565,8 +566,11 @@ def write_boot_partition(boot_img: Path, slot: str) -> None:
         os.fsync(f.fileno())
 
 
-def run_update(report, cancel_evt) -> None:
-    """Lossless on-tablet update: rebuilds & flashes ONLY boot_<slot> without touching userdata."""
+def run_update(report, cancel_evt) -> bool:
+    """Lossless on-tablet update: rebuilds & flashes ONLY boot_<slot> without touching userdata.
+
+    Returns `unmarked` (True if GPT slot-successful could not be marked, False on full success).
+    """
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(WORK / "boot-out", ignore_errors=True)
@@ -594,7 +598,7 @@ def run_update(report, cancel_evt) -> None:
         sys.executable, "/opt/yudi/scripts/patch_yudi_adt.py",
         str(existing["kernel.macho.adt"]), "-o", str(adt_out),
         "--no-camera-housing", "--soc-name", "Snapdragon 8+ Gen 1",
-        "--fairplay-defaults", "--maxvnodes", "131072", "--macos27-text-fixups",
+        "--fairplay-defaults", "--no-effaceable-storage", "--outside-memory", "--maxvnodes", "131072", "--macos27-text-fixups",
     ], check=True)
 
     # Clean existing gpuaddon (strip any legacy org.unixnu.* plists)
@@ -616,16 +620,20 @@ def run_update(report, cancel_evt) -> None:
         "--mkbootimg", "/opt/yudi/mkbootimg_v4.py",
         "--out-dir", str(WORK / "boot-out"),
         "--size-mib", "188",
-        "--kernel-args", STAGE153_KERNEL_ARGS,
+        "--kernel-args", f"{STAGE153_KERNEL_ARGS} aks-data-identity=1",
     ]
     if addon_out.is_file():
         cmd += ["--gpu-addon", str(addon_out)]
     if "scratch-data.img" in existing:
         cmd += ["--data-ramdisk", str(existing["scratch-data.img"])]
     subprocess.run(cmd, check=True)
-    report("boot", 97)
+    report("boot", 96)
     write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)
+    report("boot", 98)
+    marked_ok, mark_msg = boot_slot.mark_boot_slot(slot, backup_dir=WORK / "gpt-backup")
+    print(f"[boot_slot] {mark_msg}", flush=True)
     report("boot", 100)
+    return not marked_ok
 
 
 def extract_macho_cdhash(body: bytes) -> bytes | None:
@@ -661,8 +669,11 @@ def build_owner_trustcache_module(hashes: list[bytes]) -> bytes:
     return struct.pack("<I16sI", 2, uid.bytes, len(uniq)) + b"".join(h + bytes([2, 0, 0, 0]) for h in uniq)
 
 
-def run_install(report, cancel_evt) -> None:
-    """Full clean on-tablet install: fetches Apple 26C5035r + GitHub v1.0.1, writes SHNGROOT v2 + boot_<slot>."""
+def run_install(report, cancel_evt) -> bool:
+    """Full clean on-tablet install: fetches Apple 26C5035r + prebuilts, writes SHNGROOT v2 + boot_<slot>.
+
+    Returns `unmarked` (True if GPT slot-successful could not be marked, False on full success).
+    """
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
     report("check", 5)
@@ -709,7 +720,7 @@ def run_install(report, cancel_evt) -> None:
         sys.executable, "/opt/yudi/scripts/patch_yudi_adt.py",
         str(adt_src), "-o", str(adt_out),
         "--no-camera-housing", "--soc-name", "Snapdragon 8+ Gen 1",
-        "--fairplay-defaults", "--maxvnodes", "131072", "--macos27-text-fixups",
+        "--fairplay-defaults", "--no-effaceable-storage", "--outside-memory", "--maxvnodes", "131072", "--macos27-text-fixups",
     ], check=True)
 
     # Build clean NGPUADD2 addon from open-source userland + HiDPI override + tablet's own modem BT firmware
@@ -782,7 +793,12 @@ def run_install(report, cancel_evt) -> None:
         "--mkbootimg", "/opt/yudi/mkbootimg_v4.py",
         "--out-dir", str(WORK / "boot-out"),
         "--size-mib", "188",
-        "--kernel-args", STAGE153_KERNEL_ARGS,
+        "--kernel-args", f"{STAGE153_KERNEL_ARGS} aks-data-identity=2",
     ], check=True)
+    report("boot", 96)
     write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)
+    report("boot", 98)
+    marked_ok, mark_msg = boot_slot.mark_boot_slot(slot, backup_dir=WORK / "gpt-backup")
+    print(f"[boot_slot] {mark_msg}", flush=True)
     report("boot", 100)
+    return not marked_ok

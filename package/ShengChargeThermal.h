@@ -411,7 +411,7 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
         }
     }
 
-    /* 3. Pack JEITA safety backstop (raw battery_mc) + USB connector NTC safety backstop. */
+    /* 3. Pack JEITA safety backstop (raw battery_mc: hot >=45C AND cold <15C) + USB connector NTC backstop. */
     st->jeita_tier = sheng_ct_update_jeita(st->jeita_tier, in->battery_mc);
     if (in->usb_valid) {
         if (in->usb_mc >= 60000) st->usb_hot = 1u;
@@ -421,6 +421,11 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     }
 
     uint32_t eff_fcc = st->sic_fcc_ua;
+    if (in->battery_mc != SHENG_CT_TEMP_NONE) {
+        if (in->battery_mc < 5000 && eff_fcc > 300000u) eff_fcc = 300000u;
+        else if (in->battery_mc < 10000 && eff_fcc > 1000000u) eff_fcc = 1000000u;
+        else if (in->battery_mc < 15000 && eff_fcc > 3000000u) eff_fcc = 3000000u;
+    }
     if (st->jeita_tier >= 3u) {
         if (eff_fcc > 300000u) eff_fcc = 300000u;
         if (st->profile == SHENG_CT_PROFILE_NORMAL && level < 15u) level = 15u;

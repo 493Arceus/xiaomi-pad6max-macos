@@ -295,7 +295,126 @@ if 'IODeviceMemory::withRange(0xae01000,0x8f000);' in nld_txt:
     )
 require('IODeviceMemory::withRange(0xae00000,0x84000);' in nld_txt, 'NativeLegacyDisplay.cpp missing yudi 16K-aligned MDP range 0xae00000+0x84000')
 # Lock vsyncTick() cadence to the panel's real measured hardware latch period (~8314 us / 120.28 Hz)
-# instead of nominal 8333.3 us (120.00 Hz), eliminating 19 us/frame beat drift and testufo SYNC FAILURE.
+# instead of nominal 8333.3 us (120.00 Hz), eliminating 19 us/frame beat drift and testufo SYNC FAILURE,
+# AND add adaptive idle refresh cadence (`vsync-idle=1` default on; `vsync-idle=0` disables;
+# `vsync-idle-hz=30|60`): smoothly drops VSync delivery 120 -> 60 Hz after 1.0 s static and -> 30 Hz
+# after 3.0 s static without disturbing DSI panel timing, snapping back to 120 Hz in 0 ms on any swap
+# commit or HID/touch/keyboard input event!
+VSYNC_EXTERN_OLD = 'extern "C" {volatile uint32_t native_legacy_panel_off=0;}'
+VSYNC_EXTERN_NEW = (
+    'extern "C" {volatile uint32_t native_legacy_panel_off=0; volatile uint32_t native_legacy_vsync_eff_hz=120u;}\n'
+    'extern "C" volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));'
+)
+if 'native_legacy_vsync_eff_hz' not in nld_txt:
+    require(VSYNC_EXTERN_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing native_legacy_panel_off anchor')
+    nld_txt = nld_txt.replace(VSYNC_EXTERN_OLD, VSYNC_EXTERN_NEW, 1)
+
+VSYNC_FIELDS_OLD = (
+    '    unsigned vsyncHz=0;\n'
+    '    bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;'
+)
+VSYNC_FIELDS_NEW = (
+    '    unsigned vsyncHz=0;\n'
+    '    uint64_t vsyncLastActAbs=0,vsyncIdle1sAbs=0,vsyncIdle3sAbs=0;\n'
+    '    uint32_t vsyncLastHidSum=0,vsyncIdleDiv=1u,vsyncHwSkip=0u,vsyncIdleEn=1u,vsyncIdleMinHz=30u;\n'
+    '    bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;\n'
+    '    static uint32_t readHidActivitySum() {\n'
+    '        if(!&native_hid_input_events)return 0u;\n'
+    '        return __atomic_load_n(&native_hid_input_events[0],__ATOMIC_RELAXED)+\n'
+    '               __atomic_load_n(&native_hid_input_events[1],__ATOMIC_RELAXED)+\n'
+    '               __atomic_load_n(&native_hid_input_events[2],__ATOMIC_RELAXED);\n'
+    '    }\n'
+    '    void noteDisplayActivity(uint64_t now) {\n'
+    '        vsyncLastActAbs=now;\n'
+    '        vsyncLastHidSum=readHidActivitySum();\n'
+    '        if(vsyncIdleDiv>1u) {\n'
+    '            vsyncIdleDiv=1u;\n'
+    '            vsyncHwSkip=0u;\n'
+    '            if(vsyncHz)__atomic_store_n(&native_legacy_vsync_eff_hz,vsyncHz,__ATOMIC_RELAXED);\n'
+    '            if(vsyncArmed && vsyncTimer && !gopHwVblank && vsyncInterval) {\n'
+    '                const uint64_t effInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;\n'
+    '                const uint64_t soon=now+effInt;\n'
+    '                if(vsyncNext>soon){vsyncNext=soon;vsyncTimer->wakeAtTime(vsyncNext);}\n'
+    '            }\n'
+    '        }\n'
+    '    }\n'
+    '    uint32_t computeIdleDiv(uint64_t now) {\n'
+    '        const uint32_t hidSum=readHidActivitySum();\n'
+    '        if(hidSum!=vsyncLastHidSum){vsyncLastHidSum=hidSum;vsyncLastActAbs=now;}\n'
+    '        if(!vsyncIdleEn || vsyncHz<90u || latchRequest || pendingSwapRequest() || !vsyncLastActAbs) {\n'
+    '            if(vsyncIdleDiv!=1u){vsyncIdleDiv=1u;if(vsyncHz)__atomic_store_n(&native_legacy_vsync_eff_hz,vsyncHz,__ATOMIC_RELAXED);}\n'
+    '            return 1u;\n'
+    '        }\n'
+    '        const uint64_t idleAbs=(now>vsyncLastActAbs)?(now-vsyncLastActAbs):0ull;\n'
+    '        uint32_t div=1u;\n'
+    '        if(vsyncIdle3sAbs && idleAbs>=vsyncIdle3sAbs && vsyncIdleMinHz<=30u)div=4u;\n'
+    '        else if(vsyncIdle1sAbs && idleAbs>=vsyncIdle1sAbs && vsyncIdleMinHz<=60u)div=2u;\n'
+    '        if(div!=vsyncIdleDiv) {\n'
+    '            vsyncIdleDiv=div;\n'
+    '            __atomic_store_n(&native_legacy_vsync_eff_hz,vsyncHz/div,__ATOMIC_RELAXED);\n'
+    '        }\n'
+    '        return div;\n'
+    '    }'
+)
+if 'computeIdleDiv(' not in nld_txt:
+    require(VSYNC_FIELDS_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing vsync fields anchor')
+    nld_txt = nld_txt.replace(VSYNC_FIELDS_OLD, VSYNC_FIELDS_NEW, 1)
+
+HWVB_OLD = (
+    '        if(vsyncArmed && vsyncWanted() && vsyncTimer) {\n'
+    '            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n'
+    '            native_legacy_vsync_observed(1,vsyncHz);\n'
+    '            vsyncNext=now+vsyncInterval;'
+)
+HWVB_NEW = (
+    '        if(vsyncArmed && vsyncWanted() && vsyncTimer) {\n'
+    '            const uint32_t div=computeIdleDiv(now);\n'
+    '            const uint64_t baseInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;\n'
+    '            if(div>1u && (++vsyncHwSkip % div)!=0u) {\n'
+    '                uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull*div,&wd);\n'
+    '                vsyncTimer->wakeAtTime(now+wd);\n'
+    '                return;\n'
+    '            }\n'
+    '            vsyncHwSkip=0u;\n'
+    '            const uint64_t delivInt=baseInt*div;\n'
+    '            native_legacy_vsync_notify(this,now,mach_continuous_time(),delivInt);\n'
+    '            native_legacy_vsync_observed(1,vsyncHz/div);\n'
+    '            vsyncNext=now+delivInt;'
+)
+if 'vsyncHwSkip' not in nld_txt or HWVB_OLD in nld_txt:
+    require(HWVB_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing hwVblankTick anchor')
+    nld_txt = nld_txt.replace(HWVB_OLD, HWVB_NEW, 1)
+
+VSYNC_START_OLD = (
+    '        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);'
+)
+VSYNC_START_NEW = (
+    '        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);\n'
+    '        vsyncIdleEn=1u;PE_parse_boot_argn("vsync-idle",&vsyncIdleEn,sizeof(vsyncIdleEn));\n'
+    '        vsyncIdleMinHz=30u;PE_parse_boot_argn("vsync-idle-hz",&vsyncIdleMinHz,sizeof(vsyncIdleMinHz));\n'
+    '        if(vsyncIdleMinHz!=30u && vsyncIdleMinHz!=60u)vsyncIdleMinHz=30u;\n'
+    '        nanoseconds_to_absolutetime(1000000000ull,&vsyncIdle1sAbs);\n'
+    '        nanoseconds_to_absolutetime(3000000000ull,&vsyncIdle3sAbs);\n'
+    '        vsyncLastActAbs=mach_absolute_time();vsyncLastHidSum=readHidActivitySum();vsyncIdleDiv=1u;\n'
+    '        __atomic_store_n(&native_legacy_vsync_eff_hz,hz,__ATOMIC_RELAXED);'
+)
+if 'vsyncIdle1sAbs' not in nld_txt or VSYNC_START_OLD in nld_txt:
+    require(VSYNC_START_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing startVsync anchor')
+    nld_txt = nld_txt.replace(VSYNC_START_OLD, VSYNC_START_NEW, 1)
+
+KICK_ACT_OLD = (
+    '    void kickSwapQueue() override {\n'
+    '        armVsync();'
+)
+KICK_ACT_NEW = (
+    '    void kickSwapQueue() override {\n'
+    '        if(pendingSwapRequest())noteDisplayActivity(mach_absolute_time());\n'
+    '        armVsync();'
+)
+if 'if(pendingSwapRequest())noteDisplayActivity(' not in nld_txt:
+    require(KICK_ACT_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing kickSwapQueue anchor')
+    nld_txt = nld_txt.replace(KICK_ACT_OLD, KICK_ACT_NEW, 1)
+
 VSYNC_OLD = (
     '        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n'
     '        native_legacy_vsync_observed(1,vsyncHz);\n'
@@ -321,25 +440,27 @@ VSYNC_OLD = (
     '        }'
 )
 VSYNC_NEW = (
-    '        const uint64_t effInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;\n'
+    '        const uint32_t idleDiv=computeIdleDiv(now);\n'
+    '        const uint64_t baseInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;\n'
+    '        const uint64_t effInt=baseInt*idleDiv;\n'
     '        native_legacy_vsync_notify(this,now,mach_continuous_time(),effInt);\n'
-    '        native_legacy_vsync_observed(1,vsyncHz);\n'
+    '        native_legacy_vsync_observed(1,vsyncHz/idleDiv);\n'
     '        vsyncNext+=effInt;\n'
-    '        if(vsyncNext<=now){vsyncNext=now+effInt;native_legacy_vsync_observed(3,vsyncHz);}\n'
-    '        if(gopVsyncPll && effInt && vsyncPllMaxSlew && vsyncPllAnchor &&\n'
-    '           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=effInt*16ull && vsyncNext>vsyncPllAnchor) {\n'
-    '            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%effInt;\n'
-    '            if(rem<=effInt/2) {\n'
+    '        if(vsyncNext<=now){vsyncNext=now+effInt;native_legacy_vsync_observed(3,vsyncHz/idleDiv);}\n'
+    '        if(gopVsyncPll && idleDiv==1u && baseInt && vsyncPllMaxSlew && vsyncPllAnchor &&\n'
+    '           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=baseInt*16ull && vsyncNext>vsyncPllAnchor) {\n'
+    '            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%baseInt;\n'
+    '            if(rem<=baseInt/2) {\n'
     '                uint64_t step=rem/2;\n'
     '                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;\n'
-    '                const uint64_t minNext=now+effInt/2;\n'
+    '                const uint64_t minNext=now+baseInt/2;\n'
     '                if(vsyncNext>minNext) {\n'
     '                    const uint64_t avail=vsyncNext-minNext;\n'
     '                    if(step>avail)step=avail;\n'
     '                    vsyncNext-=step;\n'
     '                }\n'
     '            } else {\n'
-    '                uint64_t step=(effInt-rem)/2;\n'
+    '                uint64_t step=(baseInt-rem)/2;\n'
     '                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;\n'
     '                vsyncNext+=step;\n'
     '            }\n'
@@ -347,8 +468,8 @@ VSYNC_NEW = (
 )
 if VSYNC_OLD in nld_txt:
     nld_txt = nld_txt.replace(VSYNC_OLD, VSYNC_NEW, 1)
-require('const uint64_t effInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;' in nld_txt,
-        'NativeLegacyDisplay.cpp missing yudi measuredPeriod VSync lock')
+require('const uint64_t effInt=baseInt*idleDiv;' in nld_txt,
+        'NativeLegacyDisplay.cpp missing yudi measuredPeriod + idleDiv VSync lock')
 
 ROT_HELPER = '''static bool copyRotatedBgra(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
                             uint32_t width,uint32_t height,uint32_t rotOpt,bool swapped) {

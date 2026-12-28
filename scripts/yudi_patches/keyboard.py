@@ -6,7 +6,13 @@ KBP_REPLS = [
      'static unsigned gKbdUseHall = 0;\n'
      'static bool gKbdProbed = false;\n'
      'static uint64_t gKbdLastInputMs = 0;\n'
-     'static bool gKbdBlAsleep = false;'),
+     'static bool gKbdBlAsleep = false;\n'
+     'static void publishCoverAttachment(bool attached, uint32_t hallMask) {\n'
+     '    if (IOService *plat = IOService::getPlatform()) {\n'
+     '        plat->setProperty("YudiKeyboardAttached", attached ? kOSBooleanTrue : kOSBooleanFalse);\n'
+     '        plat->setProperty("YudiKeyboardHall", (uint64_t)hallMask, 32);\n'
+     '    }\n'
+     '}'),
     ('constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00884000ULL, kRsc = 0x17a20000ULL, kCmdDb = 0x81c60000ULL;\n'
      'constexpr uint32_t kCmdDbSize = 0x20000, kRscTcs = 0xd00, kTcs = 2;\n'
      '// gcc-sm8550.c: QUP2 branch votes in 0x52010 (bit 0 wrap2 core, 1 S AHB, 2 M AHB, 3 core 2x, 5 SE1), their halt registers, the SE1 RCG.\n'
@@ -441,9 +447,20 @@ KBP_REPLS = [
      '    stage(7);\n'
      '    publishLid(kb->lid, kb->lid);\n'
      '    { unsigned forceAtt = gKbdProbed ? 1u : 0u; PE_parse_boot_argn("keyboard-attach", &forceAtt, sizeof forceAtt); if (forceAtt && !kb->attached) attachCover(); }\n'
+     '    publishCoverAttachment(kb->attached, (uint32_t)(native_keyboard_stats[9] & 3));\n'
      '    IOLog("[YUDI-KBD] serving att=%d probed=%d\\n", kb->attached ? 1 : 0, gKbdProbed ? 1 : 0);\n'
      '    serve();\n'
      '}'),
+    ('    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);\n'
+     '    native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;',
+     '    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);\n'
+     '    native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;\n'
+     '    publishCoverAttachment(true, (uint32_t)(native_keyboard_stats[9] & 3));'),
+    ('    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);\n'
+     '    if (IOService *hid = kb->hid) {',
+     '    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);\n'
+     '    publishCoverAttachment(false, (uint32_t)(native_keyboard_stats[9] & 3));\n'
+     '    if (IOService *hid = kb->hid) {'),
     ('void readHall() {\n'
      '    Keyboard *kb = gKb;\n'
      '    const bool wasLid = kb->lid;\n'
@@ -459,6 +476,7 @@ KBP_REPLS = [
      '    kb->lid = !level(PinLid);\n'
      '    kb->tablet = !level(PinTablet);\n'
      '    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~3) | (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);\n'
+     '    publishCoverAttachment(kb->attached, (uint32_t)(native_keyboard_stats[9] & 3));\n'
      '    publishLid(kb->lid, kb->lid != wasLid);\n'
      '    const bool enabled = !kb->lid && !kb->tablet;'),
     ('void publishLid(bool closed, bool changed) {\n'

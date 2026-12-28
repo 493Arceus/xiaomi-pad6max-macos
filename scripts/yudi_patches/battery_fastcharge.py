@@ -33,8 +33,28 @@ SHENG_BATTERY_YUDI_REPLS = [
         '}',
         '#include "ShengChargeAuth.h"\n'
         '#include "ShengChargeThermal.h"\n'
+        '#include "YudiBatteryReserve.h"\n'
         '}\n'
-        'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));',
+        'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
+        'extern "C" {\n'
+        'volatile int32_t yudi_charge_limit_pct_cfg = 100;\n'
+        'volatile int32_t yudi_charge_bypass_cfg = 0;\n'
+        'static volatile int32_t gYudiChargeCtrlDirty = 0;\n'
+        'static volatile int32_t gYudiChargeLimitWanted = 0;\n'
+        'static volatile int32_t gYudiChargeBypassWanted = 0;\n'
+        'static IOInterruptEventSource *volatile gYudiChargeInbox = nullptr;\n'
+        'void sheng_battery_set_charge_control(int limit_pct, int bypass) {\n'
+        '    int lim = (limit_pct >= 60 && limit_pct <= 95) ? limit_pct : 0;\n'
+        '    int bp = bypass ? 1 : 0;\n'
+        '    __atomic_store_n(&gYudiChargeLimitWanted, lim, __ATOMIC_RELEASE);\n'
+        '    __atomic_store_n(&gYudiChargeBypassWanted, bp, __ATOMIC_RELEASE);\n'
+        '    __atomic_store_n(&yudi_charge_limit_pct_cfg, lim ? lim : 100, __ATOMIC_RELEASE);\n'
+        '    __atomic_store_n(&yudi_charge_bypass_cfg, bp, __ATOMIC_RELEASE);\n'
+        '    __atomic_store_n(&gYudiChargeCtrlDirty, 1, __ATOMIC_RELEASE);\n'
+        '    IOInterruptEventSource *ev = __atomic_load_n(&gYudiChargeInbox, __ATOMIC_ACQUIRE);\n'
+        '    if (ev) ev->interruptOccurred(nullptr, nullptr, 0);\n'
+        '}\n'
+        '}',
     ),
     (
         'constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;',
@@ -43,11 +63,97 @@ SHENG_BATTERY_YUDI_REPLS = [
     (
         '    bool ucsiPending = false;',
         '    bool ucsiPending = false;\n'
+        '    yudi_battery_reserve_t reserve = {};\n'
+        '    bool toldExternal = true, toldCritical = false;\n'
         '    ShengChargeThermal chargeThermal = {};\n'
         '    uint64_t ctLastMs = 0;\n'
+        '    int lastKnownPct = 80;\n'
+        '    int chargeLimitPct = 0;\n'
+        '    bool chargeBypass = false;\n'
         '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
         '    int rootAcSent = -1;\n'
-        '#endif',
+        '#endif\n'
+        '    void syncChargeLimitControl() {\n'
+        '        uint32_t eff = 0u;\n'
+        '        if (chargeBypass && lastKnownPct >= 20) {\n'
+        '            int p = lastKnownPct;\n'
+        '            if (p < (int)SHENG_BATTMGR_CHARGE_LIMIT_MIN) p = (int)SHENG_BATTMGR_CHARGE_LIMIT_MIN;\n'
+        '            if (p > (int)SHENG_BATTMGR_CHARGE_LIMIT_MAX) p = (int)SHENG_BATTMGR_CHARGE_LIMIT_MAX;\n'
+        '            eff = (uint32_t)p;\n'
+        '        } else if (chargeLimitPct >= (int)SHENG_BATTMGR_CHARGE_LIMIT_MIN && chargeLimitPct <= (int)SHENG_BATTMGR_CHARGE_LIMIT_MAX) {\n'
+        '            eff = (uint32_t)chargeLimitPct;\n'
+        '        }\n'
+        '        sheng_battmgr_set_charge_limit(&bm, eff);\n'
+        '    }',
+    ),
+    (
+        '        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0) return;',
+        '        if (auth.pending || sheng_battmgr_busy(&bm)) return;',
+    ),
+    (
+        '        if (s.external_known) {\n'
+        '            setExternalConnected(s.external);\n'
+        '            setExternalChargeCapable(s.external);\n'
+        '            // macOS powerd reads AppleRawExternalConnected to decide whether displayed capacity may rise while charging.\n'
+        '            flag("AppleRawExternalConnected", s.external);\n'
+        '        }\n'
+        '        if (s.external_known && s.status_known) setIsCharging(s.charging);\n'
+        '        setAtCriticalLevel(s.critical);\n'
+        '        setCurrentCapacity((unsigned)s.percent);\n'
+        '        setMaxCapacity(100);\n'
+        '        setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));\n'
+        '        setAmperage(s.current_ma);\n'
+        '        if (s.cycles > 0) setCycleCount((unsigned)s.cycles);\n'
+        '        setTimeRemaining(s.charging ? (s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff)\n'
+        '                                    : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));',
+        '        const yudi_battery_state_t bstate = {\n'
+        '            s.external != 0, s.charging != 0, s.fully_charged != 0,\n'
+        '            s.percent, s.voltage_mv, s.current_ma, s.time_to_empty_min, s.time_to_full_min\n'
+        '        };\n'
+        '        const bool bknown = s.present && s.charge_known && s.external_known && s.status_known;\n'
+        '        yudi_battery_view_t bview = {s.external != 0, s.charging != 0, false, false, YUDI_BATTERY_UNKNOWN_MIN};\n'
+        '        if (bknown) bview = yudi_battery_reserve_next(&reserve, &bstate, chargeNowMs());\n'
+        '        if (s.charge_known) {\n'
+        '            lastKnownPct = s.percent;\n'
+        '            if (chargeBypass && s.percent < 20) {\n'
+        '                chargeBypass = false;\n'
+        '                __atomic_store_n(&yudi_charge_bypass_cfg, 0, __ATOMIC_RELEASE);\n'
+        '                syncChargeLimitControl();\n'
+        '            }\n'
+        '        }\n'
+        '        if (s.external_known) {\n'
+        '            setExternalConnected(bview.external);\n'
+        '            setExternalChargeCapable(s.external);\n'
+        '            flag("AppleRawExternalConnected", bview.external);\n'
+        '        }\n'
+        '        if (s.external_known && s.status_known) setIsCharging(bview.charging);\n'
+        '        setAtWarnLevel(bview.warn);\n'
+        '        setAtCriticalLevel(bview.critical);\n'
+        '        setCurrentCapacity((unsigned)s.percent);\n'
+        '        setMaxCapacity(100);\n'
+        '        setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));\n'
+        '        setAmperage(s.current_ma);\n'
+        '        if (s.cycles > 0) setCycleCount((unsigned)s.cycles);\n'
+        '        setTimeRemaining(bview.remaining_min);\n'
+        '        if (OSDictionary *cd = OSDictionary::withCapacity(1)) {\n'
+        '            if (OSNumber *z = OSNumber::withNumber(0ull, 64)) {\n'
+        '                cd->setObject("NotChargingReason", z); z->release();\n'
+        '            }\n'
+        '            if (const OSSymbol *ck = OSSymbol::withCString("ChargerData")) { setPSProperty(ck, cd); ck->release(); }\n'
+        '            cd->release();\n'
+        '        }\n'
+        '        if (bview.external != toldExternal || bview.critical != toldCritical) {\n'
+        '            IOLog("[YUDI-BATT] %d%% %dmA %dmV: %s%s\\n", s.percent, s.current_ma, s.voltage_mv,\n'
+        '                  bview.external ? "external" : (s.external ? "weak-source-draining" : "battery"),\n'
+        '                  bview.critical ? " CRITICAL-EMERGENCY" : "");\n'
+        '            toldExternal = bview.external;\n'
+        '            toldCritical = bview.critical;\n'
+        '        }\n'
+        '        if (bview.critical) {\n'
+        '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
+        '            if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->receivePowerNotification(kIOPMPowerEmergency);\n'
+        '#endif\n'
+        '        }',
     ),
     (
         '        const int connected = ((status >> 19) & 1) && !usbDisconnected;\n'
@@ -99,6 +205,17 @@ SHENG_BATTERY_YUDI_REPLS = [
         '            putI32("Cp2Ok", diagAt(ChargePump2Ok));\n'
         '            putI32("Cp1Ma", diagAt(ChargePump1Current));\n'
         '            putI32("Cp2Ma", diagAt(ChargePump2Current));\n'
+        '            putI32("ChargeLimitPct", chargeLimitPct ? chargeLimitPct : 100);\n'
+        '            putI32("ChargeBypass", chargeBypass ? 1 : 0);\n'
+        '            putI32("SmartChgActive", bm.charge_suspended_by_us ? 1 : 0);\n'
+        '            putI32("SmartChgFaulted", bm.charge_limit_faulted ? 1 : 0);\n'
+        '            const char *protoStr = "USB";\n'
+        '            if (!s.external) protoStr = "Battery";\n'
+        '            else if (auth.adapter_verified) protoStr = "MiPPS 67W";\n'
+        '            else if (native_charger_stats[3] == 8) protoStr = "USB-PD PPS";\n'
+        '            else if (native_charger_stats[3] == 6 || native_charger_stats[3] == 7) protoStr = "USB-PD";\n'
+        '            else if (native_charger_stats[3] == 2) protoStr = "DCP";\n'
+        '            if (OSString *ps = OSString::withCString(protoStr)) { xm->setObject("Protocol", ps); ps->release(); }\n'
         '            const OSSymbol *xmKey = OSSymbol::withCString("XiaomiChargeStats");\n'
         '            if (xmKey) { setPSProperty(xmKey, xm); xmKey->release(); }\n'
         '            xm->release();\n'
@@ -144,10 +261,51 @@ SHENG_BATTERY_YUDI_REPLS = [
         '        sender->setTimeoutMS(ext ? kRefreshChgMs : kRefreshMs);',
     ),
     (
+        '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);',
+        '        if (self->wasUp && __atomic_exchange_n(&gYudiChargeCtrlDirty, 0, __ATOMIC_ACQ_REL)) {\n'
+        '            self->chargeLimitPct = __atomic_load_n(&gYudiChargeLimitWanted, __ATOMIC_ACQUIRE);\n'
+        '            self->chargeBypass = __atomic_load_n(&gYudiChargeBypassWanted, __ATOMIC_ACQUIRE) != 0;\n'
+        '            self->syncChargeLimitControl();\n'
+        '            self->pump();\n'
+        '        }\n'
+        '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);',
+    ),
+    (
+        '        __atomic_store_n(&gKeyboardInbox, inbox, __ATOMIC_RELEASE);',
+        '        uint32_t bootLimit = 0;\n'
+        '        if (PE_parse_boot_argn("charge-limit", &bootLimit, sizeof bootLimit) && bootLimit >= 60u && bootLimit <= 95u) {\n'
+        '            chargeLimitPct = (int)bootLimit;\n'
+        '            __atomic_store_n(&yudi_charge_limit_pct_cfg, chargeLimitPct, __ATOMIC_RELEASE);\n'
+        '            syncChargeLimitControl();\n'
+        '        }\n'
+        '        __atomic_store_n(&gYudiChargeInbox, inbox, __ATOMIC_RELEASE);\n'
+        '        __atomic_store_n(&gKeyboardInbox, inbox, __ATOMIC_RELEASE);',
+    ),
+    (
+        'public:\n'
+        '    bool startBattery() {',
+        'public:\n'
+        '    IOReturn setProperties(OSObject *properties) override {\n'
+        '        OSDictionary *dict = OSDynamicCast(OSDictionary, properties);\n'
+        '        if (!dict) return IOPMPowerSource::setProperties(properties);\n'
+        '        bool handled = false;\n'
+        '        int lim = __atomic_load_n(&gYudiChargeLimitWanted, __ATOMIC_ACQUIRE);\n'
+        '        int bp = __atomic_load_n(&gYudiChargeBypassWanted, __ATOMIC_ACQUIRE);\n'
+        '        if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("ChargeLimit"))) { lim = (int)n->unsigned32BitValue(); handled = true; }\n'
+        '        if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("CHLS"))) { lim = (int)n->unsigned32BitValue(); handled = true; }\n'
+        '        if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("ChargeBypass"))) { bp = n->unsigned32BitValue() ? 1 : 0; handled = true; }\n'
+        '        else if (OSBoolean *b = OSDynamicCast(OSBoolean, dict->getObject("ChargeBypass"))) { bp = b->isTrue() ? 1 : 0; handled = true; }\n'
+        '        if (handled) { sheng_battery_set_charge_control(lim, bp); return kIOReturnSuccess; }\n'
+        '        return IOPMPowerSource::setProperties(properties);\n'
+        '    }\n'
+        '    bool startBattery() {',
+    ),
+    (
         '                self->pump();\n'
         '                self->refresh->setTimeoutMS(kRefreshMs);',
         '                sheng_ct_init(&self->chargeThermal);\n'
         '                self->ctLastMs = 0;\n'
+        '                self->syncChargeLimitControl();\n'
         '                self->pump();\n'
         '                self->refresh->setTimeoutMS(kRefreshChgMs);',
     ),

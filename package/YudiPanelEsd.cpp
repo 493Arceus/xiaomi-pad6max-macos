@@ -31,8 +31,10 @@ extern "C" void yudi_dpu_vblank_suspend(bool suspend) __attribute__((weak_import
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_system_sleeping = 0u;
 // [0] state (0=awake,1=sleeping,2=asleep,3=waking,4=faulted), [1] sleeps, [2] wakes, [3] fails,
-// [4] mode (0=off,1=1C,2=1D+DISP_CC), [5] last_err, [6] clk_gated_now, [7] clk_gate_ops
+// [4] mode (0=off,1=1C,2=1D+DISP_CC,3=1E+bias), [5] last_err, [6] clk_gated_now, [7] clk_gate_ops
 extern "C" volatile uint32_t yudi_panel_standby_stats[8] = {};
+// [0] ulps_active, [1] ulps_entries, [2] ulps_exits, [3] ulps_fails
+extern "C" volatile uint32_t yudi_panel_ulps_stats[4] = {};
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 
 namespace {
@@ -104,7 +106,15 @@ constexpr uint32_t kDsiTrigDma   = 0x0090u; // dsi.xml 0x08c + 4
 constexpr uint32_t kDsiIntCtrl   = 0x0110u; // dsi.xml 0x10c + 4
 constexpr uint32_t kDsiReset     = 0x0118u; // dsi.xml 0x114 + 4
 constexpr uint32_t kDsiClkCtrl   = 0x011cu; // dsi.xml 0x118 + 4
-constexpr uint32_t kDsiLaneCtrl  = 0x00acu; // dsi.xml 0x0a8 + 4 (DSI_LANE_CTRL; 0x00b0 is LANE_SWAP_CTRL)
+constexpr uint32_t kDsiLaneStatus = 0x00a8u; // SM8475 dsi_ctrl_reg.h DSI_LANE_STATUS
+constexpr uint32_t kDsiLaneCtrl  = 0x00acu; // SM8475 dsi_ctrl_reg.h DSI_LANE_CTRL (0x00b0 is LANE_SWAP_CTRL)
+constexpr uint32_t kLaneUlpsReqAll   = 0x0000001fu; // DLN0..3 + CLKLN ULPS_REQUEST (bits 0..4)
+constexpr uint32_t kLaneUlpsExitAll  = 0x00001f00u; // DLN0..3 + CLKLN ULPS_EXIT (bits 8..12)
+constexpr uint32_t kLaneForceStopAll = 0x001f0000u; // Qualcomm HPG ULPS exit force-stop (bits 16..20)
+constexpr uint32_t kLaneHsReqSelPhy  = (1u << 24);  // preserved across ULPS exit per dsi_ctrl_hw_cmn.c
+constexpr uint32_t kLaneClkHsForce   = (1u << 28);  // CLKLN_HS_FORCE_REQUEST (must clear before ULPS)
+constexpr uint32_t kLaneStatusStopAll = 0x0000001fu; // DLN0..3 + CLKLN STOPSTATE (bits 0..4)
+constexpr uint32_t kLaneStatusUlpsNot = 0x00001f00u; // DLN0..3 + CLKLN ULPS_ACTIVE_NOT (0=in ULPS, 1=active)
 constexpr uint32_t kMdpIntrStat  = 0x0014u; // MDP_INTR_STATUS
 constexpr uint32_t kMdpIntrClr   = 0x0018u; // MDP_INTR_CLEAR
 constexpr uint32_t kIntfStatus   = 0x026cu; // INTF_STATUS bit 0 = TIMING_ENGINE_ACTIVE
@@ -365,6 +375,8 @@ int doProbe() {
 }
 
 static bool ungateDispCcClocks();
+static bool enterDsiUlps();
+static void exitDsiUlps();
 static volatile uint32_t gRecoverSkipBacklight = 0u;
 
 int doRecover() {
@@ -373,6 +385,7 @@ int doRecover() {
     if (__atomic_exchange_n(&gPanel.recovering, 1u, __ATOMIC_ACQ_REL))
         return -2;
     (void)ungateDispCcClocks();
+    exitDsiUlps();
     if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(true);
 
     const uint32_t savedIntf1 = gPanel.intf1.va ? rd32(gPanel.intf1.va, 0u) : 0u;
@@ -517,17 +530,116 @@ enum PanelStandbyState : uint32_t {
 static volatile uint32_t gDisplayStandbyOff = 0u;
 static volatile uint32_t gDisplayStandbySleep = 0u;
 static volatile uint32_t gStandbyEnabled = 1u;
+static volatile uint32_t gUlpsEnabled = 1u;
 static volatile uint32_t gStandbyState = kStandbyAwake;
 static volatile uint32_t gStandbyWorkEv = 0u;
 static volatile uint32_t gStandbyAwakeEv = 0u;
+static volatile uint32_t gScreenStateEv = 0u;
 static uint32_t gStandbySavedIntf1 = 1u;
 static uint32_t gStandbySavedIntf2 = 1u;
 static uint32_t gStandbyConsecFail = 0u;
 static uint32_t gDispCcSavedMask = 0u;
 static bool     gDispCcMaskCaptured = false;
 static bool     gDispCcClocksGated = false;
+static bool     gDsiInUlps = false;
 static bool     gBiasPinsReady = false;
 static bool     gBiasCut = false;
+
+static inline uint32_t currentScreenStateBits() {
+    const uint32_t dOff = __atomic_load_n(&gDisplayStandbyOff, __ATOMIC_ACQUIRE);
+    const uint32_t pOff = (&native_legacy_panel_off)
+        ? __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) : 0u;
+    const uint32_t st = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
+    const uint32_t slp = __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE);
+    uint32_t bits = 0u;
+    if (dOff || pOff || st == kStandbySleeping || st == kStandbyAsleep) bits |= 1u;
+    if (st == kStandbyAsleep) bits |= 2u;
+    if (slp) bits |= 4u;
+    return bits;
+}
+
+static inline void wakeScreenWaiters() {
+    thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gScreenStateEv)));
+}
+
+// Qualcomm SM8475 HPG DSI PHY ULPS entry (dsi_ctrl_hw_cmn.c:173-198):
+// Clear CLKLN_HS_FORCE_REQUEST -> wait LP-11 STOPSTATE -> assert ULPS_REQUEST[4:0] ->
+// verify DSI_LANE_STATUS ULPS_ACTIVE_NOT[12:8] == 0. Rolls back cleanly on any timeout.
+static bool enterDsiUlps() {
+    if (!gUlpsEnabled || gDsiInUlps || !gPanel.dsi0.va || !gPanel.dsi1.va) return gDsiInUlps;
+    volatile uint32_t *dsis[2] = {gPanel.dsi0.va, gPanel.dsi1.va};
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t baseClk = gPanel.bootClkCtrl[i] ? gPanel.bootClkCtrl[i] : rd32(dsis[i], kDsiClkCtrl);
+        wr32(dsis[i], kDsiClkCtrl, baseClk | kClkDmaOn);
+        uint32_t lc = rd32(dsis[i], kDsiLaneCtrl) & ~(kLaneClkHsForce | kLaneUlpsExitAll | kLaneForceStopAll);
+        wr32(dsis[i], kDsiLaneCtrl, lc);
+        bool stopped = false;
+        for (unsigned poll = 0; poll < 100u; ++poll) {
+            if ((rd32(dsis[i], kDsiLaneStatus) & kLaneStatusStopAll) == kLaneStatusStopAll) {
+                stopped = true;
+                break;
+            }
+            IODelay(20);
+        }
+        if (!stopped) {
+            yudi_panel_ulps_stats[3] = yudi_panel_ulps_stats[3] + 1u;
+            if (i > 0) {
+                gDsiInUlps = true;
+                exitDsiUlps();
+            }
+            return false;
+        }
+        wr32(dsis[i], kDsiLaneCtrl, lc | kLaneUlpsReqAll);
+        IODelay(110);
+        bool inUlps = false;
+        for (unsigned poll = 0; poll < 250u; ++poll) {
+            if ((rd32(dsis[i], kDsiLaneStatus) & kLaneStatusUlpsNot) == 0u) {
+                inUlps = true;
+                break;
+            }
+            IODelay(20);
+        }
+        if (!inUlps) {
+            yudi_panel_ulps_stats[3] = yudi_panel_ulps_stats[3] + 1u;
+            gDsiInUlps = true;
+            exitDsiUlps();
+            return false;
+        }
+    }
+    gDsiInUlps = true;
+    yudi_panel_ulps_stats[0] = 1u;
+    yudi_panel_ulps_stats[1] = yudi_panel_ulps_stats[1] + 1u;
+    return true;
+}
+
+// Qualcomm SM8475 HPG DSI PHY ULPS exit (dsi_ctrl_hw_cmn.c:209-246):
+// Preserve HS_REQ_SEL_PHY (bit 24), assert ULPS_EXIT[12:8], wait >= 1 ms (T_WAKEUP),
+// pulse FORCE_STOP_STATE[20:16], clear back to prev, then verify ULPS_ACTIVE_NOT[12:8] == 0x1f00.
+static void exitDsiUlps() {
+    if (!gDsiInUlps || !gPanel.dsi0.va || !gPanel.dsi1.va) {
+        gDsiInUlps = false;
+        yudi_panel_ulps_stats[0] = 0u;
+        return;
+    }
+    volatile uint32_t *dsis[2] = {gPanel.dsi0.va, gPanel.dsi1.va};
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t baseClk = gPanel.bootClkCtrl[i] ? gPanel.bootClkCtrl[i] : rd32(dsis[i], kDsiClkCtrl);
+        wr32(dsis[i], kDsiClkCtrl, baseClk | kClkDmaOn);
+        const uint32_t prev = rd32(dsis[i], kDsiLaneCtrl) & kLaneHsReqSelPhy;
+        wr32(dsis[i], kDsiLaneCtrl, kLaneUlpsExitAll | prev);
+        IOSleep(2); // MIPI D-PHY T_WAKEUP >= 1 ms
+        wr32(dsis[i], kDsiLaneCtrl, kLaneForceStopAll | prev);
+        wr32(dsis[i], kDsiLaneCtrl, prev);
+        for (unsigned poll = 0; poll < 250u; ++poll) {
+            if ((rd32(dsis[i], kDsiLaneStatus) & kLaneStatusUlpsNot) == kLaneStatusUlpsNot) break;
+            IODelay(20);
+        }
+        if (gPanel.bootLaneCtrl[i]) wr32(dsis[i], kDsiLaneCtrl, gPanel.bootLaneCtrl[i]);
+    }
+    gDsiInUlps = false;
+    yudi_panel_ulps_stats[0] = 0u;
+    yudi_panel_ulps_stats[2] = yudi_panel_ulps_stats[2] + 1u;
+}
 
 static bool ungateDispCcClocks() {
     if (!gDispCcClocksGated || !gPanel.dispCc.va) {
@@ -603,6 +715,7 @@ static bool gateDispCcClocks() {
 static inline void setStandbyState(uint32_t st) {
     __atomic_store_n(&gStandbyState, st, __ATOMIC_RELEASE);
     yudi_panel_standby_stats[0] = st;
+    wakeScreenWaiters();
 }
 
 static bool sendDsiVideoBllpDcs(uint8_t cmd) {
@@ -714,10 +827,16 @@ static bool enterPanelStandby() {
         wr32(dsis[i], kDsiReset, 0u);
     }
 
-    // 5. Stage 1D (yudi-panel-standby >= 2): gate active SM8475 DISP_CC branch clocks (never AHB or MDSS_GDSC).
+    // 5. Stage 1D (yudi-panel-standby >= 2): enter Dual-DSI PHY ULPS (HPG) before gating SM8475 DISP_CC branch clocks.
+    bool ulpsOk = false;
     bool gatedOk = false;
     if (gStandbyEnabled >= 2u) {
+        ulpsOk = enterDsiUlps();
         gatedOk = gateDispCcClocks();
+        if (!gatedOk && ulpsOk) {
+            exitDsiUlps();
+            ulpsOk = false;
+        }
     }
 
     // 6. Stage 1E (yudi-panel-standby >= 3): cut KTZ8866 +/-5.5V LCD bias (VSN GPIO 53 -> VSP GPIO 66)
@@ -740,9 +859,9 @@ static bool enterPanelStandby() {
     if (gatedOk || gStandbyEnabled < 2u) yudi_panel_standby_stats[5] = 0u;
     setStandbyState(kStandbyAsleep);
     __atomic_store_n(&gPanel.recovering, 0u, __ATOMIC_RELEASE);
-    IOLog("[YUDI-PANEL] Stage %s standby entered (sleeps=%u gated_clks=%u bias_cut=%u)\n",
+    IOLog("[YUDI-PANEL] Stage %s standby entered (sleeps=%u gated_clks=%u ulps=%u bias_cut=%u)\n",
           biasCutOk ? "1E" : (gatedOk ? "1D" : "1C"),
-          yudi_panel_standby_stats[1], yudi_panel_standby_stats[6], biasCutOk ? 1u : 0u);
+          yudi_panel_standby_stats[1], yudi_panel_standby_stats[6], ulpsOk ? 1u : 0u, biasCutOk ? 1u : 0u);
     return true;
 }
 
@@ -778,8 +897,9 @@ static void exitPanelStandby() {
         return;
     }
 
-    // 1. Stage 1D wake: ungate DISP_CC branch clocks in reverse order BEFORE touching DSI/MDP MMIO.
+    // 1. Stage 1D wake: ungate DISP_CC branch clocks in reverse order BEFORE exiting DSI ULPS / touching MMIO.
     const bool clksOk = ungateDispCcClocks();
+    exitDsiUlps();
 
     dsiEnterCmdMode(gPanel.dsi0.va, 0u);
     dsiEnterCmdMode(gPanel.dsi1.va, 1u);
@@ -1019,6 +1139,9 @@ extern "C" void yudi_panel_esd_start(void) {
     (void)PE_parse_boot_argn("yudi-panel-standby", &standbyEn, sizeof(standbyEn));
     gStandbyEnabled = standbyEn > 3u ? 3u : standbyEn;
     yudi_panel_standby_stats[4] = gStandbyEnabled;
+    unsigned ulpsEn = 1u; // Dual-DSI PHY ULPS lane entry before DISP_CC gating (yudi-dsi-ulps=0 disables)
+    (void)PE_parse_boot_argn("yudi-dsi-ulps", &ulpsEn, sizeof(ulpsEn));
+    gUlpsEnabled = ulpsEn ? 1u : 0u;
     if (!gPanel.tlmm.open(kTlmmPhys, kTlmmSize) ||
         !gPanel.dsi0.open(kDsi0Phys, kDsiSize) ||
         !gPanel.dsi1.open(kDsi1Phys, kDsiSize)) {
@@ -1074,10 +1197,11 @@ extern "C" size_t yudi_panel_esd_info(char *buf, size_t cap) {
     const uint32_t ic0 = gPanel.dsi0.va ? rd32(gPanel.dsi0.va, kDsiIntCtrl) : 0u;
     const uint32_t mdpSt = gPanel.mdp.va ? rd32(gPanel.mdp.va, kMdpIntrStat) : 0u;
     int n = snprintf(buf, cap,
-        "panel st=%u en=%u esd=(%u,%u) mask=%u pulses=%u edges=%u max_s=%u rec=%u rc=%d pwm=(%u,%u) arm=%u prec=%u dsi0=(%x,%x) dsi1=(%x,%x) dma=%x ic=%x clk=%x lane=%x mdp_st=%x dma_pa=%x\r\n",
+        "panel st=%u en=%u esd=(%u,%u) mask=%u pulses=%u edges=%u max_s=%u rec=%u rc=%d pwm=(%u,%u) arm=%u prec=%u ulps=(%u,%u,%u,%u) dsi0=(%x,%x) dsi1=(%x,%x) dma=%x ic=%x clk=%x lane=%x mdp_st=%x dma_pa=%x\r\n",
         gPanel.started, gPanel.enabled, gpioIn(kPinEsd0), gpioIn(kPinEsd1), gPanel.lastEsdMask,
         gPanel.esdPulses, gPanel.edgeLatches, gPanel.maxStreak,
         gPanel.recoveries, gPanel.lastRc, gPanel.lastPwmA, gPanel.lastPwmB, gPanel.pwmArmed, gPanel.pwmRecoveries,
+        yudi_panel_ulps_stats[0], yudi_panel_ulps_stats[1], yudi_panel_ulps_stats[2], yudi_panel_ulps_stats[3],
         d0c, d0s, d1c, d1s, dm0, ic0,
         gPanel.bootClkCtrl[0], gPanel.bootLaneCtrl[0], mdpSt, static_cast<uint32_t>(kCmdDmaPhys));
     return n > 0 ? static_cast<size_t>(n) : 0u;
@@ -1088,6 +1212,7 @@ extern "C" size_t yudi_panel_esd_info(char *buf, size_t cap) {
 // 400 ms quiet debounce, and synchronously wakes DSI/INTF before NativeLegacyDisplay's first wake flip.
 extern "C" void sheng_display_standby_notify(bool off) {
     __atomic_store_n(&gDisplayStandbyOff, off ? 1u : 0u, __ATOMIC_RELEASE);
+    wakeScreenWaiters();
     if (off) {
         if (sheng_backlight_display) sheng_backlight_display(false);
     } else {
@@ -1139,6 +1264,7 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
     __atomic_store_n(&gDisplayStandbySleep, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDisplayStandbyOff, 1u, __ATOMIC_RELEASE);
+    wakeScreenWaiters();
     if (sheng_backlight_display) sheng_backlight_display(false);
     if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(true);
 }
@@ -1147,11 +1273,63 @@ extern "C" void sheng_display_standby_wake_async(void) {
     __atomic_store_n(&gDisplayStandbySleep, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&gDisplayStandbyOff, 0u, __ATOMIC_RELEASE);
+    wakeScreenWaiters();
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gStandbyWorkEv)));
     const uint32_t st = __atomic_load_n(&gStandbyState, __ATOMIC_ACQUIRE);
     if (st == kStandbyAwake || st == kStandbyFaulted) {
         if (&yudi_dpu_vblank_suspend) yudi_dpu_vblank_suspend(false);
         if (sheng_backlight_display) sheng_backlight_display(true);
         if (yudi_touch_check_alive) yudi_touch_check_alive();
+    }
+}
+
+// Zero-polling screen-state transition waiter for yudi-sleepd (kern.yudi.screen_wait):
+// Blocks interruptibly until screen state bitmask differs from `seen` or `timeout_ms` elapses
+// (timeout_ms == 0 waits indefinitely until a transition or signal EINTR).
+extern "C" int yudi_screen_wait(uint32_t seen, uint32_t timeout_ms, uint32_t *out_state) {
+    if (!out_state) return 22; // EINVAL
+    uint32_t cur = currentScreenStateBits();
+    if (cur != seen) {
+        *out_state = cur;
+        return 0;
+    }
+    uint64_t endDl = 0;
+    if (timeout_ms > 0u) {
+        const uint32_t clamped = timeout_ms > 3600000u ? 3600000u : timeout_ms;
+        clock_interval_to_deadline(clamped, NSEC_PER_MSEC, &endDl);
+    }
+    for (;;) {
+        cur = currentScreenStateBits();
+        if (cur != seen) {
+            *out_state = cur;
+            return 0;
+        }
+        wait_result_t wr;
+        if (endDl) {
+            if (mach_absolute_time() >= endDl) {
+                *out_state = cur;
+                return 0;
+            }
+            assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gScreenStateEv)),
+                                 THREAD_ABORTSAFE, endDl);
+        } else {
+            assert_wait(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gScreenStateEv)),
+                        THREAD_ABORTSAFE);
+        }
+        cur = currentScreenStateBits();
+        if (cur != seen) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            *out_state = cur;
+            return 0;
+        }
+        wr = thread_block(THREAD_CONTINUE_NULL);
+        if (wr == THREAD_INTERRUPTED) {
+            *out_state = currentScreenStateBits();
+            return 4; // EINTR
+        }
+        if (wr == THREAD_TIMED_OUT) {
+            *out_state = currentScreenStateBits();
+            return 0;
+        }
     }
 }

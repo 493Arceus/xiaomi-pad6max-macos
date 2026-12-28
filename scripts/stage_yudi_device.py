@@ -204,7 +204,22 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
     (
         "extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));",
         "extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));\n"
-        "extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));",
+        "extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n"
+        "extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));",
+    ),
+    (
+        "        const unsigned thermalCap = lastThermalCap;",
+        "        unsigned effectiveThermalCap = lastThermalCap;\n"
+        "        if (&native_heat_limit_pm) {\n"
+        "            const uint32_t gpm = __atomic_load_n(&native_heat_limit_pm[3], __ATOMIC_ACQUIRE);\n"
+        "            if (gpm < 1000u) {\n"
+        "                const uint64_t gMost = (uint64_t)kGpuMHz[kGpuTop] * gpm;\n"
+        "                unsigned gTop = kGpuTop;\n"
+        "                while (gTop > 1u && (uint64_t)kGpuMHz[gTop] * 1000ull > gMost) --gTop;\n"
+        "                if (gTop < effectiveThermalCap) effectiveThermalCap = gTop;\n"
+        "            }\n"
+        "        }\n"
+        "        const unsigned thermalCap = effectiveThermalCap;",
     ),
     (
         "bool gpuVote(unsigned level) {\n"
@@ -804,16 +819,116 @@ extern volatile uint32_t yudi_dpu81_ubwc_diag[10] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern _Bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_legacy_vsync_eff_hz __attribute__((weak_import));
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern volatile uint32_t yudi_panel_standby_stats[8] __attribute__((weak_import));
+extern volatile uint32_t yudi_panel_ulps_stats[4] __attribute__((weak_import));
+extern int yudi_screen_wait(uint32_t seen, uint32_t timeout_ms, uint32_t *out_state) __attribute__((weak_import));
+extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
+struct yudi_armcpu_sleep_stats_abi {
+  uint32_t phase, entries, spurious, last_intid, last_reason, cpu_off_failures;
+  uint64_t asleep_ticks;
+  uint32_t masked, ticks, unarmed;
+};
+extern volatile struct yudi_armcpu_sleep_stats_abi armcpu_sleep_stats __attribute__((weak_import));
 extern volatile int32_t native_yudi_wifi_stats[16] __attribute__((weak_import));
 extern volatile uint32_t yudi_cdc_stats[4] __attribute__((weak_import));
+extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));
+extern volatile uint32_t sheng_power_mode __attribute__((weak_import));
+extern void sheng_power_policy_set_mode(uint32_t mode, int from_userspace) __attribute__((weak_import));
+extern volatile int32_t yudi_charge_limit_pct_cfg __attribute__((weak_import));
+extern volatile int32_t yudi_charge_bypass_cfg __attribute__((weak_import));
+extern void sheng_battery_set_charge_control(int limit_pct, int bypass) __attribute__((weak_import));
 
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
 }
+
+static int unixnu_power_mode_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  int value = &sheng_power_mode ? (int)__atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE) : 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 1) return EINVAL;
+  if (&sheng_power_policy_set_mode) sheng_power_policy_set_mode((uint32_t)value, 1);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_power_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_power_mode_sysctl, "I", "macOS Low Power Mode hint for SM8475 CPU/GPU frequency caps (0=normal, 1=low power)");
+
+static int yudi_charge_limit_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  int value = &yudi_charge_limit_pct_cfg ? (int)__atomic_load_n(&yudi_charge_limit_pct_cfg, __ATOMIC_ACQUIRE) : 100;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value != 0 && value != 100 && (value < 60 || value > 95)) return EINVAL;
+  if (!&sheng_battery_set_charge_control) return ENOTSUP;
+  const int bp = &yudi_charge_bypass_cfg ? (int)__atomic_load_n(&yudi_charge_bypass_cfg, __ATOMIC_ACQUIRE) : 0;
+  sheng_battery_set_charge_control(value == 100 ? 0 : value, bp);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_charge_limit_pct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_charge_limit_sysctl, "I", "Hardware smart charge limit percent (0/100=full, 60..95=cap via XM_PROP_SMART_CHG)");
+
+static int yudi_charge_bypass_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  int value = &yudi_charge_bypass_cfg ? (int)__atomic_load_n(&yudi_charge_bypass_cfg, __ATOMIC_ACQUIRE) : 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 1) return EINVAL;
+  if (!&sheng_battery_set_charge_control) return ENOTSUP;
+  const int lim = &yudi_charge_limit_pct_cfg ? (int)__atomic_load_n(&yudi_charge_limit_pct_cfg, __ATOMIC_ACQUIRE) : 0;
+  sheng_battery_set_charge_control(lim == 100 ? 0 : lim, value);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_charge_bypass, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_charge_bypass_sysctl, "I", "Immediate AC charge bypass toggle (0=off, 1=hold battery at current SoC)");
+
+SYSCTL_NODE(_kern, OID_AUTO, yudi, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Xiaomi Pad 6 Max 14 (yudi) power and sleep controls");
+
+static int yudi_screen_wait_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&yudi_screen_wait) return ENOTSUP;
+  uint32_t ask[2] = {~0u, 1u};
+  if (req->newptr) {
+    if (req->newlen != sizeof(ask)) return EINVAL;
+    const int in_err = SYSCTL_IN(req, ask, sizeof(ask));
+    if (in_err) return in_err;
+  }
+  uint32_t state = 0u;
+  const int rc = yudi_screen_wait(ask[0], ask[1], &state);
+  if (rc) return rc;
+  return SYSCTL_OUT(req, &state, sizeof(state));
+}
+SYSCTL_PROC(_kern_yudi, OID_AUTO, screen_wait, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_screen_wait_sysctl, "I", "Zero-polling block until screen/standby state changes ({seen,timeout_ms} -> state)");
+
+static int yudi_sleep_status_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[192];
+  const int32_t stage = &sheng_sleep_stats ? sheng_sleep_stats[0] : 0;
+  const int32_t sleeps = &sheng_sleep_stats ? sheng_sleep_stats[1] : 0;
+  const int32_t lid_w = &sheng_sleep_stats ? sheng_sleep_stats[2] : 0;
+  const int32_t pwr_w = &sheng_sleep_stats ? sheng_sleep_stats[3] : 0;
+  const uint32_t phase = &armcpu_sleep_stats ? armcpu_sleep_stats.phase : 0u;
+  const uint32_t entries = &armcpu_sleep_stats ? armcpu_sleep_stats.entries : 0u;
+  const uint32_t spur = &armcpu_sleep_stats ? armcpu_sleep_stats.spurious : 0u;
+  const uint32_t ulps_n = &yudi_panel_ulps_stats ? yudi_panel_ulps_stats[1] : 0u;
+  const int len = snprintf(text, sizeof(text),
+                           "stage=%d sleeps=%d lid=%d pwr=%d phase=%u entries=%u spurious=%u ulps=%u",
+                           stage, sleeps, lid_w, pwr_w, phase, entries, spur, ulps_n);
+  return SYSCTL_OUT(req, text, (size_t)len + 1);
+}
+SYSCTL_PROC(_kern_yudi, OID_AUTO, sleep_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_sleep_status_sysctl, "A", "SM8475 platform s2idle sleep readiness and wake source counters");
 
 static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -858,6 +973,8 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
     const uint32_t swk = &yudi_panel_standby_stats ? yudi_panel_standby_stats[2] : 0u;
     const uint32_t sfl = &yudi_panel_standby_stats ? yudi_panel_standby_stats[3] : 0u;
     const uint32_t sclk = &yudi_panel_standby_stats ? yudi_panel_standby_stats[6] : 0u;
+    const uint32_t sulps = &yudi_panel_ulps_stats ? yudi_panel_ulps_stats[1] : 0u;
+    const uint32_t eff_hz = &native_legacy_vsync_eff_hz ? __atomic_load_n(&native_legacy_vsync_eff_hz, __ATOMIC_RELAXED) : 120u;
     const int32_t wst = &native_yudi_wifi_stats ? native_yudi_wifi_stats[0] : -1;
     const int32_t wmsi = &native_yudi_wifi_stats ? native_yudi_wifi_stats[4] : 0;
     const int32_t wps = &native_yudi_wifi_stats ? native_yudi_wifi_stats[10] : 0;
@@ -866,8 +983,8 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
     const uint32_t cdtr = &yudi_cdc_stats ? yudi_cdc_stats[2] : 0u;
     const uint32_t clnk = &yudi_cdc_stats ? yudi_cdc_stats[3] : 0u;
     int n = snprintf(buf + off, cap - off,
-                     "pm panel_off=%u bl=%d buttons=(st=%d rep=%d mask=0x%x wk=%d slp=%d) standby=(st=%u slp=%u wk=%u fail=%u clk=%u) wifi=(st=%d msi=%d ps=%d) cdc=(cfg=%u ev=%u dtr=0x%x lnk=%u)\\n",
-                     poff, bl, bst, brep, (unsigned)bmask, bwake, bslp, sst, sslp, swk, sfl, sclk, wst, wmsi, wps, ccfg, cev, cdtr, clnk);
+                     "pm panel_off=%u vsync_hz=%u bl=%d buttons=(st=%d rep=%d mask=0x%x wk=%d slp=%d) standby=(st=%u slp=%u wk=%u fail=%u clk=%u ulps=%u) wifi=(st=%d msi=%d ps=%d) cdc=(cfg=%u ev=%u dtr=0x%x lnk=%u)\\n",
+                     poff, eff_hz, bl, bst, brep, (unsigned)bmask, bwake, bslp, sst, sslp, swk, sfl, sclk, sulps, wst, wmsi, wps, ccfg, cev, cdtr, clnk);
     if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&native_thermal_now && &native_thermal_info) {
@@ -876,6 +993,17 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
                      native_thermal_info[0], native_thermal_info[1],
                      native_thermal_now[0], native_thermal_now[1], native_thermal_now[2],
                      native_thermal_now[3], native_thermal_now[4], native_thermal_now[6]);
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
+  }
+  if (&native_heat_limit_pm) {
+    const uint32_t lpm = &sheng_power_mode ? __atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE) : 0u;
+    int n = snprintf(buf + off, cap - off,
+                     "heat_limit d0=%u d1=%u d2=%u gpu=%u lpm=%u\\n",
+                     __atomic_load_n(&native_heat_limit_pm[0], __ATOMIC_ACQUIRE),
+                     __atomic_load_n(&native_heat_limit_pm[1], __ATOMIC_ACQUIRE),
+                     __atomic_load_n(&native_heat_limit_pm[2], __ATOMIC_ACQUIRE),
+                     __atomic_load_n(&native_heat_limit_pm[3], __ATOMIC_ACQUIRE),
+                     lpm);
     if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&native_gpu_perf_vote) {

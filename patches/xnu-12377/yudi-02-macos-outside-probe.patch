@@ -1,0 +1,21 @@
+vm: probe every page of the memory outside the window
+
+A page that the hypervisor or the secure world keeps ended the adoption of its whole run. Only the page itself stays out now.
+
+Origin: https://github.com/yzddmr6/onepluspad-2pro-macos/blob/8ba1bacd/kernel/patches/xnu-12377.121.6/local/vm-probe-every-page-in-loader-listed-outside-memory.patch
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2347,9 +2347,9 @@ ml_adopt_outside_memory(void)
+ 			const kern_return_t kr = pmap_adopt_outside_page(pn);
+ 
+ 			if (kr == KERN_PROTECTION_FAILURE) {
+-				/* Another owner's memory: the rest of the run is left alone, so a run costs one refused load. */
+-				refused += (uint32_t)atop(end - pa);
+-				break;
++				/* Protected pages stay unmanaged; probe every page of the free run. */
++				refused++;
++				continue;
+ 			}
+ 			if (kr != KERN_SUCCESS) {
+ 				refused++;

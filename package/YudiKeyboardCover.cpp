@@ -113,7 +113,7 @@ const uint8_t kFeatureD3[] COVER_CONST = {
     0xd3, 0x01, 18, 26, 0x07, 0x95, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00
 };
 // Width = 10400 (104.00 mm), Height = 6500 (65.00 mm), minX = -5200, minY = 0, maxX = +5200, maxY = +6500
-// (matches measured yudi Nanosic 803 raw 2600 x 1625 counts at 25 counts/mm, exact 16:10 aspect).
+// (matches yudi Nanosic 803 raw 2880 x 1800 counts mapped isotropically to 16:10 104.00 x 65.00 mm).
 const uint8_t kFeatureD9[] COVER_CONST = {
     0xd9,
     0xa0, 0x28, 0x00, 0x00,

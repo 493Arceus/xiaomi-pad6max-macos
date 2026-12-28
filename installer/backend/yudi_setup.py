@@ -242,16 +242,16 @@ class InstallerApp:
                 report(step_id, percent, done_b, total_b, rate_bps, eta_s)
 
             if self.mode == "update":
-                yudi_assemble.run_update(wrapped_report, self.cancel_evt)
+                unmarked = bool(yudi_assemble.run_update(wrapped_report, self.cancel_evt))
             else:
-                yudi_assemble.run_install(wrapped_report, self.cancel_evt)
+                unmarked = bool(yudi_assemble.run_install(wrapped_report, self.cancel_evt))
 
             self.send({
                 "screen": "done",
                 "mode": self.mode,
                 "reboot_in": 10,
                 "reserved": [],
-                "unmarked": False,
+                "unmarked": unmarked,
             })
         except Exception as e:
             traceback.print_exc()

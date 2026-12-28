@@ -710,6 +710,73 @@ def patch_vmm_hide_1024_and_plus_space(unixnu: Path) -> None:
                 print(f"Patched cached {hvg_c} (vmm_hide[1024] + '+'->' ' matching)")
 
 
+def patch_ramblock_internal_ufs(unixnu: Path) -> None:
+    """Apply GuangYiDing/RamBlock#1: report UFS + Internal in Protocol Characteristics on macOS.
+
+    Without this, macOS Disk Arbitration treats the packed >2 GiB APFS Data disk as an external
+    virtual disk image instead of an internal UFS SSD.
+    """
+    rb_dir = unixnu / "drivers" / "RamBlock"
+    rb_cpp = rb_dir / "NativeRamBlock.cpp"
+    if not rb_cpp.is_file():
+        return
+    sp_h = rb_dir / "StorageProtocol.h"
+    sp_src = (
+        "// SPDX-License-Identifier: BSD-2-Clause-Patent\n"
+        "#pragma once\n"
+        "#include <IOKit/storage/IOStorageProtocolCharacteristics.h>\n"
+        "\n"
+        "// APFS probes the seed before attachStore(). Only a large seed requires the UFS store for writes.\n"
+        "// Reporting Virtual Interface would classify Data as a disk image.\n"
+        "static void ramBlockPublishProtocol(IOService *device, bool isBig) {\n"
+        "  if (!isBig) return;\n"
+        "  OSDictionary *protocol = OSDictionary::withCapacity(2);\n"
+        "  if (!protocol) return;\n"
+        "  OSString *type = OSString::withCString(\"UFS\");\n"
+        "  OSString *location = OSString::withCString(kIOPropertyInternalKey);\n"
+        "  if (type && location && protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, type) &&\n"
+        "      protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location)) {\n"
+        "    device->setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);\n"
+        "  }\n"
+        "  OSSafeReleaseNULL(location);\n"
+        "  OSSafeReleaseNULL(type);\n"
+        "  protocol->release();\n"
+        "}\n"
+    )
+    changed = False
+    if not sp_h.is_file() or sp_h.read_text(encoding="utf-8") != sp_src:
+        sp_h.write_text(sp_src, encoding="utf-8")
+        changed = True
+    txt = rb_cpp.read_text(encoding="utf-8")
+    if "ramBlockPublishProtocol" not in txt:
+        inc_old = '#include <pexpert/pexpert.h>\n#include "SparseDisk.h"'
+        inc_new = (
+            '#include <pexpert/pexpert.h>\n'
+            '#if XNU_TARGET_OS_OSX\n'
+            '#include "StorageProtocol.h"\n'
+            '#endif\n'
+            '#include "SparseDisk.h"'
+        )
+        call_old = "  OSSafeReleaseNULL(medium);\n  OSSafeReleaseNULL(characteristics);"
+        call_new = (
+            "  OSSafeReleaseNULL(medium);\n"
+            "  OSSafeReleaseNULL(characteristics);\n"
+            "#if XNU_TARGET_OS_OSX\n"
+            "  ramBlockPublishProtocol(this, isBig);\n"
+            "#endif"
+        )
+        assert inc_old in txt and call_old in txt, f"Unexpected NativeRamBlock.cpp layout in {rb_cpp}"
+        rb_cpp.write_text(txt.replace(inc_old, inc_new, 1).replace(call_old, call_new, 1), encoding="utf-8")
+        changed = True
+    if changed:
+        out_dir = unixnu / "out"
+        if out_dir.is_dir():
+            for arc in out_dir.rglob("libRamBlock.a"):
+                shutil.rmtree(arc.parent, ignore_errors=True)
+                print(f"Cleared cached RamBlock archive dir {arc.parent}")
+        print(f"Patched {rb_dir} (RamBlock UFS + Internal Protocol Characteristics)")
+
+
 def patch_launchd_removable_view(unixnu: Path) -> None:
     """Idempotently patch cached bsd/vfs/vfs_syscalls.c for incremental builds (UniXNU-sheng#296)."""
     out_dir = unixnu / "out"
@@ -762,6 +829,7 @@ def main() -> int:
         patch_profile_toml(unixnu)
         patch_outside_window_cache_sync(unixnu)
         patch_apple_keystore_pr10(unixnu)
+        patch_ramblock_internal_ufs(unixnu)
         patch_vmm_hide_1024_and_plus_space(unixnu)
     if args.mode in ("post-fetch", "all"):
         patch_native_ufs_and_smmu(unixnu)
@@ -769,6 +837,7 @@ def main() -> int:
         patch_bootstrap_and_sectalign(unixnu)
         patch_outside_window_cache_sync(unixnu)
         patch_apple_keystore_pr10(unixnu)
+        patch_ramblock_internal_ufs(unixnu)
         patch_vmm_hide_1024_and_plus_space(unixnu)
         patch_launchd_removable_view(unixnu)
         patch_prepare_xnu_source_mirrors(unixnu)

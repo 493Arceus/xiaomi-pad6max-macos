@@ -241,7 +241,10 @@ def _add_clean_user_and_settings(os_root: Path, data_root: Path, username: str =
             "shell": ["/bin/zsh"],
             "generateduid": [guid],
             "passwd": ["********"],
-            "authentication_authority": [";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>"],
+            "authentication_authority": [
+                ";ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>",
+                ";DisabledTags;SecureToken",
+            ],
             "ShadowHashData": [shadow],
             "_writers_passwd": [username],
             "_writers_realname": [username],
