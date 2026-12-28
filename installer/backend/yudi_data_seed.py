@@ -299,6 +299,7 @@ def build_data_seed_from_os_window(
 ) -> Path:
     """Create a real ~20 MiB DBRDISK1 APFS Data seed from userdata's decrypted OS window."""
     subprocess.run(["modprobe", "apfs"], check=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
     gib = compute_data_gib(userdata_bytes)
     raw_img = work_dir / "data-seed-raw.img"
     raw_img.unlink(missing_ok=True)

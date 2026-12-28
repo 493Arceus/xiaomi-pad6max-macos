@@ -108,14 +108,22 @@ class HttpRangeFile:
         if self.pos >= self.size:
             return b""
         end = self.size - 1 if n < 0 else min(self.size - 1, self.pos + n - 1)
-        req = urllib.request.Request(
-            self.url,
-            headers={"Range": f"bytes={self.pos}-{end}", "User-Agent": "yudi-installer/1.0"},
-        )
-        with urllib.request.urlopen(req, timeout=60) as r:
-            data = r.read()
-        self.pos += len(data)
-        return data
+        last_err = None
+        for attempt in range(4):
+            try:
+                req = urllib.request.Request(
+                    self.url,
+                    headers={"Range": f"bytes={self.pos}-{end}", "User-Agent": "yudi-installer/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    data = r.read()
+                self.pos += len(data)
+                return data
+            except Exception as e:
+                last_err = e
+                if attempt < 3:
+                    time.sleep(2 * (attempt + 1))
+        raise RuntimeError(f"Apple CDN Range read failed at {self.pos}: {last_err}") from last_err
 
 
 def parse_im4p_payload(raw: bytes) -> bytes:
@@ -231,30 +239,50 @@ def extract_existing_boot_payload(slot: str, out_dir: Path) -> dict[str, Path]:
     fat_img = out_dir / "existing-payload.fat"
     fat_img.write_bytes(raw[idx + hdr_len : idx + hdr_len + fat_len])
     ext_dir = out_dir / "existing-payloads"
+    shutil.rmtree(ext_dir, ignore_errors=True)
     ext_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1", GCONV_PATH="/usr/lib/aarch64-linux-gnu/gconv")
-    subprocess.run(["mcopy", "-i", str(fat_img), "-s", "-o", "::/EFI/UniXNU/Payloads/*", str(ext_dir)], env=env, check=True)
+    subprocess.run(
+        ["mcopy", "-i", str(fat_img), "-s", "-o", "::/EFI/UniXNU/Payloads/*", str(ext_dir)],
+        env=env, stdin=subprocess.DEVNULL, check=True,
+    )
     return {p.name: p for p in ext_dir.iterdir() if p.is_file()}
 
 
 def download_url(url: str, dest: Path, expected_sha: str | None = None) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "yudi-installer/1.0"})
-    h = hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=180) as r, dest.open("wb") as out:
-        while True:
-            buf = r.read(1 << 20)
-            if not buf:
-                break
-            out.write(buf)
-            h.update(buf)
-    if expected_sha and h.hexdigest().lower() != expected_sha.lower():
-        dest.unlink(missing_ok=True)
-        raise RuntimeError(f"SHA-256 mismatch for {dest.name}: got {h.hexdigest()} != {expected_sha}")
-    return dest
+    if expected_sha and dest.is_file():
+        h_old = hashlib.sha256()
+        with dest.open("rb") as f:
+            while chunk := f.read(1 << 20):
+                h_old.update(chunk)
+        if h_old.hexdigest().lower() == expected_sha.lower():
+            return dest
+    last_err = None
+    for attempt in range(8):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "yudi-installer/1.0"})
+            h = hashlib.sha256()
+            with urllib.request.urlopen(req, timeout=45) as r, dest.open("wb") as out:
+                while True:
+                    buf = r.read(256 << 10)
+                    if not buf:
+                        break
+                    out.write(buf)
+                    h.update(buf)
+            if expected_sha and h.hexdigest().lower() != expected_sha.lower():
+                dest.unlink(missing_ok=True)
+                raise RuntimeError(f"SHA-256 mismatch for {dest.name}: got {h.hexdigest()} != {expected_sha}")
+            return dest
+        except Exception as e:
+            last_err = e
+            dest.unlink(missing_ok=True)
+            if attempt < 7:
+                time.sleep(min(10, 2 * (attempt + 1)))
+    raise RuntimeError(f"Download failed for {url}: {last_err}") from last_err
 
 
-def fetch_github_prebuilts(work: Path) -> dict[str, Path]:
+def fetch_github_prebuilts(work: Path, need_userland: bool = True) -> dict[str, Path]:
     base = RELEASE_BASE
     try:
         sums_path = download_url(f"{base}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS")
@@ -276,14 +304,18 @@ def fetch_github_prebuilts(work: Path) -> dict[str, Path]:
     k_name = pick_name("yudi-prebuilt-kernel", ".tar.zst")
     b_name = pick_name("yudi-prebuilt-boot", ".tar.gz")
     u_name = pick_name("yudi-prebuilt-userland", ".tar.gz")
+    want = (k_name, b_name, u_name) if need_userland else (k_name, b_name)
     out = {}
-    for name in (k_name, b_name, u_name):
+    for name in want:
         try:
             out[name] = download_url(f"{base}/{name}", work / name, expected_sha=sums.get(name))
         except Exception:
-            out[name] = download_url(f"{RELEASE_FALLBACK}/{name}", work / name, expected_sha=sums.get(name))
+            if base != RELEASE_FALLBACK and "-v1.0.1." in name:
+                out[name] = download_url(f"{RELEASE_FALLBACK}/{name}", work / name, expected_sha=sums.get(name))
+            else:
+                raise
 
-    # Unpack prebuilt kernel, boot, and userland
+    # Unpack prebuilt kernel, boot, and (if needed) userland
     k_dir = work / "prebuilt-kernel"
     b_dir = work / "prebuilt-boot"
     u_dir = work / "prebuilt-userland"
@@ -292,8 +324,9 @@ def fetch_github_prebuilts(work: Path) -> dict[str, Path]:
     subprocess.run(["sh", "-c", f"zstd -dc '{out[k_name]}' | tar -xf - -C '{k_dir}'"], check=True)
     with tarfile.open(out[b_name], "r:gz") as tf:
         tf.extractall(b_dir)
-    with tarfile.open(out[u_name], "r:gz") as tf:
-        tf.extractall(u_dir)
+    if need_userland:
+        with tarfile.open(out[u_name], "r:gz") as tf:
+            tf.extractall(u_dir)
     uefi_fd = (
         next(b_dir.rglob("SILICIUM_UEFI_yudi_darwinboot_multiram_16k.fd"), None)
         or next(b_dir.rglob("SILICIUM_UEFI_yudi_darwinboot_10g_16k.fd"))
@@ -504,7 +537,7 @@ def run_update(report, cancel_evt) -> None:
     existing = extract_existing_boot_payload(slot, WORK)
 
     report("download", 15, 0, 50 << 20, None, 30)
-    pre = fetch_github_prebuilts(WORK)
+    pre = fetch_github_prebuilts(WORK, need_userland=False)
     rf = HttpRangeFile(IPSW_URL)
     with zipfile.ZipFile(rf) as zf:
         kc_im4p = extract_ipsw_member(zf, IPSW_SMALL["kernelcache"][0], WORK / "kernelcache.release.mac17j", report, cancel_evt, 15 << 20, 50 << 20)
@@ -541,7 +574,7 @@ def run_update(report, cancel_evt) -> None:
         "--trustcache", str(existing["kernel.macho.trustcache"]),
         "--mkbootimg", "/opt/yudi/mkbootimg_v4.py",
         "--out-dir", str(WORK / "boot-out"),
-        "--size-mib", "184",
+        "--size-mib", "188",
         "--kernel-args", STAGE153_KERNEL_ARGS,
     ]
     if addon_out.is_file():
@@ -706,7 +739,7 @@ def run_install(report, cancel_evt) -> None:
         "--data-ramdisk", str(seed_out),
         "--mkbootimg", "/opt/yudi/mkbootimg_v4.py",
         "--out-dir", str(WORK / "boot-out"),
-        "--size-mib", "184",
+        "--size-mib", "188",
         "--kernel-args", STAGE153_KERNEL_ARGS,
     ], check=True)
     write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)

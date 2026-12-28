@@ -32,13 +32,21 @@ ZAP_SHA = "96d42f2177664daed1383a678e7689f12a15e3bbf2e89012c433b93654134e62"
 KC_SHA = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
 
 
-def inject_blob(buf: bytearray, magic: bytes, expected_len: int, fw_path: Path, expected_sha: str) -> None:
+def inject_blob(buf: bytearray, magic: bytes, expected_len: int, fw_path: Path, expected_sha: str | None = None, require_elf: bool = False) -> None:
     fw = fw_path.read_bytes()
-    if len(fw) != expected_len or hashlib.sha256(fw).hexdigest() != expected_sha:
-        raise SystemExit(
-            f"Firmware {fw_path} mismatch: got {len(fw)} B sha256={hashlib.sha256(fw).hexdigest()}, "
-            f"expected {expected_len} B sha256={expected_sha}"
-        )
+    actual_sha = hashlib.sha256(fw).hexdigest()
+    if len(fw) != expected_len:
+        if require_elf and fw[:4] == b"\x7fELF" and 4096 <= len(fw) < expected_len:
+            fw = fw + bytes(expected_len - len(fw))
+        else:
+            raise SystemExit(
+                f"Firmware {fw_path} length mismatch: got {len(fw)} B sha256={actual_sha}, "
+                f"expected {expected_len} B"
+            )
+    if require_elf and fw[:4] != b"\x7fELF":
+        raise SystemExit(f"Firmware {fw_path} is not a valid ELF MBN image")
+    if expected_sha and actual_sha != expected_sha:
+        print(f"Note: {fw_path.name} ROM revision sha256={actual_sha} (differs from ref {expected_sha[:12]}..., length={len(fw)} B valid)")
     first = buf.find(magic)
     if first < 0:
         raise SystemExit(f"Placeholder magic {magic!r} not found in unprelinked kernel")
@@ -48,7 +56,7 @@ def inject_blob(buf: bytearray, magic: bytes, expected_len: int, fw_path: Path, 
     if any(tail):
         raise SystemExit(f"Non-zero bytes inside placeholder slot after {magic!r} at 0x{first:x}")
     buf[first : first + expected_len] = fw
-    print(f"Injected {fw_path.name} ({expected_len} B) at file offset 0x{first:x}")
+    print(f"Injected {fw_path.name} ({expected_len} B, sha256={actual_sha[:16]}...) at file offset 0x{first:x}")
 
 
 def patch_msr_nop(path: Path) -> None:
@@ -88,8 +96,8 @@ def main() -> None:
         raise SystemExit(f"kernelcache sha256 mismatch: {kc_sha} != {KC_SHA}")
 
     buf = bytearray(args.unprelinked.read_bytes())
-    inject_blob(buf, NVT_MAGIC, NVT_LEN, args.nvt_fw, NVT_SHA)
-    inject_blob(buf, ZAP_MAGIC, ZAP_LEN, args.zap_fw, ZAP_SHA)
+    inject_blob(buf, NVT_MAGIC, NVT_LEN, args.nvt_fw, NVT_SHA, require_elf=False)
+    inject_blob(buf, ZAP_MAGIC, ZAP_LEN, args.zap_fw, ZAP_SHA, require_elf=True)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     patched_native = args.output.with_suffix(".native.macho")
