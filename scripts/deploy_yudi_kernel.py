@@ -39,7 +39,7 @@ DEFAULT_KERNEL_ARGS = (
     "offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 "
     "offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 "
     "offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-phase=4 "
-    "aks=1 aks-data-identity=2 aks-keybag=1 offline-hid-input=1 offline-hid-home=1 "
+    "aks=1 uefi-watchdog=0 offline-hid-input=1 offline-hid-home=1 "
     "touch=4 touch-hid=1 touch-poll=1 keyboard=1 keyboard-rails=1 keyboard-hall=1 "
     "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 dpu-vblank=0 "
     "cpufreq=4 cpufreq-mem-bcm=1 cpufreq-e-min=691 vsync=120 vsync-fixed=1 "

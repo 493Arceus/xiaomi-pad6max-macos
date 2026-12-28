@@ -1117,11 +1117,15 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         for sym in (
             "boot_reset_clear_reason_internal",
             "boot_reset_bootloader_marked",
+            "BOOT_LOG_BOOTLOADER_MARK_REPLS",
+            "if (autoreset && &boot_reset_mark_bootloader)",
             "BR_REBOOT_CELL",
             "BR_REBOOT_MASK",
             "kPERestartCPU",
         ):
             self.assertIn(sym, stg)
+        dep = (REPO / "scripts/deploy_yudi_kernel.py").read_text(encoding="utf-8")
+        self.assertIn("uefi-watchdog=0", dep)
 
         # 2. Verify yudi-bootlock.c compiles cleanly with strict warnings and enforces autologin + per-boot stamp guards
         bootlock_c = REPO / "tools/yudi-bootlock.c"

@@ -581,6 +581,13 @@ BOOT_RESET_16K_REPLS: list[tuple[str, str]] = [
     ),
 ]
 
+BOOT_LOG_BOOTLOADER_MARK_REPLS: list[tuple[str, str]] = [
+    (
+        "    if (&boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);",
+        "    if (autoreset && &boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);",
+    ),
+]
+
 ADSP_PROBE_16K_REPLS: list[tuple[str, str]] = [
     (
         "bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache) {\n"
@@ -1380,6 +1387,7 @@ def stage_device(
     # and DisplayTimingProbe.cpp so ml_io_unmap and IODeviceMemory::withRange work on both 4K and 16K.
     for rel, repls in (
         ("package/BootReset.c", BOOT_RESET_16K_REPLS),
+        ("package/BootLog.c", BOOT_LOG_BOOTLOADER_MARK_REPLS),
         ("package/AdspProbe.cpp", ADSP_PROBE_16K_REPLS),
         ("package/DisplayTimingProbe.cpp", DISPLAY_TIMING_16K_REPLS),
     ):
