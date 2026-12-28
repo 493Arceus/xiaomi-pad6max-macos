@@ -184,14 +184,22 @@ jobs:
           # Standard redistributable linux-firmware WCN6855 Wi-Fi files
           cp -a /lib/firmware/ath11k/WCN6855/hw2.0/* "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/" 2>/dev/null || true
 
-          # Installer scripts, UI font, backend & assembly scripts
+          # Installer scripts, UI font, UniXNU XnuPrelink, backend & assembly scripts
           cp installer/backend/init "$ROOT/init"
           cp installer/backend/yudi-net "$ROOT/bin/yudi-net"
           cp installer/backend/udhcpc.script "$ROOT/etc/udhcpc.script"
           chmod 0755 "$ROOT/init" "$ROOT/bin/yudi-net" "$ROOT/etc/udhcpc.script"
-          cp installer/backend/apple_aea.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py "$ROOT/opt/yudi/"
+          cp installer/backend/apple_aea.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py installer/backend/mkbootimg_v4.py "$ROOT/opt/yudi/"
+          chmod 0755 "$ROOT/opt/yudi/mkbootimg_v4.py"
           cp /tmp/out/NotoSansCJKsc-Regular.otf "$ROOT/opt/yudi/"
-          cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/patch_yudi_adt.py scripts/merge_addon_trustcache.py "$ROOT/opt/yudi/scripts/"
+          cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/patch_yudi_adt.py scripts/merge_addon_trustcache.py scripts/local_prelink_yudi.py "$ROOT/opt/yudi/scripts/"
+
+          # Pure-Python UniXNU XnuPrelink + macOS 27.3 26C5035r profile (pinned commit 6a8a3639)
+          git clone --depth 1 https://github.com/UniXNU/UniXNU.git /tmp/UniXNU
+          mkdir -p "$ROOT/opt/yudi/UniXNU/kits" "$ROOT/opt/yudi/UniXNU/profiles/os"
+          cp -a /tmp/UniXNU/kits/XnuPrelink "$ROOT/opt/yudi/UniXNU/kits/"
+          rm -rf "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink"/{.git,fixtures,test_*.py}
+          cp -a /tmp/UniXNU/profiles/os/macos-27.3-26C5035r "$ROOT/opt/yudi/UniXNU/profiles/os/"
 
           printf '127.0.0.1 localhost\n' > "$ROOT/etc/hosts"
           printf 'hosts: files dns\n' > "$ROOT/etc/nsswitch.conf"

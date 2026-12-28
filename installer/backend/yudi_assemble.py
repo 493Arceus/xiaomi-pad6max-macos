@@ -5,36 +5,40 @@
 Downloads ONLY official Apple macOS 27.3 slices directly from updates.cdn-apple.com
 (decrypted on-device via pure-Python apple_aea.py) and open-source prebuilts from
 a414339491-source/xiaomi-pad6max-macos Releases, reads legal device-specific DTB &
-WCN6855 firmware from the tablet's own untouched vendor_boot & modem partitions,
+WCN6855/NT36532/a730_zap firmware from the tablet's own untouched partitions,
 assembles SHNGROOT v2 + prelinked 16K boot.img, and flashes userdata & boot_<slot>.
 """
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path
 
 sys.path.insert(0, "/opt/yudi")
 sys.path.insert(0, "/opt/yudi/scripts")
-sys.path.insert(0, "/opt/yudi/XnuPrelink")
-import apple_aea  # noqa: E402
+from build_yudi_v15_addon import STRIPPED_LEGACY_PLISTS, build_hidpi_override_xml, read_addon, write_addon  # noqa: E402
 
 RELEASE_BASE = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.1"
 IPSW_URL = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
 WORK = Path("/tmp/yudi-work")
 PART_DIR = Path("/dev/disk/by-partlabel")
+FW_DIR = Path("/lib/firmware/qcom/sm8475/Xiaomi/yudi")
+UNIXNU_DIR = Path("/opt/yudi/UniXNU")
 
-# Exact verified 26C5035r IPSW member paths & SHA-256 digests (from Apple official IPSW)
+# Exact verified 26C5035r IPSW member paths & SHA-256 digests
 IPSW_SMALL = {
     "kernelcache": ("kernelcache.release.mac17j", "66bbe2fa3edfae6fe7b479ce78a7e3935ea29ae2f155e0f4ef45cd5b03594720"),
     "devicetree": ("Firmware/all_flash/DeviceTree.k114cap.im4p", "7810505c5da4894725aed79b21ba673d651fc9fddaf04aafce58ab6f8cd65797"),
@@ -42,12 +46,18 @@ IPSW_SMALL = {
     "tc_sys": ("Firmware/141-22145-021.dmg.aea.trustcache", "613d7972025f35c9b22993032fb4643fc7d9df9253778d6cd0734af9a19dff99"),
     "tc_app": ("Firmware/141-22106-021.dmg.trustcache", "ec5028bf90a6341a267f37356573a007fdbb9b5a2574eb9eae019715b589523c"),
 }
-IPSW_VOLUMES = [
-    ("OS", "141-22233-021.dmg.aea", True, "84581E99-85BE-4957-AC53-2947E887B3E4", 14493417472, 1048576),
-    ("SystemOS", "141-22145-021.dmg.aea", True, "6678E466-2F88-4C56-9408-DC7361BAA0BA", 2917138432, 14494466048),
-    ("App", "141-22106-021.dmg", False, "F2AEA010-C8EB-4AF8-92A9-4B90781CD668", 54525952, 17411604480),
+# Exact verified SHNGROOT v2 volume layout matching userdata-root.json
+SHNG_VOLUMES = [
+    ("OS", "141-22233-021.dmg.aea", True, "84581E99-85BE-4957-AC53-2947E887B3E4",
+     14493417472, 1048576, 17466130432, 113229824,
+     "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70"),
+    ("SystemOS", "141-22145-021.dmg.aea", True, "6678E466-2F88-4C56-9408-DC7361BAA0BA",
+     2917138432, 14494466048, 17579376640, 22790144,
+     "14330ed990fe7022114b10718f4defe3049d49b6e5d52fd3ac71a487541cd1f3"),
+    ("App", "141-22106-021.dmg", False, "F2AEA010-C8EB-4AF8-92A9-4B90781CD668",
+     54525952, 17411604480, 17602445312, 425984,
+     "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1"),
 ]
-
 STAGE153_KERNEL_ARGS = (
     "kt_fixed_zones=120 use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 "
     "offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 "
@@ -67,7 +77,9 @@ class HttpRangeFile:
     """Minimal seekable HTTP Range reader for zipfile over Apple CDN HTTPS."""
 
     def __init__(self, url: str) -> None:
-        self.url = apple_aea.official(url)
+        if not url.startswith("https://updates.cdn-apple.com/"):
+            raise ValueError(f"not an official Apple HTTPS URL: {url}")
+        self.url = url
         req = urllib.request.Request(self.url, method="HEAD", headers={"User-Agent": "yudi-installer/1.0"})
         with urllib.request.urlopen(req, timeout=30) as r:
             self.size = int(r.headers["Content-Length"])
@@ -105,6 +117,54 @@ class HttpRangeFile:
         return data
 
 
+def parse_im4p_payload(raw: bytes) -> bytes:
+    """Parse ASN.1 DER IM4P container and return the inner payload bytes."""
+    def read_tlv(buf: bytes, off: int) -> tuple[int, bytes, int]:
+        tag = buf[off]
+        off += 1
+        ln = buf[off]
+        off += 1
+        if ln & 0x80:
+            n = ln & 0x7F
+            ln = int.from_bytes(buf[off : off + n], "big")
+            off += n
+        return tag, buf[off : off + ln], off + ln
+
+    tag, seq, _ = read_tlv(raw, 0)
+    if tag != 0x30:
+        raise RuntimeError("Invalid IM4P ASN.1 SEQUENCE")
+    pos = 0
+    _, magic, pos = read_tlv(seq, pos)
+    if magic != b"IM4P":
+        raise RuntimeError(f"Expected IM4P magic, got {magic!r}")
+    _, _typ, pos = read_tlv(seq, pos)
+    _, _desc, pos = read_tlv(seq, pos)
+    _, payload, _ = read_tlv(seq, pos)
+    return payload
+
+
+def decompress_im4p_lzfse(im4p_path: Path, out_path: Path, max_out: int) -> Path:
+    """Decompress Apple IM4P LZFSE payload (kernelcache or DeviceTree) via liblzfse.so."""
+    payload = parse_im4p_payload(im4p_path.read_bytes())
+    if payload[:4] not in (b"bvx2", b"bvxn", b"bvx1", b"bvx-"):
+        out_path.write_bytes(payload)
+        return out_path
+    lib_name = ctypes.util.find_library("lzfse") or "/usr/lib/aarch64-linux-gnu/liblzfse.so.1"
+    lib = ctypes.CDLL(lib_name)
+    lib.lzfse_decode_scratch_size.restype = ctypes.c_size_t
+    lib.lzfse_decode_buffer.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+    ]
+    lib.lzfse_decode_buffer.restype = ctypes.c_size_t
+    scratch = ctypes.create_string_buffer(lib.lzfse_decode_scratch_size())
+    out_buf = ctypes.create_string_buffer(max_out)
+    n = lib.lzfse_decode_buffer(out_buf, max_out, payload, len(payload), scratch)
+    if n <= 0 or n >= max_out:
+        raise RuntimeError(f"LZFSE decode failed for {im4p_path.name} (n={n})")
+    out_path.write_bytes(out_buf.raw[:n])
+    return out_path
+
+
 def current_slot() -> str:
     cmdline = Path("/run/yudi/cmdline").read_text(errors="ignore") if Path("/run/yudi/cmdline").is_file() else ""
     for tok in cmdline.split():
@@ -128,18 +188,12 @@ def extract_stock_dtb_from_vendor_boot(slot: str, out_dtb: Path) -> Path:
             raise RuntimeError("vendor_boot header magic != VNDRBOOT")
         page_sz, _, _, vrd_sz = struct.unpack_from("<4I", hdr, 12)
         dtb_sz = struct.unpack_from("<I", hdr, 2100)[0]
-        if page_sz == 0:
-            page_sz = 4096
-        # Vendor boot v3/v4 layout: header pages + vendor_ramdisk pages + dtb pages
-        def align(x: int) -> int:
-            return ((x + page_sz - 1) // page_sz) * page_sz
-        dtb_off = align(2128) + align(vrd_sz)
-        f.seek(dtb_off)
+        page_sz = page_sz or 4096
+        align = lambda x: ((x + page_sz - 1) // page_sz) * page_sz
+        f.seek(align(2128) + align(vrd_sz))
         blob = f.read(dtb_sz)
 
-    # Scan concatenated DTBs in vendor_boot for SM8475 CapeP (0x213)
-    pos = 0
-    best = b""
+    pos, best = 0, b""
     while pos + 8 <= len(blob):
         if blob[pos : pos + 4] != b"\xd0\x0d\xfe\xed":
             nxt = blob.find(b"\xd0\x0d\xfe\xed", pos + 1)
@@ -147,23 +201,45 @@ def extract_stock_dtb_from_vendor_boot(slot: str, out_dtb: Path) -> Path:
                 break
             pos = nxt
         sz = struct.unpack_from(">I", blob, pos + 4)[0]
+        if sz < 64 or pos + sz > len(blob):
+            pos += 4
+            continue
         cand = blob[pos : pos + sz]
-        if b"yudi" in cand or b"qcom,capep" in cand or sz > len(best):
+        # Match SM8475 CapeP (qcom,msm-id = <0x213 0x10000>) specifically!
+        if b"\x00\x00\x02\x13\x00\x01\x00\x00" in cand[:1024]:
             best = cand
-            if b"qcom,capep" in cand or (400000 < sz < 600000):
-                break
-        pos += max(4, sz)
+            break
+        if sz > len(best):
+            best = cand
+        pos += sz
     if len(best) < 300000 or best[:4] != b"\xd0\x0d\xfe\xed":
         raise RuntimeError(f"Failed to locate valid SM8475 DTB inside {vb}")
     out_dtb.write_bytes(best)
     return out_dtb
 
 
+def extract_existing_boot_payload(slot: str, out_dir: Path) -> dict[str, Path]:
+    """Extract existing PONGFAT1 Payloads/* files from current boot_<slot> for lossless update."""
+    boot_dev = PART_DIR / f"boot_{slot}"
+    raw = boot_dev.read_bytes()
+    idx = raw.find(b"PONGFAT1")
+    if idx < 0:
+        raise RuntimeError(f"boot_{slot} does not contain an existing UniXNU PONGFAT1 payload; use full install")
+    _, _, hdr_len, fat_len, _ = struct.unpack_from("<8sIIQI", raw, idx)
+    fat_img = out_dir / "existing-payload.fat"
+    fat_img.write_bytes(raw[idx + hdr_len : idx + hdr_len + fat_len])
+    ext_dir = out_dir / "existing-payloads"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
+    subprocess.run(["mcopy", "-i", str(fat_img), "-s", "-o", "::/EFI/UniXNU/Payloads/*", str(ext_dir)], env=env, check=True)
+    return {p.name: p for p in ext_dir.iterdir() if p.is_file()}
+
+
 def download_url(url: str, dest: Path, expected_sha: str | None = None) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": "yudi-installer/1.0"})
     h = hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=120) as r, dest.open("wb") as out:
+    with urllib.request.urlopen(req, timeout=180) as r, dest.open("wb") as out:
         while True:
             buf = r.read(1 << 20)
             if not buf:
@@ -186,7 +262,24 @@ def fetch_github_prebuilts(work: Path) -> dict[str, Path]:
     out = {}
     for name in ("yudi-prebuilt-kernel-v1.0.1.tar.zst", "yudi-prebuilt-boot-v1.0.1.tar.gz", "yudi-prebuilt-userland-v1.0.1.tar.gz"):
         out[name] = download_url(f"{RELEASE_BASE}/{name}", work / name, expected_sha=sums.get(name))
-    return out
+
+    # Unpack prebuilt kernel, boot, and userland
+    k_dir = work / "prebuilt-kernel"
+    b_dir = work / "prebuilt-boot"
+    u_dir = work / "prebuilt-userland"
+    for d in (k_dir, b_dir, u_dir):
+        d.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["sh", "-c", f"zstd -dc '{out['yudi-prebuilt-kernel-v1.0.1.tar.zst']}' | tar -xf - -C '{k_dir}'"], check=True)
+    with tarfile.open(out["yudi-prebuilt-boot-v1.0.1.tar.gz"], "r:gz") as tf:
+        tf.extractall(b_dir)
+    with tarfile.open(out["yudi-prebuilt-userland-v1.0.1.tar.gz"], "r:gz") as tf:
+        tf.extractall(u_dir)
+    return {
+        "unprelinked": next(k_dir.rglob("mach.development.bcm2837.unstripped.noctf")),
+        "uefi_fd": next(b_dir.rglob("SILICIUM_UEFI_yudi_darwinboot_10g_16k.fd")),
+        "bootshim": next(b_dir.rglob("BootShim.bin")),
+        "userland_dir": u_dir,
+    }
 
 
 def extract_ipsw_member(zf: zipfile.ZipFile, member: str, dest: Path, report=None, cancel_evt=None, base_done=0, grand_total=1) -> Path:
@@ -206,11 +299,160 @@ def extract_ipsw_member(zf: zipfile.ZipFile, member: str, dest: Path, report=Non
             if report:
                 dt = max(0.5, time.monotonic() - t0)
                 rate = int(done / dt)
-                pct = 10 + int(60 * (base_done + done) / max(1, grand_total))
+                pct = 10 + int(55 * (base_done + done) / max(1, grand_total))
                 rem = max(0, grand_total - (base_done + done))
                 eta = int(rem / rate) if rate > 0 else None
                 report("download", pct, base_done + done, grand_total, rate, eta)
     return dest
+
+
+def stream_ipsw_member_to_dev(zf: zipfile.ZipFile, member: str, dev: Path, offset: int, report=None, cancel_evt=None, base_done=0, grand_total=1) -> int:
+    """Stream a large IPSW member straight to a block device offset (avoids tmpfs RAM exhaustion)."""
+    info = zf.getinfo(member)
+    t0 = time.monotonic()
+    done = 0
+    with zf.open(info) as src, dev.open("r+b", buffering=0) as dst:
+        dst.seek(offset)
+        while True:
+            if cancel_evt and cancel_evt.is_set():
+                raise RuntimeError("用户取消了下载")
+            chunk = src.read(4 << 20)
+            if not chunk:
+                break
+            dst.write(chunk)
+            done += len(chunk)
+            if report:
+                dt = max(0.5, time.monotonic() - t0)
+                rate = int(done / dt)
+                pct = 10 + int(55 * (base_done + done) / max(1, grand_total))
+                rem = max(0, grand_total - (base_done + done))
+                eta = int(rem / rate) if rate > 0 else None
+                report("download", pct, base_done + done, grand_total, rate, eta)
+        dst.flush()
+        os.fsync(dst.fileno())
+    return done
+
+
+def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, cancel_evt) -> Path:
+    """Download/decrypt OS, SystemOS, App directly onto userdata, vroot-hash & sign with fresh RSA-3072 key."""
+    ud = PART_DIR / "userdata"
+    if not ud.exists():
+        raise RuntimeError("Missing /dev/disk/by-partlabel/userdata")
+    subprocess.run(["blockdev", "--setrw", str(ud)], check=False)
+    ud_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(ud)], text=True).strip())
+    scratch_off = ud_bytes - (16 << 30)  # Use upper 16 GiB tail of userdata as AEA staging buffer!
+    if scratch_off < 32 << 30:
+        raise RuntimeError(f"userdata too small ({ud_bytes} B) for in-place AEA staging")
+
+    # Generate fresh local ephemeral owner RSA-3072 key
+    priv = work / "owner.pem"
+    pub = work / "owner-pub.pem"
+    subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out", str(priv)], check=True)
+    subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)], check=True)
+    mod_line = subprocess.check_output(["openssl", "rsa", "-pubin", "-in", str(pub), "-modulus", "-noout"], text=True)
+    modulus = bytes.fromhex(mod_line.strip().split("=", 1)[1])
+    anchor = b"VROOTKEY" + modulus + b"\x01\x00\x01"
+    key_bin = work / "trusted-key.bin"
+    key_bin.write_bytes(anchor)
+
+    grand_total = 13_950_000_000
+    base_done = 50 << 20
+    signed_headers = []
+    manifest_entries = []
+
+    for name, member, is_aea, vol_uuid, plain_sz, win_off, tbl_off, tbl_sz, expected_sha in SHNG_VOLUMES:
+        if is_aea:
+            aea_sz = stream_ipsw_member_to_dev(zf, member, ud, scratch_off, report, cancel_evt, base_done, grand_total)
+            base_done += aea_sz
+            report("assemble", 70)
+            subprocess.run(["losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
+            subprocess.run(["losetup", "-r", "-o", str(scratch_off), "--sizelimit", str(aea_sz), "/dev/loop1", str(ud)], check=True)
+            try:
+                import apple_aea
+                _, _, vals = apple_aea.metadata("/dev/loop1")
+                pem = apple_aea.fcs_key_pem(vals)
+                key = apple_aea.archive_key(vals, pem)
+                dec_sz, dec_sha = apple_aea.decrypt("/dev/loop1", str(ud), key, offset=win_off)
+            finally:
+                subprocess.run(["losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
+            if dec_sz != plain_sz or dec_sha != expected_sha:
+                raise RuntimeError(f"{name}: decrypted mismatch ({dec_sz} B, {dec_sha})")
+        else:
+            got_sz = stream_ipsw_member_to_dev(zf, member, ud, win_off, report, cancel_evt, base_done, grand_total)
+            base_done += got_sz
+            if got_sz != plain_sz:
+                raise RuntimeError(f"{name}: size mismatch ({got_sz} != {plain_sz})")
+
+        # Hash window directly off UFS via /dev/loop1 with native ARM64 C vroot_fast!
+        subprocess.run(["losetup", "-r", "-o", str(win_off), "--sizelimit", str(plain_sz), "/dev/loop1", str(ud)], check=True)
+        try:
+            vroot_tbl = work / f"{name}.vroot"
+            hdr_bin = work / f"{name}.hdr"
+            sig_bin = work / f"{name}.sig"
+            subprocess.run(["/bin/vroot_fast", "hash", "/dev/loop1", str(key_bin), vol_uuid, "1", str(vroot_tbl), str(hdr_bin)], check=True)
+            subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(priv), "-out", str(sig_bin), str(hdr_bin)], check=True)
+            signed_hdr = hdr_bin.read_bytes() + sig_bin.read_bytes()
+            signed_headers.append(signed_hdr)
+            # Write .vroot hash table directly to its SHNGROOT v2 slot
+            tbl_data = vroot_tbl.read_bytes()
+            with ud.open("r+b", buffering=0) as f:
+                f.seek(tbl_off)
+                f.write(tbl_data)
+                os.fsync(f.fileno())
+            manifest_entries.append((name, win_off, plain_sz, bytes.fromhex(expected_sha)))
+            manifest_entries.append((f"{name}.vroot", tbl_off, len(tbl_data), hashlib.sha256(tbl_data).digest()))
+            vroot_tbl.unlink(missing_ok=True)
+        finally:
+            subprocess.run(["losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
+
+    # Atomically write 4096-byte SHNGROOT v2 header at offset 0 LAST!
+    total_img_bytes = 17603493888
+    shng = bytearray(4096)
+    struct.pack_into("<8sIIQ", shng, 0, b"SHNGROOT", 2, len(manifest_entries), total_img_bytes)
+    pos = 24
+    for ename, eoff, esz, esha in manifest_entries:
+        raw_name = ename.encode("ascii")[:32]
+        struct.pack_into("<32sQQ32s", shng, pos, raw_name.ljust(32, b"\x00"), eoff, esz, esha)
+        pos += 80
+    shng[4064:4096] = hashlib.sha256(shng[:4064]).digest()
+    with ud.open("r+b", buffering=0) as f:
+        f.seek(0)
+        f.write(shng)
+        f.flush()
+        os.fsync(f.fileno())
+
+    # Pack VROOTB01 root-policies.bin (1712 B)
+    hdr_bytes = 32 + 16 * len(signed_headers)
+    cursor = hdr_bytes
+    vroot_bundle = bytearray(struct.pack("<8sQQQ", b"VROOTB01", 1, len(signed_headers), hdr_bytes + sum(len(x) for x in signed_headers)))
+    for item in signed_headers:
+        vroot_bundle.extend(struct.pack("<QQ", cursor, len(item)))
+        cursor += len(item)
+    for item in signed_headers:
+        vroot_bundle.extend(item)
+    out_rp = work / "root-policies.bin"
+    out_rp.write_bytes(bytes(vroot_bundle))
+    return out_rp
+
+
+def prelink_kernel_on_tablet(unprelinked: Path, kc_im4p: Path, out_macho: Path, work: Path) -> Path:
+    kc_raw = decompress_im4p_lzfse(kc_im4p, work / "kernelcache.decompressed", 200 << 20)
+    nvt_fw = FW_DIR / "novatek_nt36532_m80_fw_csot.bin"
+    zap_fw = FW_DIR / "a730_zap.mbn"
+    if not nvt_fw.is_file() or not zap_fw.is_file():
+        raise RuntimeError(f"Missing tablet vendor firmware ({nvt_fw.is_file()=}, {zap_fw.is_file()=})")
+    subprocess.run([
+        sys.executable, "/opt/yudi/scripts/local_prelink_yudi.py",
+        "--unprelinked", str(unprelinked),
+        "--unixnu-dir", str(UNIXNU_DIR),
+        "--kernelcache", str(kc_raw),
+        "--nvt-fw", str(nvt_fw),
+        "--zap-fw", str(zap_fw),
+        "--page-size", "16384",
+        "--output", str(out_macho),
+    ], check=True)
+    kc_raw.unlink(missing_ok=True)
+    return out_macho
 
 
 def write_boot_partition(boot_img: Path, slot: str) -> None:
@@ -228,45 +470,144 @@ def write_boot_partition(boot_img: Path, slot: str) -> None:
 
 
 def run_update(report, cancel_evt) -> None:
-    """Lossless update: updates ONLY boot_<slot> without touching userdata."""
+    """Lossless on-tablet update: rebuilds & flashes ONLY boot_<slot> without touching userdata."""
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
     report("check", 5)
     dtb = extract_stock_dtb_from_vendor_boot(slot, WORK / "yudi-stock.dtb")
+    existing = extract_existing_boot_payload(slot, WORK)
 
     report("download", 15, 0, 50 << 20, None, 30)
-    prebuilts = fetch_github_prebuilts(WORK)
+    pre = fetch_github_prebuilts(WORK)
     rf = HttpRangeFile(IPSW_URL)
     with zipfile.ZipFile(rf) as zf:
-        for key, (member, sha) in IPSW_SMALL.items():
-            p = extract_ipsw_member(zf, member, WORK / Path(member).name, report, cancel_evt, 15 << 20, 50 << 20)
-            if hashlib.sha256(p.read_bytes()).hexdigest() != sha:
-                raise RuntimeError(f"Apple IPSW {member} SHA-256 mismatch!")
+        kc_im4p = extract_ipsw_member(zf, IPSW_SMALL["kernelcache"][0], WORK / "kernelcache.release.mac17j", report, cancel_evt, 15 << 20, 50 << 20)
+        if hashlib.sha256(kc_im4p.read_bytes()).hexdigest() != IPSW_SMALL["kernelcache"][1]:
+            raise RuntimeError("Apple kernelcache SHA-256 mismatch!")
 
-    report("assemble", 75)
-    # Extract existing root-policies.bin & scratch-data.img from current boot_<slot> FAT32 payload
-    raise RuntimeError(
-        f"Online check/download verified (slot={slot}, dtb={dtb.stat().st_size} B, "
-        f"prebuilts={len(prebuilts)} OK); full on-device XnuPrelink wiring completes in next iteration."
-    )
+    report("assemble", 70)
+    kernel_macho = prelink_kernel_on_tablet(pre["unprelinked"], kc_im4p, WORK / "kernel.macho", WORK)
+
+    # Patch existing ADT to ensure maxvnodes=131072 + zero-cutout + SoC name
+    adt_out = WORK / "kernel.macho.adt"
+    subprocess.run([
+        sys.executable, "/opt/yudi/scripts/patch_yudi_adt.py",
+        str(existing["kernel.macho.adt"]), "-o", str(adt_out),
+        "--no-camera-housing", "--soc-name", "Snapdragon 8+ Gen 1",
+        "--fairplay-defaults", "--maxvnodes", "131072", "--macos27-text-fixups",
+    ], check=True)
+
+    # Clean existing gpuaddon (strip any legacy org.unixnu.* plists)
+    addon_out = WORK / "desktop-addon-clean.bin"
+    if "kernel.macho.gpuaddon" in existing:
+        entries = [e for e in read_addon(existing["kernel.macho.gpuaddon"]) if e[0] not in STRIPPED_LEGACY_PLISTS]
+        write_addon(addon_out, entries)
+
+    report("boot", 90)
+    cmd = [
+        sys.executable, "/opt/yudi/scripts/build_yudi_boot_image.py",
+        "--bootshim", str(pre["bootshim"]),
+        "--uefi-fd", str(pre["uefi_fd"]),
+        "--stock-dtb", str(dtb),
+        "--kernel-macho", str(kernel_macho),
+        "--adt", str(adt_out),
+        "--root-policies", str(existing["kernel.macho.vroot"]),
+        "--trustcache", str(existing["kernel.macho.trustcache"]),
+        "--mkbootimg", "/opt/yudi/mkbootimg_v4.py",
+        "--out-dir", str(WORK / "boot-out"),
+        "--size-mib", "184",
+        "--kernel-args", STAGE153_KERNEL_ARGS,
+    ]
+    if addon_out.is_file():
+        cmd += ["--gpu-addon", str(addon_out)]
+    if "scratch-data.img" in existing:
+        cmd += ["--data-ramdisk", str(existing["scratch-data.img"])]
+    subprocess.run(cmd, check=True)
+    write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)
+    report("boot", 100)
 
 
 def run_install(report, cancel_evt) -> None:
-    """Full clean install: downloads Apple 26C5035r + open-source v1.0.1, streams SHNGROOT v2 to userdata, writes boot_<slot>."""
+    """Full clean on-tablet install: fetches Apple 26C5035r + GitHub v1.0.1, writes SHNGROOT v2 + boot_<slot>."""
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
     report("check", 5)
     dtb = extract_stock_dtb_from_vendor_boot(slot, WORK / "yudi-stock.dtb")
-    report("download", 10, 0, 14_000_000_000, None, 900)
-    prebuilts = fetch_github_prebuilts(WORK)
+
+    report("download", 10, 0, 13_950_000_000, None, 900)
+    pre = fetch_github_prebuilts(WORK)
     rf = HttpRangeFile(IPSW_URL)
     with zipfile.ZipFile(rf) as zf:
+        small = {}
         for key, (member, sha) in IPSW_SMALL.items():
-            p = extract_ipsw_member(zf, member, WORK / Path(member).name, report, cancel_evt, 15 << 20, 14_000_000_000)
+            p = extract_ipsw_member(zf, member, WORK / Path(member).name, report, cancel_evt, 15 << 20, 13_950_000_000)
             if hashlib.sha256(p.read_bytes()).hexdigest() != sha:
                 raise RuntimeError(f"Apple IPSW {member} SHA-256 mismatch!")
-    report("assemble", 80)
-    raise RuntimeError(
-        f"Pre-flight & Apple/GitHub download pipeline ready (slot={slot}, dtb={dtb.stat().st_size} B, "
-        f"prebuilts={len(prebuilts)} OK)."
-    )
+            small[key] = p
+        root_policies = build_root_policies_and_shngroot(zf, WORK, report, cancel_evt)
+
+    report("assemble", 78)
+    kernel_macho = prelink_kernel_on_tablet(pre["unprelinked"], small["kernelcache"], WORK / "kernel.macho", WORK)
+
+    # Build clean 128K-vnode ADT from Apple DeviceTree.k114cap.im4p
+    raw_adt = decompress_im4p_lzfse(small["devicetree"], WORK / "apple-k114cap.adt", 4 << 20)
+    adt_out = WORK / "kernel.macho.adt"
+    subprocess.run([
+        sys.executable, "/opt/yudi/scripts/patch_yudi_adt.py",
+        str(raw_adt), "-o", str(adt_out),
+        "--no-camera-housing", "--soc-name", "Snapdragon 8+ Gen 1",
+        "--fairplay-defaults", "--maxvnodes", "131072", "--macos27-text-fixups",
+    ], check=True)
+
+    # Build clean TrustCache bundle from Apple's 3 IM4P trustcaches
+    tc_mods = [parse_im4p_payload(small[k].read_bytes()) for k in ("tc_os", "tc_sys", "tc_app")]
+    cursor = 4 + 4 * len(tc_mods)
+    starts = []
+    for m in tc_mods:
+        starts.append(cursor)
+        cursor += len(m)
+    tc_out = WORK / "kernel.macho.trustcache"
+    tc_out.write_bytes(struct.pack(f"<{1 + len(tc_mods)}I", len(tc_mods), *starts) + b"".join(tc_mods))
+
+    # Build clean NGPUADD2 addon from open-source userland + tablet's own modem BT firmware
+    u_dir = pre["userland_dir"]
+    addon_entries = []
+    for rel in sorted(u_dir.rglob("*")):
+        if not rel.is_file():
+            continue
+        rstr = rel.relative_to(u_dir).as_posix()
+        if rstr.startswith("GPUBundles/") or rstr.startswith("Library/") or rstr == "bin/yudi-npu-cli":
+            addon_entries.append((rstr, rel.stat().st_mode & 0o777, rel.read_bytes()))
+    addon_entries.append(("GPUBundles/NativeAdrenoMetal.publish", 0o644, b"1\n"))
+    addon_entries.append(("Library/User Template/Non_localized/.skipbuddy", 0o644, b"\n"))
+    modem_img = Path("/mnt/modem/image")
+    if modem_img.is_dir():
+        for fw in sorted(modem_img.glob("hp*")):
+            if fw.is_file():
+                addon_entries.append((f"firmware/qca/{fw.name}", 0o755, fw.read_bytes()))
+    addon_out = WORK / "desktop-addon-clean.bin"
+    write_addon(addon_out, addon_entries)
+
+    # Empty DBRDISK1 Data seed (data-persist=2 initializes persistent Data volume on first boot)
+    seed_out = WORK / "scratch-data.img"
+    seed_out.write_bytes(struct.pack("<8sIIQQ", b"DBRDISK1", 1, 4096, 128 << 20, 0))
+
+    report("boot", 92)
+    subprocess.run([
+        sys.executable, "/opt/yudi/scripts/build_yudi_boot_image.py",
+        "--bootshim", str(pre["bootshim"]),
+        "--uefi-fd", str(pre["uefi_fd"]),
+        "--stock-dtb", str(dtb),
+        "--kernel-macho", str(kernel_macho),
+        "--adt", str(adt_out),
+        "--root-policies", str(root_policies),
+        "--trustcache", str(tc_out),
+        "--gpu-addon", str(addon_out),
+        "--data-ramdisk", str(seed_out),
+        "--mkbootimg", "/opt/yudi/mkbootimg_v4.py",
+        "--out-dir", str(WORK / "boot-out"),
+        "--size-mib", "184",
+        "--kernel-args", STAGE153_KERNEL_ARGS,
+    ], check=True)
+    write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)
+    report("boot", 100)

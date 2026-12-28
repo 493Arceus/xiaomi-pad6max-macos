@@ -56,35 +56,49 @@ if [ -n "$MODEM_DEV" ]; then
     echo "Mounted modem ($MODEM_DEV): $(ls /mnt/modem/image 2>/dev/null | head -n 10 | tr '\n' ' ')"
 fi
 
-# 3. Extract NT36532 touch firmware from tablet's own super/vendor if not already staged
+# 3. Extract NT36532 touch firmware + a730_zap.mbn from tablet's own super/vendor (zero proprietary blobs in installer.img!)
 python3 - <<'PY' || true
 import os, pathlib, struct
-dst = pathlib.Path("/lib/firmware/qcom/sm8475/Xiaomi/yudi/novatek_nt36532_m80_fw_csot.bin")
-if dst.is_file() and dst.stat().st_size > 100000:
+fw_dir = pathlib.Path("/lib/firmware/qcom/sm8475/Xiaomi/yudi")
+fw_dir.mkdir(parents=True, exist_ok=True)
+wanted = {
+    "novatek_nt36532_m80_fw_csot.bin": fw_dir / "novatek_nt36532_m80_fw_csot.bin",
+    "a730_zap.mbn": fw_dir / "a730_zap.mbn",
+}
+
+def harvest(root: pathlib.Path) -> bool:
+    for fname, dst in wanted.items():
+        if dst.is_file() and dst.stat().st_size > 4096:
+            continue
+        for p in root.glob(f"**/{fname}"):
+            if p.is_file():
+                dst.write_bytes(p.read_bytes())
+                print(f"Extracted {fname} from {p} ({dst.stat().st_size} B)")
+                break
+    return all(dst.is_file() and dst.stat().st_size > 4096 for dst in wanted.values())
+
+if harvest(pathlib.Path("/mnt/modem")):
     raise SystemExit(0)
-# Check if vendor partition is directly exposed or inside super (Android LP dynamic partition)
+
 for cand in ("/dev/disk/by-partlabel/vendor_a", "/dev/disk/by-partlabel/vendor_b"):
     if os.path.exists(cand):
         os.system(f"mount -o ro {cand} /mnt/vendor 2>/dev/null")
-        for p in pathlib.Path("/mnt/vendor").glob("**/novatek_nt36532_m80_fw_csot.bin"):
-            dst.write_bytes(p.read_bytes())
-            print("Extracted touch FW from", p)
+        done = harvest(pathlib.Path("/mnt/vendor"))
+        os.system("umount /mnt/vendor 2>/dev/null")
+        if done:
             raise SystemExit(0)
-# Parse Android LP metadata in /dev/disk/by-partlabel/super to locate vendor_a extent & mount RO via dmsetup/loop
+
 sup = pathlib.Path("/dev/disk/by-partlabel/super")
 if sup.is_block_device():
     with sup.open("rb") as f:
         f.seek(4096)
         geo = f.read(4096)
-        if geo[:4] == b"gDla":  # LP_METADATA_GEOMETRY_MAGIC 0x616c4467 LE
+        if geo[:4] == b"gDla":
             meta_max = struct.unpack_from("<I", geo, 12)[0]
-            f.seek(4096 * 3)  # primary metadata at 12 KiB
+            f.seek(4096 * 3)
             hdr = f.read(meta_max)
-            if hdr[:4] == b"0Dal":  # LP_METADATA_HEADER_MAGIC 0x414c5030? actually 0x414C5030 = '0PLA'
-                pass
             if hdr[:4] == b"0PLA":
-                hdr_sz = struct.unpack_from("<I", hdr, 8)[0]
-                t_off = hdr_sz
+                t_off = struct.unpack_from("<I", hdr, 8)[0]
                 p_off, p_num, p_es = struct.unpack_from("<III", hdr, 80)
                 e_off, e_num, e_es = struct.unpack_from("<III", hdr, 92)
                 for idx in range(p_num):
@@ -95,17 +109,14 @@ if sup.is_block_device():
                         if num_e >= 1:
                             erec = hdr[t_off + e_off + first_e * e_es : t_off + e_off + (first_e + 1) * e_es]
                             num_sec, _, target_sec = struct.unpack_from("<QIQ", erec, 0)
-                            # Mount single-extent vendor_a read-only via losetup -o
-                            off_b = target_sec * 512
-                            sz_b = num_sec * 512
+                            off_b, sz_b = target_sec * 512, num_sec * 512
                             rc = os.system(f"losetup -r -o {off_b} --sizelimit {sz_b} /dev/loop0 /dev/disk/by-partlabel/super 2>/dev/null && mount -o ro /dev/loop0 /mnt/vendor 2>/dev/null")
                             if rc == 0:
-                                for p in pathlib.Path("/mnt/vendor").glob("**/novatek_nt36532_m80_fw_csot.bin"):
-                                    dst.write_bytes(p.read_bytes())
-                                    print(f"Extracted touch FW from super/{pname}: {p} ({dst.stat().st_size} B)")
-                                    os.system("umount /mnt/vendor 2>/dev/null; losetup -d /dev/loop0 2>/dev/null")
-                                    raise SystemExit(0)
+                                done = harvest(pathlib.Path("/mnt/vendor"))
                                 os.system("umount /mnt/vendor 2>/dev/null; losetup -d /dev/loop0 2>/dev/null")
+                                if done:
+                                    raise SystemExit(0)
+                            os.system("losetup -d /dev/loop0 2>/dev/null")
 PY
 
 # 4. Load Wi-Fi (ath11k_pci) and Touch (yudi_nt36532) kernel modules
