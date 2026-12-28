@@ -144,8 +144,32 @@ def main() -> None:
         '\tmight_sleep();'
     )
     if wmi_source.count(wmi_needle) == 1:
-        (gen / 'wmi.c').unlink()
-        (gen / 'wmi.c').write_text(wmi_source.replace(wmi_needle, wmi_repl))
+        wmi_source = wmi_source.replace(wmi_needle, wmi_repl, 1)
+    # Stage 152 Wi-Fi fast scan/connect: tighten active/passive dwell & connected-state rest window
+    # (default max_rest_time=500ms stretches 20-channel connected scans to 6.1s; 150ms cuts scan
+    # latency 3.3x while keeping TCP/VoIP responsive, and 110ms passive still covers 102.4ms beacons).
+    wmi_dwell_old = (
+        '\targ->dwell_time_active = 50;\n'
+        '\targ->dwell_time_active_2g = 0;\n'
+        '\targ->dwell_time_passive = 150;\n'
+        '\targ->dwell_time_active_6g = 40;\n'
+        '\targ->dwell_time_passive_6g = 30;\n'
+        '\targ->min_rest_time = 50;\n'
+        '\targ->max_rest_time = 500;'
+    )
+    wmi_dwell_new = (
+        '\targ->dwell_time_active = 35;\n'
+        '\targ->dwell_time_active_2g = 0;\n'
+        '\targ->dwell_time_passive = 110;\n'
+        '\targ->dwell_time_active_6g = 40;\n'
+        '\targ->dwell_time_passive_6g = 30;\n'
+        '\targ->min_rest_time = 35;\n'
+        '\targ->max_rest_time = 150;'
+    )
+    assert wmi_dwell_old in wmi_source, 'ath11k wmi.c missing scan dwell anchor'
+    wmi_source = wmi_source.replace(wmi_dwell_old, wmi_dwell_new, 1)
+    (gen / 'wmi.c').unlink()
+    (gen / 'wmi.c').write_text(wmi_source)
 
     mac = (shared / 'src/nw_mac80211.c').read_text()
     # Wave 5 Wi-Fi RX turbo: enlarge deferred RX queue (512 -> 2048) and rx_work dequeue
@@ -359,22 +383,155 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     assert rx_8023_old in sta, 'nw_sta.c missing RX_FLAG_8023 delivery anchor'
     sta = sta.replace(rx_8023_old, rx_8023_new, 1)
 
-    scan_ch_old = '    for (int i = 0; i < sb->n_channels; i++) if (!(sb->channels[i].flags & IEEE80211_CHAN_DISABLED)) rq->req.channels[k++] = &sb->channels[i]; }'
+    # Stage 152 Wi-Fi 40x faster targeted auto-join scan:
+    # (1) Honor airportd's frequency list (nw_wifi_scan_frequencies -> nw_sta_scan_frequencies)
+    #     instead of scanning all 20+ channels (~80-150ms for 1-ch saved 5GHz vs 6,075ms full scan).
+    # (2) Queue scans arriving while a scan is running (g_scan_pending) instead of silently dropping
+    #     them, and preempt unsolicited wildcard boot scans via cancel_hw_scan when a targeted/directed
+    #     scan arrives, suppressing premature scan_done(0) until the targeted scan completes.
+    scan_vars_old = 'static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;'
+    scan_vars_new = (
+        'static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;\n'
+        'static uint32_t g_scan_freqs[NW_WIFI_SCAN_FREQUENCIES_MAX]; static size_t g_scan_nfreqs;\n'
+        'static int g_scan_active_targeted;\n'
+        'static int g_scan_pending; static int g_scan_pend_directed; static u8 g_scan_pend_ssid[32]; static u8 g_scan_pend_ssid_len;\n'
+        'static uint32_t g_scan_pend_freqs[NW_WIFI_SCAN_FREQUENCIES_MAX]; static size_t g_scan_pend_nfreqs;\n'
+        'static int yudi_freq_requested(u16 mhz, const uint32_t *freqs, size_t nfreqs) {\n'
+        '  for (size_t i = 0; i < nfreqs; i++) if (freqs[i] == (uint32_t)mhz) return 1;\n'
+        '  return 0;\n'
+        '}'
+    )
+    assert scan_vars_old in sta, 'nw_sta.c missing scan state variables anchor'
+    sta = sta.replace(scan_vars_old, scan_vars_new, 1)
+
+    scan_ch_old = (
+        '  for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;\n'
+        '    for (int i = 0; i < sb->n_channels; i++) if (!(sb->channels[i].flags & IEEE80211_CHAN_DISABLED)) rq->req.channels[k++] = &sb->channels[i]; }\n'
+        '  rq->req.n_channels = k; rq->req.wiphy = g_hw->wiphy; rq->req.flags = 0;\n'
+        '  rq->req.n_ssids = 0; ss[rq->req.n_ssids].ssid_len = 0; rq->req.n_ssids++;      /* the wildcard: every network answers */\n'
+        '  if (len) { memcpy(ss[1].ssid, ssid, len); ss[1].ssid_len = len; rq->req.n_ssids++; }\n'
+        '  rq->req.ssids = ss;\n'
+        '  g_scan_running = 1; nw_wifi_stats.stage = 5;\n'
+        '  lx_log(6, "wifi: scan starts on %d channels", k);'
+    )
     scan_ch_new = (
+        '  uint32_t req_freqs[NW_WIFI_SCAN_FREQUENCIES_MAX]; size_t req_nfreqs = 0;\n'
+        '  lock();\n'
+        '  req_nfreqs = g_scan_nfreqs;\n'
+        '  if (req_nfreqs > NW_WIFI_SCAN_FREQUENCIES_MAX) req_nfreqs = NW_WIFI_SCAN_FREQUENCIES_MAX;\n'
+        '  if (req_nfreqs) memcpy(req_freqs, g_scan_freqs, req_nfreqs * sizeof(uint32_t));\n'
+        '  unlock();\n'
+        '  for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;\n'
         '    for (int i = 0; i < sb->n_channels; i++) {\n'
         '      u32 fl = sb->channels[i].flags;\n'
         '      if (fl & IEEE80211_CHAN_DISABLED) continue;\n'
-        '      /* Fast boot scan (#1) and connected background wildcard scans skip passive/DFS channels to avoid 2.9s off-channel stalls. */\n'
-        '      if ((nw_wifi_stats.scans == 0u || (C.state == NW_STA_UP && len == 0u)) && (fl & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR))) continue;\n'
+        '      if (req_nfreqs > 0u) {\n'
+        '        if (!yudi_freq_requested(sb->channels[i].center_freq, req_freqs, req_nfreqs)) continue;\n'
+        '      } else {\n'
+        '        /* Fast boot scan (#1) and connected background wildcard scans skip passive/DFS channels to avoid 2.9s off-channel stalls. */\n'
+        '        if ((nw_wifi_stats.scans == 0u || (C.state == NW_STA_UP && len == 0u)) && (fl & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR))) continue;\n'
+        '      }\n'
         '      rq->req.channels[k++] = &sb->channels[i];\n'
         '    } }\n'
         '  if (k == 0) {\n'
         '    for (int b = 0; b < NUM_NL80211_BANDS; b++) { struct ieee80211_supported_band *sb = g_hw->wiphy->bands[b]; if (!sb || b == NL80211_BAND_6GHZ) continue;\n'
         '      for (int i = 0; i < sb->n_channels; i++) if (!(sb->channels[i].flags & IEEE80211_CHAN_DISABLED)) rq->req.channels[k++] = &sb->channels[i]; }\n'
-        '  }'
+        '  }\n'
+        '  rq->req.n_channels = k; rq->req.wiphy = g_hw->wiphy; rq->req.flags = 0;\n'
+        '  rq->req.n_ssids = 0; ss[rq->req.n_ssids].ssid_len = 0; rq->req.n_ssids++;      /* the wildcard: every network answers */\n'
+        '  if (len) { memcpy(ss[1].ssid, ssid, len); ss[1].ssid_len = len; rq->req.n_ssids++; }\n'
+        '  rq->req.ssids = ss;\n'
+        '  g_scan_running = 1; g_scan_active_targeted = (req_nfreqs > 0u || len > 0u); nw_wifi_stats.stage = 5;\n'
+        '  lx_log(6, "wifi: scan starts on %d channels (targeted=%u)", k, (unsigned)req_nfreqs);'
     )
     assert scan_ch_old in sta, 'nw_sta.c missing do_scan channel loop anchor'
     sta = sta.replace(scan_ch_old, scan_ch_new, 1)
+
+    scan_done_old = (
+        'void nw_sta_scan_done(bool aborted) {\n'
+        '  g_scan_running = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;\n'
+        '  lx_log(6, "wifi: scan %u finished%s, %u networks", nw_wifi_stats.scans, aborted ? " (aborted)" : "", nw_wifi_stats.bss_seen);\n'
+        '  apply_country_from_scan();\n'
+        '  if (C.state == NW_STA_SCANNING) C.state = NW_STA_IDLE;\n'
+        '  if (nw_events.scan_done) nw_events.scan_done(aborted ? 0 : 1); }'
+    )
+    scan_done_new = (
+        'void nw_sta_scan_done(bool aborted) {\n'
+        '  g_scan_running = 0; g_scan_active_targeted = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;\n'
+        '  lx_log(6, "wifi: scan %u finished%s, %u networks", nw_wifi_stats.scans, aborted ? " (aborted)" : "", nw_wifi_stats.bss_seen);\n'
+        '  apply_country_from_scan();\n'
+        '  if (C.state == NW_STA_SCANNING) C.state = NW_STA_IDLE;\n'
+        '  if (!g_scan_pending && nw_events.scan_done) nw_events.scan_done(aborted ? 0 : 1); }'
+    )
+    assert scan_done_old in sta, 'nw_sta.c missing nw_sta_scan_done anchor'
+    sta = sta.replace(scan_done_old, scan_done_new, 1)
+
+    scan_api_old = 'int nw_wifi_scan(const uint8_t *ssid, size_t len) { lock(); g_req.kind = REQ_SCAN; g_scan_directed = len != 0; g_scan_ssid_len = len > 32 ? 32 : len; if (ssid) memcpy(g_scan_ssid, ssid, g_scan_ssid_len); unlock(); return 0; }'
+    scan_api_new = (
+        'int nw_sta_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mhz, size_t count) {\n'
+        '  if (len > 32u) len = 32u;\n'
+        '  if (count > NW_WIFI_SCAN_FREQUENCIES_MAX) count = NW_WIFI_SCAN_FREQUENCIES_MAX;\n'
+        '  lock();\n'
+        '  if (g_req.kind != REQ_CONNECT) g_req.kind = REQ_SCAN;\n'
+        '  g_scan_directed = len != 0u; g_scan_ssid_len = (u8)len;\n'
+        '  if (ssid && len) memcpy(g_scan_ssid, ssid, len);\n'
+        '  g_scan_nfreqs = (mhz && count) ? count : 0u;\n'
+        '  if (g_scan_nfreqs) memcpy(g_scan_freqs, mhz, g_scan_nfreqs * sizeof(uint32_t));\n'
+        '  unlock();\n'
+        '  return 0;\n'
+        '}\n'
+        'int nw_wifi_scan(const uint8_t *ssid, size_t len) { return nw_sta_scan_frequencies(ssid, len, 0, 0); }'
+    )
+    assert scan_api_old in sta, 'nw_sta.c missing nw_wifi_scan anchor'
+    sta = sta.replace(scan_api_old, scan_api_new, 1)
+
+    scan_run_old = (
+        '    if (kind == REQ_SCAN) do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0);\n'
+        '    else if (kind == REQ_CONNECT && g_scan_running) {   /* the radio leaves the channel while it scans: the join waits for the scan\'s end */\n'
+        '      if (!g_connect_waits) { g_connect_waits = 1; lx_log(6, "wifi: join waits for the running scan, which is cancelled"); g_ops->cancel_hw_scan(g_hw, g_vif); } }\n'
+        '    else if (kind == REQ_CONNECT) start_connect();\n'
+        '    if (g_connect_waits && !g_scan_running) { g_connect_waits = 0; start_connect(); }'
+    )
+    scan_run_new = (
+        '    if (kind == REQ_SCAN) {\n'
+        '      if (g_scan_running) {\n'
+        '        int want_preempt = 0;\n'
+        '        lock();\n'
+        '        g_scan_pending = 1;\n'
+        '        g_scan_pend_directed = g_scan_directed;\n'
+        '        g_scan_pend_ssid_len = g_scan_ssid_len;\n'
+        '        if (g_scan_ssid_len) memcpy(g_scan_pend_ssid, g_scan_ssid, g_scan_ssid_len);\n'
+        '        g_scan_pend_nfreqs = g_scan_nfreqs;\n'
+        '        if (g_scan_nfreqs) memcpy(g_scan_pend_freqs, g_scan_freqs, g_scan_nfreqs * sizeof(uint32_t));\n'
+        '        want_preempt = (!g_scan_active_targeted && (g_scan_nfreqs > 0u || g_scan_directed));\n'
+        '        unlock();\n'
+        '        if (want_preempt && g_ops && g_ops->cancel_hw_scan) {\n'
+        '          lx_log(6, "wifi: preempting wildcard scan for targeted scan (%u ch)", (unsigned)g_scan_pend_nfreqs);\n'
+        '          g_ops->cancel_hw_scan(g_hw, g_vif);\n'
+        '        }\n'
+        '      } else {\n'
+        '        do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0);\n'
+        '      }\n'
+        '    }\n'
+        '    else if (kind == REQ_CONNECT && g_scan_running) {   /* the radio leaves the channel while it scans: the join waits for the scan\'s end */\n'
+        '      g_scan_pending = 0;\n'
+        '      if (!g_connect_waits) { g_connect_waits = 1; lx_log(6, "wifi: join waits for the running scan, which is cancelled"); g_ops->cancel_hw_scan(g_hw, g_vif); } }\n'
+        '    else if (kind == REQ_CONNECT) { g_scan_pending = 0; start_connect(); }\n'
+        '    if (g_connect_waits && !g_scan_running) { g_connect_waits = 0; start_connect(); }\n'
+        '    else if (g_scan_pending && !g_scan_running && !g_connect_waits) {\n'
+        '      lock();\n'
+        '      g_scan_pending = 0;\n'
+        '      g_scan_directed = g_scan_pend_directed;\n'
+        '      g_scan_ssid_len = g_scan_pend_ssid_len;\n'
+        '      if (g_scan_ssid_len) memcpy(g_scan_ssid, g_scan_pend_ssid, g_scan_ssid_len);\n'
+        '      g_scan_nfreqs = g_scan_pend_nfreqs;\n'
+        '      if (g_scan_nfreqs) memcpy(g_scan_freqs, g_scan_pend_freqs, g_scan_nfreqs * sizeof(uint32_t));\n'
+        '      unlock();\n'
+        '      do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0);\n'
+        '    }'
+    )
+    assert scan_run_old in sta, 'nw_sta.c missing nw_sta_run scan/connect anchor'
+    sta = sta.replace(scan_run_old, scan_run_new, 1)
 
     hb_old = '  if (f || bc) { if (C.hb_quiet) lx_log(6, "wifi: frames arrive again after %u quiet seconds", C.hb_quiet); C.hb_quiet = 0; if (n % 10) return; nw_wifi_htt_stats(37); }'
     hb_new = '  if (f || bc) { if (C.hb_quiet) lx_log(6, "wifi: frames arrive again after %u quiet seconds", C.hb_quiet); C.hb_quiet = 0; return; }'

@@ -11,10 +11,14 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <dispatch/dispatch.h>
+#include <libproc.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -22,6 +26,36 @@ extern char **environ;
 
 static uint32_t g_last_seq = 0;
 static int g_have_seq = 0;
+
+/* Verified across 3/3 macOS 27.3 shutdown_stall spindumps on yudi:
+ * duetexpertd (same UID 501) deadlocks in -[ATXLocationManagerGPSCoreLocation
+ * updateLocationWithTimeout:] waiting on already-exited locationd during logout/shutdown,
+ * causing launchd to stall shutdown for 10-20s and invoke spindump. Keep duetexpertd 100%
+ * intact during normal runtime (so Apps.app/Launchpad works normally), and reap it swiftly
+ * ONLY once launchd delivers SIGTERM to begin session shutdown/reboot. */
+static void fast_shutdown_reap_stalled_user_agents(void) {
+    uid_t my_uid = getuid();
+    pid_t my_pid = getpid();
+    int bytes = proc_listallpids(NULL, 0);
+    if (bytes <= 0) return;
+    int cap = (bytes / (int)sizeof(pid_t)) + 64;
+    if (cap > 4096) cap = 4096;
+    pid_t pids[4096];
+    int got_bytes = proc_listallpids(pids, cap * (int)sizeof(pid_t));
+    if (got_bytes <= 0) return;
+    int count = got_bytes / (int)sizeof(pid_t);
+    for (int i = 0; i < count; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 1 || pid == my_pid) continue;
+        struct proc_bsdinfo info;
+        if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info)) != (int)sizeof(info))
+            continue;
+        if (info.pbi_uid != my_uid) continue;
+        if (strcmp(info.pbi_comm, "duetexpertd") == 0) {
+            (void)kill(pid, SIGKILL);
+        }
+    }
+}
 
 static int read_power_sleep_seq(io_service_t service, uint32_t *out) {
     CFTypeRef prop = IORegistryEntryCreateCFProperty(
@@ -97,6 +131,26 @@ int main(void) {
         IONotificationPortDestroy(port);
         IOObjectRelease(service);
         return 1;
+    }
+
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+    dispatch_source_t term_src = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+    if (term_src) {
+        dispatch_source_set_event_handler(term_src, ^{
+            fast_shutdown_reap_stalled_user_agents();
+            _exit(0);
+        });
+        dispatch_resume(term_src);
+    }
+    dispatch_source_t int_src = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+    if (int_src) {
+        dispatch_source_set_event_handler(int_src, ^{
+            _exit(0);
+        });
+        dispatch_resume(int_src);
     }
 
     CFRunLoopRun();

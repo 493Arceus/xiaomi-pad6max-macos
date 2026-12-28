@@ -124,7 +124,10 @@ final class SystemStatsModel: ObservableObject {
     private var smoothedBrightness: Double = -1
     private var lastAutoBrightness: Double = -1
     private var lastAutoBrightWriteTime: CFAbsoluteTime = 0
+    private var lastBrightReadTime: CFAbsoluteTime = 0
+    private var lastSensorLux: Int = -1
     private var autoBrightPauseUntil: CFAbsoluteTime = 0
+    private var cachedPlatformSvc: io_service_t = 0
 
     private var caffeinateProc: Process?
     private var timer: Timer?
@@ -182,23 +185,37 @@ final class SystemStatsModel: ObservableObject {
             self.rescheduleTimer()
             self.rescheduleSensorTimer()
         })
+        sleepObservers.append(nc.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.shutdownCleanly()
+        })
+    }
+
+    func shutdownCleanly() {
+        timer?.invalidate()
+        timer = nil
+        sensorTimer?.invalidate()
+        sensorTimer = nil
+        caffeinateProc?.terminate()
+        caffeinateProc = nil
     }
 
     deinit {
         for obs in sleepObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
-        timer?.invalidate()
-        sensorTimer?.invalidate()
-        caffeinateProc?.terminate()
+        shutdownCleanly()
+        if cachedPlatformSvc != 0 {
+            IOObjectRelease(cachedPlatformSvc)
+            cachedPlatformSvc = 0
+        }
     }
 
     private func rescheduleSensorTimer() {
         sensorTimer?.invalidate()
         sensorTimer = nil
         guard !isDisplayAsleep, autoRotate || autoBrightness else { return }
-        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.55, repeats: true) { [weak self] _ in
             self?.sensorTick()
         }
-        t.tolerance = 0.05
+        t.tolerance = 0.12
         RunLoop.main.add(t, forMode: .common)
         sensorTimer = t
     }
@@ -263,9 +280,11 @@ final class SystemStatsModel: ObservableObject {
     }
 
     private func sampleSlpiSensors() {
-        let svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ArmDTPlatform"))
+        if cachedPlatformSvc == 0 {
+            cachedPlatformSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ArmDTPlatform"))
+        }
+        let svc = cachedPlatformSvc
         guard svc != 0 else { return }
-        defer { IOObjectRelease(svc) }
         func readInt(_ key: String) -> Int? {
             IORegistryEntryCreateCFProperty(svc, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int
         }
@@ -309,25 +328,30 @@ final class SystemStatsModel: ObservableObject {
         // 2. Hardware Auto-Brightness (ams TCS3701 via SLPI, behind-glass log-lux + deadband + safe floor >= 0.25)
         if autoBrightness && slpiStage >= 12 && alsSamples > 0 {
             let now = CFAbsoluteTimeGetCurrent()
-            if let curB = readDisplayBrightness(), curB > 0.02 {
-                if lastAutoBrightness >= 0 && abs(curB - lastAutoBrightness) > 0.07 {
-                    autoBrightPauseUntil = now + 180.0
-                    smoothedBrightness = curB
-                    lastAutoBrightness = curB
-                } else if now >= autoBrightPauseUntil && (now - lastAutoBrightWriteTime) >= 1.2 {
-                    let raw = Self.targetBrightness(forLux: Double(alsMlux) / 1000.0)
-                    if smoothedBrightness < 0 {
+            let luxChanged = lastSensorLux < 0 || abs(alsMlux - lastSensorLux) >= max(500, lastSensorLux / 7)
+            if luxChanged || (now - lastBrightReadTime) >= 2.0 {
+                lastBrightReadTime = now
+                lastSensorLux = alsMlux
+                if let curB = readDisplayBrightness(), curB > 0.02 {
+                    if lastAutoBrightness >= 0 && abs(curB - lastAutoBrightness) > 0.07 {
+                        autoBrightPauseUntil = now + 180.0
                         smoothedBrightness = curB
-                    }
-                    let diff = raw - smoothedBrightness
-                    // Asymmetric smoothing + rate cap (<= 0.04 brightening, <= 0.025 dimming) + 0.035 deadband to prevent I2C churn
-                    let alpha = diff > 0 ? 0.30 : 0.16
-                    let step = max(-0.025, min(0.040, diff * alpha))
-                    smoothedBrightness = max(0.25, min(1.0, smoothedBrightness + step))
-                    if abs(smoothedBrightness - curB) >= 0.035 {
-                        writeDisplayBrightness(smoothedBrightness)
-                        lastAutoBrightness = smoothedBrightness
-                        lastAutoBrightWriteTime = now
+                        lastAutoBrightness = curB
+                    } else if now >= autoBrightPauseUntil && (now - lastAutoBrightWriteTime) >= 1.2 {
+                        let raw = Self.targetBrightness(forLux: Double(alsMlux) / 1000.0)
+                        if smoothedBrightness < 0 {
+                            smoothedBrightness = curB
+                        }
+                        let diff = raw - smoothedBrightness
+                        // Asymmetric smoothing + rate cap (<= 0.04 brightening, <= 0.025 dimming) + 0.035 deadband to prevent I2C churn
+                        let alpha = diff > 0 ? 0.30 : 0.16
+                        let step = max(-0.025, min(0.040, diff * alpha))
+                        smoothedBrightness = max(0.25, min(1.0, smoothedBrightness + step))
+                        if abs(smoothedBrightness - curB) >= 0.035 {
+                            writeDisplayBrightness(smoothedBrightness)
+                            lastAutoBrightness = smoothedBrightness
+                            lastAutoBrightWriteTime = now
+                        }
                     }
                 }
             }
@@ -519,6 +543,7 @@ final class SystemStatsModel: ObservableObject {
         }
 
         let fmtSpeed: (Double) -> String = { kb in
+            if kb < 0.5 { return "0 K" }
             if kb >= 1024.0 * 100.0 { return String(format: "%.0f M", kb / 1024.0) }
             if kb >= 1024.0 { return String(format: "%.1f M", kb / 1024.0) }
             if kb >= 100.0 { return String(format: "%.0f K", kb) }
@@ -1174,6 +1199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private let model = SystemStatsModel()
+    private var termSignalSource: DispatchSourceSignal?
 
     private static let labelAttrs: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 7.0, weight: .semibold),
@@ -1248,6 +1274,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         model.refresh(forceFull: true)
+
+        signal(SIGTERM, SIG_IGN)
+        let sig = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        sig.setEventHandler { [weak self] in
+            self?.model.shutdownCleanly()
+            _exit(0)
+        }
+        sig.resume()
+        termSignalSource = sig
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        model.shutdownCleanly()
+        return .terminateNow
     }
 
     func popoverWillShow(_ notification: Notification) {

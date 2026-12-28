@@ -318,6 +318,39 @@ class TestWave4Turbo(unittest.TestCase):
             props = dict((k, v) for k, _, v in defaults.properties)
             self.assertEqual(struct.unpack("<I", props["kern.maxvnodes"])[0], 65536)
 
+    def test_stage152_fast_wifi_shutdown_faceid_and_miniapp(self) -> None:
+        abi = (ROOT / "drivers" / "YudiAth11k" / "YudiWifiAbi.c").read_text(encoding="utf-8")
+        self.assertIn("nw_sta_scan_frequencies(ssid, len, mhz, count)", abi)
+
+        ath = (ROOT / "scripts" / "build-yudi-ath11k.py").read_text(encoding="utf-8")
+        for tok in (
+            "arg->dwell_time_active = 35;",
+            "arg->dwell_time_passive = 110;",
+            "arg->max_rest_time = 150;",
+            "int nw_sta_scan_frequencies(",
+            "yudi_freq_requested(",
+            "g_scan_pending = 1;",
+            "preempting wildcard scan for targeted scan",
+            "if (!g_scan_pending && nw_events.scan_done)",
+        ):
+            self.assertIn(tok, ath)
+
+        pwr = (ROOT / "tools" / "yudi-powerbtn.c").read_text(encoding="utf-8")
+        for tok in ("DISPATCH_SOURCE_TYPE_SIGNAL", "SIGTERM", "fast_shutdown_reap_stalled_user_agents", "duetexpertd", "SIGKILL"):
+            self.assertIn(tok, pwr)
+
+        stats = (ROOT / "tools" / "YudiStatsV3.swift").read_text(encoding="utf-8")
+        for tok in ("cachedPlatformSvc", "timeInterval: 0.55", "applicationShouldTerminate", "willPowerOffNotification", "makeSignalSource(signal: SIGTERM"):
+            self.assertIn(tok, stats)
+
+        prewarm = (ROOT / "tools" / "tuning" / "yudi-prewarm.sh").read_text(encoding="utf-8")
+        for tok in ("WeChatAppEx Framework", "NotificationCenter", "wait"):
+            self.assertIn(tok, prewarm)
+
+        inst = (ROOT / "scripts" / "install_yudi_faceid_and_tune.sh").read_text(encoding="utf-8")
+        for tok in ("com.yudi.faceid.plist", "RecognizeMe", "--background", "setv6linklocal", "com.apple.feedbackd", "com.apple.betaenrollmentagent"):
+            self.assertIn(tok, inst)
+
 
 if __name__ == "__main__":
     unittest.main()

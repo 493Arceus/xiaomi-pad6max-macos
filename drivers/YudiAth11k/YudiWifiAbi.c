@@ -12,6 +12,7 @@
 #include <string.h>
 
 int nw_wifi_scan(const uint8_t *ssid, size_t len);
+int nw_sta_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mhz, size_t count);
 int nw_wifi_tx(const uint8_t *eth, size_t len);
 void nw_wifi_disconnect(void);
 
@@ -22,7 +23,7 @@ int nw_wifi_scan_frequencies(const uint8_t *ssid, size_t len, const uint32_t *mh
     for (size_t i = 0; i < count; i++)
         if (mhz[i] < 2400 || mhz[i] > 7125)
             return -EINVAL;
-    return nw_wifi_scan(ssid, len);
+    return nw_sta_scan_frequencies(ssid, len, mhz, count);
 }
 
 void nw_wifi_power(int enabled)

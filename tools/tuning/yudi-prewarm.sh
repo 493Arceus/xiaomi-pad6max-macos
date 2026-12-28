@@ -27,23 +27,37 @@ warm_file() {
   cat "$1" >/dev/null 2>&1 || true
 }
 
-warm_dir /private/var/tmp/NativeAdrenoMetal.cache
-warm_dir /Library/GPUBundles/NativeAdrenoMetal.cache
-for cdir in /private/var/folders/*/*/C/NativeAdrenoMetalV2-*; do
-  warm_dir "$cdir"
-done
+(
+  warm_dir /private/var/tmp/NativeAdrenoMetal.cache
+  warm_dir /Library/GPUBundles/NativeAdrenoMetal.cache
+  for cdir in /private/var/folders/*/*/C/NativeAdrenoMetalV2-*; do
+    warm_dir "$cdir"
+  done
+) &
 
-# 3. Pre-warm Dock, Finder, ControlCenter, and WallpaperAgent binaries into APFS UBC
-#    during lock screen so unlock transitions straight into a ready desktop.
-warm_file /System/Library/CoreServices/Dock.app/Contents/MacOS/Dock
-warm_file /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
-warm_file /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
-warm_file /System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent
+# 3. Pre-warm Dock, Finder, ControlCenter, NotificationCenter, SystemUIServer & WallpaperAgent
+#    binaries in parallel into APFS UBC (992 MB/s UFS) during lock screen for instant desktop reveal.
+(
+  warm_file /System/Library/CoreServices/Dock.app/Contents/MacOS/Dock
+  warm_file /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
+  warm_file /System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter
+  warm_file /System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter
+  warm_file /System/Library/CoreServices/SystemUIServer.app/Contents/MacOS/SystemUIServer
+  warm_file /System/Library/CoreServices/WallpaperAgent.app/Contents/MacOS/WallpaperAgent
+) &
 
-# 4. Pre-warm RecognizeMe Face ID binary & CoreML model weights if installed
-if [ -d /Applications/RecognizeMe.app ]; then
-  warm_file /Applications/RecognizeMe.app/Contents/MacOS/RecognizeMe
-  find /Applications/RecognizeMe.app/Contents/Resources -name "*.bin" -type f -exec cat {} + >/dev/null 2>&1 || true
-fi
+# 4. Pre-warm RecognizeMe Face ID binary & CoreML model weights + WeChat Mini-Program runtime if installed
+(
+  if [ -d /Applications/RecognizeMe.app ]; then
+    warm_file /Applications/RecognizeMe.app/Contents/MacOS/RecognizeMe
+    find /Applications/RecognizeMe.app/Contents/Resources -name "*.bin" -type f -exec cat {} + >/dev/null 2>&1 || true
+  fi
+  if [ -d "/Applications/WeChat.app/Contents/MacOS/WeChatAppEx.app" ]; then
+    warm_file "/Applications/WeChat.app/Contents/MacOS/WeChat"
+    warm_file "/Applications/WeChat.app/Contents/MacOS/WeChatAppEx.app/Contents/MacOS/WeChatAppEx"
+    warm_file "/Applications/WeChat.app/Contents/MacOS/WeChatAppEx.app/Contents/Frameworks/WeChatAppEx Framework.framework/WeChatAppEx Framework"
+  fi
+) &
 
+wait
 exit 0
