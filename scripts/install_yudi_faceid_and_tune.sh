@@ -254,22 +254,12 @@ for bloat in com.apple.spotlightknowledged.updater com.apple.feedbackd com.apple
   launchctl bootout "gui/$CONSOLE_UID/$bloat" 2>/dev/null || true
 done
 
-# Disable UURemote boot auto-start (keeps /Applications/UURemote.app usable on demand, saves ~295 MB RAM)
-if [ -f /Library/LaunchDaemons/com.netease.uuremote.daemon.plist ]; then
-  launchctl disable system/com.netease.uuremote.daemon 2>/dev/null || true
-  launchctl bootout system/com.netease.uuremote.daemon 2>/dev/null || true
-fi
-if [ -f /Library/LaunchAgents/com.netease.uuremote.agent.plist ]; then
-  launchctl disable "gui/$CONSOLE_UID/com.netease.uuremote.agent" 2>/dev/null || true
-  launchctl bootout "gui/$CONSOLE_UID/com.netease.uuremote.agent" 2>/dev/null || true
-fi
-
 # Clean accumulated debug crash/analytics logs (reclaims ~200 MB)
 rm -f /Library/Logs/DiagnosticReports/*.core_analytics \
       /Library/Logs/DiagnosticReports/*.shutdownStall \
       /Library/Logs/DiagnosticReports/*.ips \
       "$CONSOLE_HOME"/Library/Logs/DiagnosticReports/*.ips 2>/dev/null || true
-echo "OK: Daily-use tuning complete (5m battery displaysleep, Apple TV AMP enabled, Stage Manager off, Reduce Transparency on, UURemote auto-start off, debug logs cleaned)."
+echo "OK: Daily-use tuning complete (5m battery displaysleep, Apple TV AMP enabled, Stage Manager off, Reduce Transparency on, debug logs cleaned)."
 
 # ----------------------------------------------------------------------------
 # 5. Diagnose & fix shutdown stall, Wi-Fi/Mini-Program 2.1x IPv6 stall, & upgrade tools
