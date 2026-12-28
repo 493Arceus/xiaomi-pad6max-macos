@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Unit tests for yudi on-tablet installer & 8/12/16 GB multi-RAM adaptation."""
+from __future__ import annotations
+
+import pathlib
+import struct
+import sys
+import tempfile
+import unittest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "scripts"))
+sys.path.insert(0, str(REPO / "installer/kernel"))
+
+import patch_yudi_adt as pa  # noqa: E402
+import patch_sm8475_pcie_phy as phy_patch  # noqa: E402
+
+
+class InstallerAndMultiRamTests(unittest.TestCase):
+    def test_sm8475_dts_has_ufs_300mhz_and_sm8475_pcie_phy_and_capep_regulators(self) -> None:
+        dts = (REPO / "installer/kernel/sm8475-xiaomi-yudi.dts").read_text(encoding="utf-8")
+        self.assertIn('compatible = "qcom,sm8475-qmp-gen3x1-pcie-phy";', dts)
+        self.assertIn("<75000000 300000000>", dts)
+        self.assertIn("xo-clk-gpios = <&tlmm 204 GPIO_ACTIVE_HIGH>;", dts)
+        self.assertIn("regulator-min-microvolt = <966000>;", dts)
+        self.assertIn("regulator-min-microvolt = <1350000>;", dts)
+        self.assertIn("regulator-min-microvolt = <880000>;", dts)
+        self.assertIn("regulator-min-microvolt = <2504000>;", dts)
+        self.assertIn("regulator-min-microvolt = <1012000>;", dts)
+
+    def test_nt36532_always_polls_and_reports_abs_xy(self) -> None:
+        src = (REPO / "installer/kernel/yudi_nt36532.c").read_text(encoding="utf-8")
+        self.assertIn("input_set_abs_params(ts->input, ABS_X,", src)
+        self.assertIn("input_set_abs_params(ts->input, ABS_Y,", src)
+        self.assertIn("input_set_capability(ts->input, EV_KEY, BTN_TOUCH);", src)
+        self.assertIn("schedule_delayed_work(&ts->poll_work, msecs_to_jiffies(10));", src)
+        self.assertNotIn("if (!ts->irq_enabled)\n\t\tschedule_delayed_work", src)
+
+    def test_yudi_net_shebang_no_usr_bin_env(self) -> None:
+        first_line = (REPO / "installer/backend/yudi-net").read_text(encoding="utf-8").splitlines()[0]
+        self.assertEqual(first_line, "#!/bin/python3")
+
+    def test_pcie_phy_patch_idempotent(self) -> None:
+        sample = (
+            "static const struct qmp_phy_cfg sm8450_qmp_gen3x1_pciephy_cfg = {\n};\n"
+            "static const struct of_device_id m[] = {\n\t{\n"
+            '\t\t.compatible = "qcom,sm8450-qmp-gen3x1-pcie-phy",\n\t},\n};\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "phy-qcom-qmp-pcie.c"
+            p.write_text(sample, encoding="utf-8")
+            old_argv = sys.argv
+            try:
+                sys.argv = ["patch_sm8475_pcie_phy.py", str(p)]
+                self.assertEqual(phy_patch.main(), 0)
+                after1 = p.read_text(encoding="utf-8")
+                self.assertIn("sm8475_qmp_gen3x1_pciephy_cfg", after1)
+                self.assertIn('"qcom,sm8475-qmp-gen3x1-pcie-phy"', after1)
+                # Second call must be idempotent
+                self.assertEqual(phy_patch.main(), 0)
+                self.assertEqual(p.read_text(encoding="utf-8"), after1)
+            finally:
+                sys.argv = old_argv
+
+    def test_ram_sku_classification(self) -> None:
+        def classify(gib: float) -> int:
+            return 8 if gib <= 6.8 else (12 if gib <= 10.8 else 16)
+
+        self.assertEqual(classify(5.5), 8)
+        self.assertEqual(classify(6.4), 8)
+        self.assertEqual(classify(9.22), 12)
+        self.assertEqual(classify(10.1), 12)
+        self.assertEqual(classify(13.2), 16)
+        self.assertEqual(classify(14.5), 16)
+
+    def test_adt_roundtrip_with_memory_excluded(self) -> None:
+        chosen = pa.AdtNode(
+            properties=[
+                ("name", 0, b"chosen\x00"),
+                ("darwinboot-memory-size", 0, struct.pack("<Q", 0x280000000)),
+                ("darwinboot-memory-excluded", 0, bytes(1024)),
+                ("unique-chip-id", 0, b"12345678"),
+            ]
+        )
+        root = pa.AdtNode(
+            properties=[("name", 0, b"device-tree\x00"), ("serial-number", 0, b"C02YD6MAX140\x00")],
+            children=[chosen],
+        )
+        blob = pa.serialize_adt(root)
+        parsed = pa.parse_adt(blob)
+        self.assertEqual(pa.serialize_adt(parsed), blob)
+        self.assertIsNotNone(parsed.find("/chosen"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -234,12 +234,24 @@ jobs:
                   parts = line.split()
                   if len(parts) >= 2 and parts[0] == "insmod":
                       keep.add(pathlib.Path(parts[1]).resolve())
-          # Also keep crypto + lib/crypto + usb gadget modules needed at runtime by wpa_supplicant & ACM
-          for sub in ("kernel/crypto", "kernel/lib", "kernel/drivers/usb/gadget"):
+          # Also keep pci/pwrctrl, power/sequencing, crypto + lib/crypto + usb gadget modules
+          for sub in ("kernel/drivers/pci/pwrctrl", "kernel/drivers/power/sequencing", "kernel/crypto", "kernel/lib", "kernel/drivers/usb/gadget"):
               p = mod_dir / sub
               if p.is_dir():
                   for ko in p.rglob("*.ko*"):
                       keep.add(ko.resolve())
+          # Include transitive dependencies for any pci/pwrctrl module
+          for ko in list(keep):
+              if "pwrctrl" in str(ko):
+                  mname = ko.name.split(".")[0]
+                  out = subprocess.check_output(
+                      ["modprobe", "-d", str(root), "-S", krel, "--show-depends", mname],
+                      text=True,
+                  )
+                  for line in out.splitlines():
+                      parts = line.split()
+                      if len(parts) >= 2 and parts[0] == "insmod":
+                          keep.add(pathlib.Path(parts[1]).resolve())
           removed = 0
           for ko in list((mod_dir / "kernel").rglob("*.ko*")):
               if ko.resolve() not in keep:

@@ -80,17 +80,21 @@ def harvest(root: pathlib.Path) -> bool:
     for fname, dst in wanted.items():
         if dst.is_file() and dst.stat().st_size > 4096:
             continue
-        for p in root.glob(f"**/{fname}"):
-            if p.is_file():
-                dst.write_bytes(p.read_bytes())
-                print(f"Extracted {fname} from {p} ({dst.stat().st_size} B)")
-                break
-        if fname.startswith("novatek_nt36532") and not dst.is_file():
-            for p in root.glob("**/novatek_nt36532*.bin"):
-                if p.is_file() and p.stat().st_size > 32768:
-                    dst.write_bytes(p.read_bytes())
-                    print(f"Extracted fallback {p.name} -> {fname} ({dst.stat().st_size} B)")
+        direct = [root / "firmware" / fname, root / "etc/firmware" / fname, root / "image" / fname, root / fname]
+        found = next((p for p in direct if p.is_file()), None)
+        if found is None:
+            for p in root.glob(f"**/{fname}"):
+                if p.is_file():
+                    found = p
                     break
+        if found is None and fname.startswith("novatek_nt36532"):
+            for p in (root / "firmware").glob("novatek_nt36532*.bin") if (root / "firmware").is_dir() else root.glob("**/novatek_nt36532*.bin"):
+                if p.is_file() and p.stat().st_size > 32768:
+                    found = p
+                    break
+        if found is not None:
+            dst.write_bytes(found.read_bytes())
+            print(f"Extracted {fname} from {found} ({dst.stat().st_size} B)")
     return all(dst.is_file() and dst.stat().st_size > 4096 for dst in wanted.values())
 
 if harvest(pathlib.Path("/mnt/modem")):
@@ -99,7 +103,7 @@ if harvest(pathlib.Path("/mnt/modem")):
 for cand in ("/dev/disk/by-partlabel/vendor_a", "/dev/disk/by-partlabel/vendor_b"):
     if os.path.exists(cand) and mount_ro(cand, "/mnt/vendor"):
         done = harvest(pathlib.Path("/mnt/vendor"))
-        os.system("umount /mnt/vendor 2>/dev/null")
+        os.system("umount -l /mnt/vendor 2>/dev/null")
         if done:
             raise SystemExit(0)
 
@@ -116,31 +120,40 @@ if sup.is_block_device():
                 t_off = struct.unpack_from("<I", hdr, 8)[0]
                 p_off, p_num, p_es = struct.unpack_from("<III", hdr, 80)
                 e_off, e_num, e_es = struct.unpack_from("<III", hdr, 92)
+                lp_map = {}
                 for idx in range(p_num):
                     rec = hdr[t_off + p_off + idx * p_es : t_off + p_off + (idx + 1) * p_es]
                     pname = rec[:36].split(b"\0", 1)[0].decode("latin1", "ignore")
-                    if pname in ("vendor_a", "vendor_b", "odm_a"):
-                        first_e, num_e = struct.unpack_from("<II", rec, 40)
-                        print(f"super LP partition {pname}: first_e={first_e} num_e={num_e}")
-                        if num_e >= 1:
-                            erec = hdr[t_off + e_off + first_e * e_es : t_off + e_off + (first_e + 1) * e_es]
-                            num_sec, _, target_sec = struct.unpack_from("<QIQ", erec, 0)
-                            off_b, sz_b = target_sec * 512, num_sec * 512
-                            os.system("losetup -d /dev/loop0 2>/dev/null")
-                            if os.system(f"losetup -r -o {off_b} --sizelimit {sz_b} /dev/loop0 /dev/disk/by-partlabel/super 2>/dev/null") == 0:
-                                if mount_ro("/dev/loop0", "/mnt/vendor"):
-                                    done = harvest(pathlib.Path("/mnt/vendor"))
-                                    os.system("umount /mnt/vendor 2>/dev/null; losetup -d /dev/loop0 2>/dev/null")
-                                    if done:
-                                        raise SystemExit(0)
-                            os.system("losetup -d /dev/loop0 2>/dev/null")
+                    first_e, num_e = struct.unpack_from("<II", rec, 40)
+                    if num_e >= 1:
+                        lp_map[pname] = (first_e, num_e)
+                for loop_idx, pname in enumerate(("vendor_a", "vendor_b", "odm_a")):
+                    if pname not in lp_map:
+                        continue
+                    first_e, num_e = lp_map[pname]
+                    erec = hdr[t_off + e_off + first_e * e_es : t_off + e_off + (first_e + 1) * e_es]
+                    num_sec, _, target_sec = struct.unpack_from("<QIQ", erec, 0)
+                    off_b, sz_b = target_sec * 512, num_sec * 512
+                    loop_dev = f"/dev/loop{loop_idx}"
+                    print(f"super LP {pname}: off={off_b} sz={sz_b} loop={loop_dev}")
+                    os.system(f"umount -l /mnt/vendor 2>/dev/null; losetup -d {loop_dev} 2>/dev/null")
+                    rc_l = os.system(f"losetup -r -o {off_b} --sizelimit {sz_b} {loop_dev} /dev/disk/by-partlabel/super")
+                    if rc_l == 0 and mount_ro(loop_dev, "/mnt/vendor"):
+                        done = harvest(pathlib.Path("/mnt/vendor"))
+                        os.system(f"umount -l /mnt/vendor 2>/dev/null; losetup -d {loop_dev} 2>/dev/null")
+                        if done:
+                            raise SystemExit(0)
+                    os.system(f"losetup -d {loop_dev} 2>/dev/null")
 PY
 ls -lh /lib/firmware/qcom/sm8475/Xiaomi/yudi/ 2>/dev/null || true
 
-# 4. Load Wi-Fi (ath11k_pci) and Touch (yudi_nt36532) kernel modules
-modprobe ath11k_pci 2>&1 || true
+# 4. Load PCIe WCN6855 pwrctrl, Wi-Fi (ath11k_pci), and Touch (yudi_nt36532) kernel modules
+modprobe pci-pwrctl-pwrseq 2>&1 || modprobe pci-pwrctrl-pwrseq 2>&1 || true
 modprobe yudi_nt36532 2>&1 || true
 sleep 1
+echo 1 > /sys/bus/pci/rescan 2>/dev/null || true
+modprobe ath11k_pci 2>&1 || true
+sleep 2
 echo "Loaded modules:"
 lsmod
 echo "Network interfaces:"

@@ -1,0 +1,337 @@
+diff --git a/Platforms/Nothing/pongPkg/Drivers/PongBootMemoryDxe/PongBootMemoryDxe.c b/Platforms/Nothing/pongPkg/Drivers/PongBootMemoryDxe/PongBootMemoryDxe.c
+index 30975ac..801f4f5 100644
+--- a/Platforms/Nothing/pongPkg/Drivers/PongBootMemoryDxe/PongBootMemoryDxe.c
++++ b/Platforms/Nothing/pongPkg/Drivers/PongBootMemoryDxe/PongBootMemoryDxe.c
+@@ -16,17 +16,176 @@
+ #include <Library/BaseLib.h>
+ #include <Library/BaseMemoryLib.h>
+ #include <Library/DebugLib.h>
++#include <Library/DxeServicesTableLib.h>
+ #include <Library/FdtLib.h>
+ #include <Library/HobLib.h>
+ #include <Library/UefiBootServicesTableLib.h>
+ #include <Library/UefiLib.h>
+ #include <Protocol/BlockIo.h>
+ #include <Protocol/DevicePath.h>
++#include <Protocol/GraphicsOutput.h>
+ #include "PongInitrd.h"
+ 
+ STATIC UINT8 *mRamBase;
+ STATIC EFI_BLOCK_IO_MEDIA mMedia;
+ STATIC VOID *mEntryFdt;
++STATIC BOOLEAN mHighRamExpanded;
++
++#define YUDI_HIGH_DRAM_FLOOR  0x840000000ULL
++#define YUDI_HIGH_DRAM_CEIL   0x1000000000ULL
++#define YUDI_HIGH_FALLBACK_SZ 0x140000000ULL
++#define YUDI_MAX_RANGES       64
++
++typedef struct {
++  UINT64 Start;
++  UINT64 End;
++} YUDI_MEM_RANGE;
++
++STATIC UINT64 ReadFdtCells (CONST UINT8 *Ptr, UINT32 Cells) {
++  if (Cells == 1) {
++    return (UINT64)Fdt32ToCpu (ReadUnaligned32 ((CONST UINT32 *)Ptr));
++  }
++  return Fdt64ToCpu (ReadUnaligned64 ((CONST UINT64 *)Ptr));
++}
++
++STATIC UINT32 GetFdtCells (CONST VOID *Fdt, INT32 Node, CONST CHAR8 *PropName, UINT32 DefaultVal) {
++  INT32 PropLen = 0;
++  CONST VOID *Prop = FdtGetProp (Fdt, Node, PropName, &PropLen);
++  if (Prop != NULL && PropLen == 4) {
++    UINT32 V = Fdt32ToCpu (ReadUnaligned32 ((CONST UINT32 *)Prop));
++    if (V == 1 || V == 2) { return V; }
++  }
++  return DefaultVal;
++}
++
++STATIC VOID MapHighSlice (UINT64 Start, UINT64 End, UINT64 *MappedBytes) {
++  EFI_STATUS Status;
++  UINT64 AlignedStart = ALIGN_VALUE (Start, SIZE_64KB);
++  UINT64 AlignedEnd   = End & ~((UINT64)SIZE_64KB - 1);
++  UINT64 Length;
++
++  if (AlignedEnd <= AlignedStart) { return; }
++  Length = AlignedEnd - AlignedStart;
++  if (Length < SIZE_1MB) { return; }
++
++  Status = gDS->AddMemorySpace (EfiGcdMemoryTypeSystemMemory, AlignedStart, Length, 0xF);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "PONGMEM: AddMemorySpace 0x%lx+0x%lx -> %r\n", AlignedStart, Length, Status));
++    return;
++  }
++  ArmSetMemoryAttributes (AlignedStart, Length, EFI_MEMORY_WB | EFI_MEMORY_XP, 0);
++  Status = gDS->SetMemorySpaceAttributes (AlignedStart, Length, EFI_MEMORY_WB);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "PONGMEM: SetMemorySpaceAttributes 0x%lx+0x%lx -> %r\n", AlignedStart, Length, Status));
++  }
++  *MappedBytes += Length;
++  DEBUG ((DEBUG_ERROR, "PONGMEM: mapped high DRAM 0x%lx - 0x%lx (%lu MiB)\n", AlignedStart, AlignedEnd, Length >> 20));
++}
++
++// Discover all real high physical DRAM >= 0x840000000 from Qualcomm ABL's live FDT
++// (/memory minus /reserved-memory) so one SILICIUM_UEFI.fd adapts cleanly to
++// 8 GB, 12 GB, and 16 GB Xiaomi Pad 6 Max 14 (yudi) SKUs.
++STATIC VOID ExpandHighMemoryFromFdt (CONST VOID *Fdt) {
++  YUDI_MEM_RANGE Reserved[YUDI_MAX_RANGES];
++  UINTN ReservedCount = 0;
++  UINT32 RootAddrCells, RootSizeCells, ResAddrCells, ResSizeCells;
++  INT32 ResNode, SubNode, PropLen;
++  CONST VOID *Prop;
++  UINT64 MappedBytes = 0;
++
++  if (mHighRamExpanded) { return; }
++  mHighRamExpanded = TRUE;
++
++  if (Fdt == NULL || FdtCheckHeader (Fdt) != 0) {
++    MapHighSlice (YUDI_HIGH_DRAM_FLOOR, YUDI_HIGH_DRAM_FLOOR + YUDI_HIGH_FALLBACK_SZ, &MappedBytes);
++    return;
++  }
++
++  RootAddrCells = GetFdtCells (Fdt, 0, "#address-cells", 2);
++  RootSizeCells = GetFdtCells (Fdt, 0, "#size-cells", 2);
++
++  // 1. Collect any /reserved-memory ranges overlapping [0x840000000, 64 GiB)
++  ResNode = FdtPathOffset (Fdt, "/reserved-memory");
++  if (ResNode >= 0) {
++    ResAddrCells = GetFdtCells (Fdt, ResNode, "#address-cells", RootAddrCells);
++    ResSizeCells = GetFdtCells (Fdt, ResNode, "#size-cells", RootSizeCells);
++    UINT32 ResStride = (ResAddrCells + ResSizeCells) * 4;
++    for (SubNode = FdtFirstSubnode (Fdt, ResNode); SubNode >= 0; SubNode = FdtNextSubnode (Fdt, SubNode)) {
++      Prop = FdtGetProp (Fdt, SubNode, "reg", &PropLen);
++      if (Prop == NULL || PropLen <= 0 || ((UINT32)PropLen % ResStride) != 0) { continue; }
++      for (UINT32 Off = 0; Off + ResStride <= (UINT32)PropLen && ReservedCount < YUDI_MAX_RANGES; Off += ResStride) {
++        CONST UINT8 *P = (CONST UINT8 *)Prop + Off;
++        UINT64 B = ReadFdtCells (P, ResAddrCells);
++        UINT64 S = ReadFdtCells (P + ResAddrCells * 4, ResSizeCells);
++        if (S == 0 || B > MAX_UINT64 - S) { continue; }
++        UINT64 E = B + S;
++        if (E <= YUDI_HIGH_DRAM_FLOOR || B >= YUDI_HIGH_DRAM_CEIL) { continue; }
++        Reserved[ReservedCount].Start = B;
++        Reserved[ReservedCount].End   = E;
++        ReservedCount++;
++      }
++    }
++  }
++
++  // 2. Walk every top-level /memory* node and map clean high DRAM slices >= 0x840000000
++  UINT32 MemStride = (RootAddrCells + RootSizeCells) * 4;
++  for (SubNode = FdtFirstSubnode (Fdt, 0); SubNode >= 0; SubNode = FdtNextSubnode (Fdt, SubNode)) {
++    CONST CHAR8 *Name = FdtGetName (Fdt, SubNode, NULL);
++    CONST CHAR8 *DevType = (CONST CHAR8 *)FdtGetProp (Fdt, SubNode, "device_type", &PropLen);
++    BOOLEAN IsMem = FALSE;
++    if (DevType != NULL && PropLen >= 7 && AsciiStrCmp (DevType, "memory") == 0) {
++      IsMem = TRUE;
++    } else if (Name != NULL && AsciiStrnCmp (Name, "memory", 6) == 0 && (Name[6] == '\0' || Name[6] == '@')) {
++      IsMem = TRUE;
++    }
++    if (!IsMem) { continue; }
++
++    Prop = FdtGetProp (Fdt, SubNode, "reg", &PropLen);
++    if (Prop == NULL || PropLen <= 0 || ((UINT32)PropLen % MemStride) != 0) { continue; }
++    for (UINT32 Off = 0; Off + MemStride <= (UINT32)PropLen; Off += MemStride) {
++      CONST UINT8 *P = (CONST UINT8 *)Prop + Off;
++      UINT64 B = ReadFdtCells (P, RootAddrCells);
++      UINT64 S = ReadFdtCells (P + RootAddrCells * 4, RootSizeCells);
++      if (S == 0 || B > MAX_UINT64 - S) { continue; }
++      UINT64 ClipS = (B > YUDI_HIGH_DRAM_FLOOR) ? B : YUDI_HIGH_DRAM_FLOOR;
++      UINT64 ClipE = ((B + S) < YUDI_HIGH_DRAM_CEIL) ? (B + S) : YUDI_HIGH_DRAM_CEIL;
++      if (ClipE <= ClipS) { continue; }
++
++      YUDI_MEM_RANGE Segs[YUDI_MAX_RANGES];
++      YUDI_MEM_RANGE Next[YUDI_MAX_RANGES];
++      UINTN SegCount = 1;
++      Segs[0].Start = ClipS;
++      Segs[0].End   = ClipE;
++
++      for (UINTN R = 0; R < ReservedCount; R++) {
++        UINTN NextCount = 0;
++        UINT64 RS = Reserved[R].Start;
++        UINT64 RE = Reserved[R].End;
++        for (UINTN K = 0; K < SegCount; K++) {
++          UINT64 A = Segs[K].Start, Z = Segs[K].End;
++          if (RE <= A || RS >= Z) {
++            if (NextCount < YUDI_MAX_RANGES) { Next[NextCount++] = Segs[K]; }
++          } else {
++            if (A < RS && NextCount < YUDI_MAX_RANGES) { Next[NextCount].Start = A; Next[NextCount].End = RS; NextCount++; }
++            if (RE < Z && NextCount < YUDI_MAX_RANGES) { Next[NextCount].Start = RE; Next[NextCount].End = Z; NextCount++; }
++          }
++        }
++        SegCount = NextCount;
++        for (UINTN K = 0; K < SegCount; K++) { Segs[K] = Next[K]; }
++      }
++      for (UINTN K = 0; K < SegCount; K++) {
++        MapHighSlice (Segs[K].Start, Segs[K].End, &MappedBytes);
++      }
++    }
++  }
++
++  if (MappedBytes == 0) {
++    DEBUG ((DEBUG_ERROR, "PONGMEM: no high /memory in ABL FDT, using 8GB-safe 5 GiB fallback\n"));
++    MapHighSlice (YUDI_HIGH_DRAM_FLOOR, YUDI_HIGH_DRAM_FLOOR + YUDI_HIGH_FALLBACK_SZ, &MappedBytes);
++  } else {
++    DEBUG ((DEBUG_ERROR, "PONGMEM: total dynamic high DRAM mapped = %lu MiB\n", MappedBytes >> 20));
++  }
++}
+ 
+ // A bootloader-owned buffer need not be covered by the firmware's static map.
+ // AT reports a translation fault without dereferencing an unmapped pointer.
+@@ -152,12 +311,99 @@ STATIC EFI_STATUS ProcessFdt (VOID *Fdt, BOOLEAN Show) {
+   return Publish (Start, End);
+ }
+ 
++STATIC VOID ClearBootScreenBlack (VOID) {
++  EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL Black = { 0x00, 0x00, 0x00, 0x00 };
++
++  if (gST->ConOut != NULL) {
++    gST->ConOut->EnableCursor (gST->ConOut, FALSE);
++  }
++  if (!EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop)) &&
++      Gop != NULL && Gop->Mode != NULL && Gop->Mode->Info != NULL) {
++    Gop->Blt (Gop, &Black, EfiBltVideoFill, 0, 0, 0, 0,
++              Gop->Mode->Info->HorizontalResolution,
++              Gop->Mode->Info->VerticalResolution, 0);
++  }
++}
++
++STATIC VOID ClearPmicRebootReason (VOID) {
++  // SM8475 (yudi) SPMI PMIC Arbiter v7 (inside AOSS 0x0B000000..0x0EFFFFFF mapped as NS_DEVICE).
++  // Clears PMK8350 sdam@7100/restart@48 bits 7:1 (mode-normal = 0, preserving bit 0) so a
++  // stale fastboot cookie (0x04) never sends subsequent macOS restarts back into Fastboot.
++  volatile UINT32 *Core = (volatile UINT32 *)(UINTN)0x0C400000ULL;
++  volatile UINT32 *Cnfg = (volatile UINT32 *)(UINTN)0x0C42D000ULL;
++  volatile UINT32 *Obs  = (volatile UINT32 *)(UINTN)0x0C440000ULL;
++  volatile UINT32 *Chn  = (volatile UINT32 *)(UINTN)0x0C500000ULL;
++  UINT32           Ver, Apids, I, Map, Status, Poll;
++  INT32            Apid = -1;
++  INT32            Owner = -1;
++  volatile UINT32 *ObsCh, *WrCh;
++  UINT8            Before, Next;
++
++  Ver   = Core[0];
++  Apids = Core[1] & 0x7FFU;
++  if (Ver < 0x70000000U || Ver >= 0x80000000U || Apids == 0 || Apids > 1024U) {
++    return;
++  }
++
++  for (I = 0; I < Apids; ++I) {
++    Map = Core[(0x2000U + 4U * I) / 4U];
++    if (Map == 0 || ((Map >> 8) & 0xFFFU) != 0x071U) {
++      continue;
++    }
++    INT32 CurOwner = (INT32)(Cnfg[I] & 7U);
++    if (Apid < 0 || CurOwner == 0) {
++      Apid  = (INT32)I;
++      Owner = CurOwner;
++    }
++  }
++  if (Apid < 0 || Owner != 0) {
++    return;
++  }
++
++  ObsCh = Obs + (0x20U * (UINT32)Apid) / 4U;
++  // BR_OP_EXT_READL (1) at byte 0x48, bc=0 (1 byte)
++  ObsCh[0] = (1U << 27) | (0x48U << 4);
++  for (Poll = 0; Poll < 100000U; ++Poll) {
++    Status = ObsCh[2];
++    if ((Status & 1U) != 0) {
++      break;
++    }
++  }
++  if ((ObsCh[2] & 1U) == 0 || (ObsCh[2] & 0xEU) != 0) {
++    return;
++  }
++
++  Before = (UINT8)ObsCh[6];
++  if ((Before & 0xFEU) == 0) {
++    return;
++  }
++
++  Next = (UINT8)(Before & 0x01U);
++  WrCh = Chn + (0x1000U * (UINT32)Apid) / 4U;
++  WrCh[4] = Next;
++  MemoryFence ();
++  // BR_OP_EXT_WRITEL (0) at byte 0x48, bc=0 (1 byte)
++  WrCh[0] = (0U << 27) | (0x48U << 4);
++  MemoryFence ();
++  for (Poll = 0; Poll < 100000U; ++Poll) {
++    if ((WrCh[2] & 1U) != 0) {
++      break;
++    }
++  }
++  DEBUG ((DEBUG_ERROR, "PONGMEM: cleared PMK8350 sdam48 %02x -> %02x\n", Before, Next));
++}
++
+ STATIC VOID EFIAPI ReadyToBoot (EFI_EVENT Event, VOID *Context) {
+   EFI_STATUS Status;
+   gBS->CloseEvent (Event);
+-  Status = ProcessFdt (mEntryFdt, TRUE);
+-  Print (L"PONG INITRD: %r\r\n", Status);
+-  if (EFI_ERROR (Status)) { gBS->Stall (20 * 1000000); }
++  ClearBootScreenBlack ();
++  ClearPmicRebootReason ();
++  Status = ProcessFdt (mEntryFdt, FALSE);
++  if (EFI_ERROR (Status)) {
++    Print (L"PONG INITRD: %r\r\n", Status);
++    gBS->Stall (20 * 1000000);
++  }
+ }
+ 
+ EFI_STATUS EFIAPI PongBootMemoryEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
+@@ -176,12 +422,16 @@ EFI_STATUS EFIAPI PongBootMemoryEntry (EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE
+           FdtCheckHeader (mEntryFdt) == 0 && FdtTotalSize (mEntryFdt) <= SIZE_2MB &&
+           !EFI_ERROR (MakeReadable (Address, FdtTotalSize (mEntryFdt)))) {
+         gBS->InstallConfigurationTable (&gFdtTableGuid, mEntryFdt);
++        ExpandHighMemoryFromFdt (mEntryFdt);
++      } else {
++        ExpandHighMemoryFromFdt (NULL);
+       }
+       return gBS->CreateEventEx (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, ReadyToBoot, NULL, &gEfiEventReadyToBootGuid, &Event);
+     }
+   }
+   // Standard configuration-table fallback also permits testing this exact DXE in QEMU.
+   if (Fdt == NULL) { EfiGetSystemConfigurationTable (&gFdtTableGuid, &Fdt); }
++  ExpandHighMemoryFromFdt (Fdt);
+   Status = Fdt == NULL ? EFI_NOT_FOUND : ProcessFdt (Fdt, FALSE);
+   DEBUG ((DEBUG_ERROR, "PONGMEM: initrd: %r\n", Status));
+   // A missing diagnostic payload must not break normal firmware boot.
+diff --git a/Platforms/Nothing/pongPkg/Drivers/PongBootMemoryDxe/PongBootMemoryDxe.inf b/Platforms/Nothing/pongPkg/Drivers/PongBootMemoryDxe/PongBootMemoryDxe.inf
+index ac52fbf..b95366c 100644
+--- a/Platforms/Nothing/pongPkg/Drivers/PongBootMemoryDxe/PongBootMemoryDxe.inf
++++ b/Platforms/Nothing/pongPkg/Drivers/PongBootMemoryDxe/PongBootMemoryDxe.inf
+@@ -22,6 +22,7 @@
+   ArmLib
+   BaseMemoryLib
+   DebugLib
++  DxeServicesTableLib
+   FdtLib
+   HobLib
+   UefiLib
+@@ -36,6 +37,7 @@
+ [Protocols]
+   gEfiBlockIoProtocolGuid
+   gEfiDevicePathProtocolGuid
++  gEfiGraphicsOutputProtocolGuid
+ 
+ [Depex]
+   TRUE
+diff --git a/Platforms/Xiaomi/yudiPkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/Xiaomi/yudiPkg/Library/MemoryMapLib/MemoryMapLib.c
+index 3017107..02f52d4 100644
+--- a/Platforms/Xiaomi/yudiPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Xiaomi/yudiPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -51,8 +51,10 @@ gMemoryDescriptor[] = {
+   {"QTEE",               0xE9B00000, 0x00500000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"TZApps Reserved",    0xEA000000, 0x07400000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
+   {"DXE Heap",           0xF8000000, 0x07C00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++  {"High Bank Low",      0x800000000, 0x30000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+   {"HYP Reserved",       0x830000000, 0x10000000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+-  {"High Bank",          0x840000000, 0xC0000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
++  // High DRAM >= 0x840000000 is discovered dynamically from ABL's live FDT /memory
++  // by PongBootMemoryDxe (supports 8 GB, 12 GB, and 16 GB yudi SKUs with one FD).
+ 
+   // Other Memory Regions
+   {"IMEM Base",          0x14680000, 0x0002A000, NoHob,  MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},
