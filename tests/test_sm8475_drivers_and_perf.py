@@ -1132,7 +1132,8 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
             "autoLoginUser",
             "kCGSessionOnConsoleKey",
             "CGSSessionScreenIsLocked",
-            "O_CREAT | O_EXCL",
+            "kern.bootsessionuuid",
+            "--bg",
         ):
             self.assertIn(sym, txt)
         with tempfile.TemporaryDirectory() as td:
