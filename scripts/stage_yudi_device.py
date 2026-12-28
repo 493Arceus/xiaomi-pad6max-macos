@@ -1319,12 +1319,29 @@ def stage_device(
             apply_replacements(p, repls, rel)
 
     # Branding: report WCN6855 (SM8475 ath11k) instead of upstream sheng's WCN7850,
-    # gate the 10-second 13-line wifi-net traffic dump behind log-wifi=1, and apply Wave 4 Wi-Fi
-    # RX/TX throughput optimizations (64-mbuf bulk RX alloc, 128-pkt RX coalescing, 512/64 TX credits,
-    # and QCA6490 hardware RX IPv4 TCP/UDP checksum offload).
+    # gate the 10-second 13-line wifi-net traffic dump behind log-wifi=1, port upstream
+    # UniXNU-sheng PR #328 (post APPLE80211_M_SCAN_CACHE_UPDATED=15 after non-empty kScanResult
+    # iteration so CoreWiFi delivers CWScanCacheDidUpdateNotification to locationd), and apply
+    # Wave 4 Wi-Fi RX/TX throughput optimizations (64-mbuf bulk RX alloc, 128-pkt RX coalescing,
+    # 512/64 TX credits, and QCA6490 hardware RX IPv4 TCP/UDP checksum offload).
     for rel, old_s, new_s in (
         ("package/WifiAwdlCore.h", 'static const char kHwVer[] SHENG_AWDL_DC = "WCN7850";', 'static const char kHwVer[] SHENG_AWDL_DC = "WCN6855";'),
         ("package/WifiNet.cpp", 'type == kDriverVersion ? "nativewifi 1" : "WCN7850";', 'type == kDriverVersion ? "nativewifi 1" : "WCN6855";'),
+        (
+            "package/WifiNet.cpp",
+            'enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };',
+            'enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvScanCacheUpdated = 15 };',
+        ),
+        (
+            "package/WifiNet.cpp",
+            'if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);',
+            'if ((code != kEvScanDone && code != kEvScanCacheUpdated) || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);',
+        ),
+        (
+            "package/WifiNet.cpp",
+            'if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { gScanCursor = 0; return EIO; }   // after the last record',
+            'if (gScanCursor >= static_cast<unsigned>(count) || nw_wifi_bss_get(static_cast<int>(gScanCursor), &b)) { const bool hadResults = gScanCursor > 0; gScanCursor = 0; if (hadResults) post_event(kEvScanCacheUpdated, nullptr, 0); return EIO; }   // after the last record',
+        ),
         ("package/WifiNet.cpp", 'check_input(); if (second % 10 == 0) log_traffic();', 'check_input(); if (diagnostics && second % 10 == 0) log_traffic();'),
         ("package/WifiNet.cpp", 'if (!mbuf_allocpacket_list(16, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;', 'if (!mbuf_allocpacket_list(64, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;'),
         ("package/WifiNet.cpp", 'constexpr unsigned kTxLimit = 256, kTxBatch = 32;\nstatic_assert(kTxLimit * 2000 <= 512 * 1024, "frame credits fit the byte limit");', 'constexpr unsigned kTxLimit = 512, kTxBatch = 64;\nstatic_assert(kTxLimit * 2000 <= 1024 * 1024, "frame credits fit the byte limit");'),

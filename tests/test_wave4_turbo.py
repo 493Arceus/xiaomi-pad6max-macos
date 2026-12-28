@@ -142,7 +142,6 @@ class TestWave4Turbo(unittest.TestCase):
         for must_disable_agent in (
             "com.apple.visualintelligenced",
             "com.apple.telephonyutilities.callservicesd",
-            "com.apple.geod",
             "com.apple.StorageManagement.Service",
             "com.apple.spindump_agent",
             "com.apple.ReportCrash",
@@ -197,6 +196,11 @@ class TestWave4Turbo(unittest.TestCase):
             "com.apple.accessibility.AXVisualSupportAgent",
             "com.apple.AccessibilityVisualsAgent",
             "com.apple.accessibility.axassetsd",
+            "com.apple.CoreLocationAgent",
+            "com.apple.geod",
+            "com.apple.geodMachServiceBridge",
+            "com.apple.routined",
+            "com.apple.Maps.pushdaemon",
         }
         disabled_all = set(jobs) | set(agents)
         self.assertEqual(protected & disabled_all, set())
@@ -213,12 +217,23 @@ class TestWave4Turbo(unittest.TestCase):
             "com.apple.spotlightknowledged.importer",
             "com.apple.AssistiveControl",
             "com.apple.AccessibilityUIServer",
+            "com.apple.CoreLocationAgent",
+            "com.apple.geod",
+            "com.apple.geodMachServiceBridge",
+            "com.apple.routined",
+            "com.apple.Maps.pushdaemon",
             "com.apple.ContainerMigrationService",
             "com.apple.AssetCache.agent",
         ):
             self.assertIn(must_enable, enabled_agents)
         self.assertIn("/private/var/db/.unixnu-spotlight-enable", src)
         self.assertIn("launchd_job_list_enable(launchd_text,launchd_cap,macos_enabled_agents)", src)
+
+    def test_stage150_location_scan_cache_updated_event(self) -> None:
+        stg = (ROOT / "scripts" / "stage_yudi_device.py").read_text(encoding="utf-8")
+        self.assertIn("kEvScanCacheUpdated = 15", stg)
+        self.assertIn("code != kEvScanDone && code != kEvScanCacheUpdated", stg)
+        self.assertIn("if (hadResults) post_event(kEvScanCacheUpdated, nullptr, 0);", stg)
 
     def test_stage90_backlight_esd_and_trackpad_fixes(self) -> None:
         bl = (ROOT / "scripts" / "yudi_patches" / "backlight.py").read_text(encoding="utf-8")

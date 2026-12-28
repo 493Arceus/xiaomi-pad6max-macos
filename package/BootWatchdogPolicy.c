@@ -103,7 +103,7 @@ static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__c
  "com.apple.ReportMemoryException,com.apple.ap.adprivacyd,com.apple.ap.promotedcontentd,"
  "com.apple.intelligenceflowd,com.apple.siriinferenced,"
  "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.suggestd,com.apple.triald,"
- "com.apple.triald.system,com.apple.SubmitDiagInfo,com.apple.routined,com.apple.homeenergyd,"
+ "com.apple.triald.system,com.apple.SubmitDiagInfo,com.apple.homeenergyd,"
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,"
  "com.apple.mlhostd,com.apple.biomesyncd,"
@@ -119,7 +119,8 @@ static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__c
 // overridable via `disable-agents=0` or `launchctl enable gui/<uid>/<label>`). Keeps Launchpad/Spotlight
 // (campo/CampoRemoteService/corespotlightd/duetexpertd/intelligenceplatformd/BiomeAgent/spotlightknowledged* + mds),
 // Virtual Keyboard (AssistiveControl/AccessibilityUIServer/AXVisualSupportAgent/AccessibilityVisualsAgent/axassetsd),
-// Widgets (chronod), Weather, Apple ID (akd/cdpd/accountsd/apsd/secd/cloudd/identityservicesd),
+// Widgets (chronod), Weather, Location Services (CoreLocationAgent/geod/geodMachServiceBridge/routined/Maps.pushdaemon),
+// Apple ID (akd/cdpd/accountsd/apsd/secd/cloudd/identityservicesd),
 // App Store, mobileassetd, Trackpad, Wi-Fi, BT & Audio 100% enabled.
 static const char macos_disabled_agents[] __attribute__((section("__DATA_CONST,__const"))) =
  "com.apple.mediaanalysisd,com.apple.photoanalysisd,"
@@ -136,11 +137,11 @@ static const char macos_disabled_agents[] __attribute__((section("__DATA_CONST,_
  "com.apple.homeenergyd,com.apple.heard,com.apple.accessibility.heard,"
  "com.apple.telephonyutilities.callservicesd,com.apple.CommCenter,"
  "com.apple.SoftwareUpdateNotificationManager,com.apple.icloud.searchpartyuseragent,"
- "com.apple.geod,com.apple.geodMachServiceBridge,com.apple.geoanalyticsd,"
- "com.apple.CoreLocationAgent,com.apple.knowledge-agent,com.apple.knowledgeconstructiond,"
+ "com.apple.geoanalyticsd,"
+ "com.apple.knowledge-agent,com.apple.knowledgeconstructiond,"
  "com.apple.analyticsagent,com.apple.inputanalyticsd,"
  "com.apple.AMPLibraryAgent,com.apple.newsd,com.apple.peopled,com.apple.studentd,"
- "com.apple.triald,com.apple.routined,com.apple.tipsd,"
+ "com.apple.triald,com.apple.tipsd,"
  "com.apple.ap.adprivacyd,com.apple.ap.promotedcontentd,"
  "com.apple.rtcreportingd,com.apple.ReportMemoryException,"
  "com.apple.StorageManagement.Service,"
@@ -151,10 +152,10 @@ static const char macos_disabled_agents[] __attribute__((section("__DATA_CONST,_
  "com.apple.siri.SiriAUSP,com.apple.ModelCatalogAgent,com.apple.GamePolicyAgent,"
  "com.apple.ClassroomDeviceExpert,com.apple.ScreenTimeAgent,com.apple.UsageTrackingAgent,"
  "com.apple.helpd,com.apple.parsec-fbf,com.apple.proactived,com.apple.proactiveeventtracker,"
- "com.apple.Maps.pushdaemon,com.apple.assistant_cdmd";
+ "com.apple.assistant_cdmd";
 // Per-user LaunchAgents that must be explicitly re-enabled in persisted disabled.<uid>.plist
 // on upgrade (macOS 27.3 Apps.app/Siri AI Launchpad ATXAppDirectoryClient, Spotlight SKG, Biome/CascadeSets,
-// Accessibility Virtual Keyboard, & Mac App Store sandbox ContainerMigrationService / AssetCache).
+// Accessibility Virtual Keyboard, CoreLocation/GeoServices/Maps, & Mac App Store sandbox ContainerMigrationService / AssetCache).
 static const char macos_enabled_agents[] __attribute__((section("__DATA_CONST,__const"))) =
  "com.apple.corespotlightd,com.apple.campo,com.apple.CampoRemoteService,"
  "com.apple.duetexpertd,com.apple.intelligenceplatformd,"
@@ -162,6 +163,8 @@ static const char macos_enabled_agents[] __attribute__((section("__DATA_CONST,__
  "com.apple.AssistiveControl,com.apple.AccessibilityUIServer,"
  "com.apple.accessibility.AXVisualSupportAgent,com.apple.AccessibilityVisualsAgent,"
  "com.apple.accessibility.axassetsd,"
+ "com.apple.CoreLocationAgent,com.apple.geod,com.apple.geodMachServiceBridge,"
+ "com.apple.routined,com.apple.Maps.pushdaemon,"
  "com.apple.ContainerMigrationService,com.apple.AssetCache.agent,com.apple.passd,com.apple.financed,com.apple.amsengagementd,com.apple.ndoagent";
 #endif
 enum { POLICY_BUF_CAP = 16384u, AGENT_JOBS_CAP = 8192u, LAUNCHD_TEXT_CAP = 65536u };
