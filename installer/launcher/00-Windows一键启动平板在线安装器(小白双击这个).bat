@@ -25,8 +25,13 @@ if not exist "%FB%" (
     exit /b 1
 )
 if not exist "%IMG%" (
-    echo [自动下载] 当前目录未找到 yudi-installer.img，正在从 GitHub Release v1.0.2 自动下载（约 85 MB）...
-    curl.exe -fSL --retry 3 -o "%IMG%.tmp" "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-installer.img"
+    echo [自动下载] 当前目录未找到 yudi-installer.img，正在自动下载（约 96 MB）...
+    curl.exe -fSL --connect-timeout 15 --retry 2 -o "%IMG%.tmp" "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-installer.img"
+    if errorlevel 1 (
+        del /f /q "%IMG%.tmp" 2>nul
+        echo [切换镜像] 直连超时，正在通过国内加速节点重试...
+        curl.exe -fSL --connect-timeout 15 --retry 2 -o "%IMG%.tmp" "https://ghfast.top/https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-installer.img"
+    )
     if errorlevel 1 (
         del /f /q "%IMG%.tmp" 2>nul
         echo [错误] 自动下载失败！请手动从 GitHub Release 下载 yudi-installer.img 放到本脚本同级目录！
@@ -66,6 +71,10 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
+set "SLOT=a"
+for /f "tokens=2 delims=: " %%S in ('"%FB%" getvar current-slot 2^>^&1 ^| findstr /i "current-slot:"') do set "SLOT=%%S"
+"%FB%" set_active %SLOT% >nul 2>&1
+
 echo [校验通过] yudi + BL 已解锁！正在发送 yudi-installer.img 到平板内存（约 5 秒）...
 echo.
 "%FB%" boot "%IMG%"

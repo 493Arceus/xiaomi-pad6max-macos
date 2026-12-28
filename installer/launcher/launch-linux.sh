@@ -8,9 +8,20 @@ if [ -z "$FB" ]; then
   exit 1
 fi
 if [ ! -f "$IMG" ]; then
-  echo "[DOWNLOAD] Fetching yudi-installer.img from GitHub Release v1.0.2..."
-  curl -fSL --retry 3 -o "$IMG.tmp" \
-    "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-installer.img"
+  echo "[DOWNLOAD] Fetching yudi-installer.img (~96 MB)..."
+  URL="https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-installer.img"
+  DL_OK=0
+  for PREFIX in "" "https://ghfast.top/" "https://gh-proxy.org/"; do
+    if curl -fSL --connect-timeout 15 --retry 2 -o "$IMG.tmp" "${PREFIX}${URL}"; then
+      DL_OK=1
+      break
+    fi
+    rm -f "$IMG.tmp"
+  done
+  if [ "$DL_OK" != "1" ]; then
+    echo "[ERROR] Download failed. Please download yudi-installer.img manually from GitHub Release v1.0.2."
+    exit 1
+  fi
   mv -f "$IMG.tmp" "$IMG"
 fi
 echo "Waiting for Xiaomi Pad 6 Max 14 (yudi) in Fastboot mode..."
@@ -25,5 +36,8 @@ if [ "$PROD" != "yudi" ] || [ "$UNLK" != "yes" ]; then
   echo "[ABORT] Safety guard rejected device: product=$PROD unlocked=$UNLK"
   exit 1
 fi
+SLOT="$("$FB" -s "$SERIAL" getvar current-slot 2>&1 | awk -F': ' '/current-slot:/{print $2; exit}' | tr -d '\r')"
+[ "$SLOT" = "a" ] || [ "$SLOT" = "b" ] || SLOT="a"
+"$FB" -s "$SERIAL" set_active "$SLOT" >/dev/null 2>&1 || true
 "$FB" -s "$SERIAL" boot "$IMG"
 echo "Booted yudi-installer.img into RAM. Continue on the tablet's 2880x1800 touchscreen!"

@@ -24,10 +24,17 @@ if [ -z "$FB" ]; then
   exit 1
 fi
 if [ ! -f "$IMG" ]; then
-  echo "[自动下载] 当前目录未发现 yudi-installer.img，正在从 GitHub Release v1.0.2 自动下载（约 85 MB）..."
+  echo "[自动下载] 当前目录未发现 yudi-installer.img，正在自动下载（约 96 MB）..."
   URL="https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-installer.img"
-  if ! curl -fSL --retry 3 -o "$IMG.tmp" "$URL"; then
+  DL_OK=0
+  for PREFIX in "" "https://ghfast.top/" "https://gh-proxy.org/"; do
+    if curl -fSL --connect-timeout 15 --retry 2 -o "$IMG.tmp" "${PREFIX}${URL}"; then
+      DL_OK=1
+      break
+    fi
     rm -f "$IMG.tmp"
+  done
+  if [ "$DL_OK" != "1" ]; then
     echo "[错误] 自动下载失败！请手动从 GitHub Release 下载 yudi-installer.img 放到本目录。"
     read -r -p "按回车退出..." _
     exit 1
@@ -56,6 +63,10 @@ if [ "$PROD" != "yudi" ] || [ "$UNLK" != "yes" ]; then
   read -r -p "按回车退出..." _
   exit 1
 fi
+
+SLOT="$("$FB" -s "$SERIAL" getvar current-slot 2>&1 | awk -F': ' '/current-slot:/{print $2; exit}' | tr -d '\r')"
+[ "$SLOT" = "a" ] || [ "$SLOT" = "b" ] || SLOT="a"
+"$FB" -s "$SERIAL" set_active "$SLOT" >/dev/null 2>&1 || true
 
 echo "[校验通过] 正在发送 yudi-installer.img 到平板内存（约 5 秒）..."
 "$FB" -s "$SERIAL" boot "$IMG"
