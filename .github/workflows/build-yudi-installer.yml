@@ -340,6 +340,18 @@ jobs:
           test -f "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink/fixtures/fileset-26C5035r-symbols.json"
           python3 "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink/emit_prelink.py" --help >/dev/null
 
+          # Pure open-source v1.0.2 prebuilts bundled locally inside /opt/yudi/prebuilts/ so mainland China
+          # users without a GitHub proxy only need direct Apple CDN (updates.cdn-apple.com) — zero Apple/Xiaomi blobs!
+          mkdir -p "$ROOT/opt/yudi/prebuilts"
+          curl -fSL --retry 5 --retry-all-errors -o "$ROOT/opt/yudi/prebuilts/PREBUILT-SHA256SUMS" \
+            https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/PREBUILT-SHA256SUMS
+          for pkg in yudi-prebuilt-kernel-v1.0.1.tar.zst yudi-prebuilt-boot-v1.0.2.tar.gz yudi-prebuilt-userland-v1.0.2.tar.gz; do
+            curl -fSL --retry 5 --retry-all-errors -o "$ROOT/opt/yudi/prebuilts/${pkg}" \
+              "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/${pkg}"
+          done
+          (cd "$ROOT/opt/yudi/prebuilts" && grep -E 'yudi-prebuilt-(kernel|boot|userland)-' PREBUILT-SHA256SUMS | sha256sum -c -)
+          ls -lh "$ROOT/opt/yudi/prebuilts/"
+
           printf '127.0.0.1 localhost\n' > "$ROOT/etc/hosts"
           printf 'hosts: files dns\n' > "$ROOT/etc/nsswitch.conf"
           printf 'root:x:0:0:root:/root:/bin/sh\n' > "$ROOT/etc/passwd"
@@ -353,8 +365,7 @@ jobs:
           # Pack UEFI Boot v4 yudi-installer.img (BootShim + SILICIUM_UEFI + PONGFAT1 UniXNU type="linux")
           # Verified on Xiaomi Pad 6 Max 14 (yudi) Android 13 ABL: UEFI injects sm8475-xiaomi-yudi.dtb + initrd cleanly!
           mkdir -p /tmp/uefi-boot /tmp/fat-stage/EFI/UniXNU/Payloads
-          curl -fSL -o /tmp/uefi-boot/prebuilt-boot.tar.gz \
-            https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-prebuilt-boot-v1.0.2.tar.gz
+          cp "$ROOT/opt/yudi/prebuilts/yudi-prebuilt-boot-v1.0.2.tar.gz" /tmp/uefi-boot/prebuilt-boot.tar.gz
           tar -xzf /tmp/uefi-boot/prebuilt-boot.tar.gz -C /tmp/uefi-boot
           cp /tmp/out/Image /tmp/fat-stage/EFI/UniXNU/Payloads/Image
           cp /tmp/out/initramfs.cpio.gz /tmp/fat-stage/EFI/UniXNU/Payloads/initramfs.cpio.gz

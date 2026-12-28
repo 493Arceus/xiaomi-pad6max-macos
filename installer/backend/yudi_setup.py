@@ -145,7 +145,7 @@ class InstallerApp:
         return nets
 
     def show_wifi(self, connecting: str | None = None, error: str | None = None) -> None:
-        dl_mib = 64 if self.mode == "update" else 13900
+        dl_mib = 32 if self.mode == "update" else 13900
         self.send({
             "screen": "wifi",
             "networks": self.networks,

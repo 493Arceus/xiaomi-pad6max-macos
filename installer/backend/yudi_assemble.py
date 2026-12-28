@@ -33,11 +33,13 @@ from build_yudi_v15_addon import STRIPPED_LEGACY_PLISTS, build_hidpi_override_xm
 
 RELEASE_BASE = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2"
 RELEASE_FALLBACK = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.1"
+GITHUB_MIRRORS = ("", "https://ghfast.top/", "https://gh-proxy.org/")
 IPSW_URL = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
 WORK = Path("/tmp/yudi-work")
 PART_DIR = Path("/dev/disk/by-partlabel")
 FW_DIR = Path("/lib/firmware/qcom/sm8475/Xiaomi/yudi")
 UNIXNU_DIR = Path("/opt/yudi/UniXNU")
+LOCAL_PREBUILTS = Path("/opt/yudi/prebuilts")
 
 # Exact verified 26C5035r IPSW member paths & SHA-256 digests
 IPSW_SMALL = {
@@ -249,51 +251,79 @@ def extract_existing_boot_payload(slot: str, out_dir: Path) -> dict[str, Path]:
     return {p.name: p for p in ext_dir.iterdir() if p.is_file()}
 
 
-def download_url(url: str, dest: Path, expected_sha: str | None = None) -> Path:
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def download_url(url: str, dest: Path, expected_sha: str | None = None, report=None, cancel_evt=None) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if expected_sha and dest.is_file():
-        h_old = hashlib.sha256()
-        with dest.open("rb") as f:
-            while chunk := f.read(1 << 20):
-                h_old.update(chunk)
-        if h_old.hexdigest().lower() == expected_sha.lower():
-            return dest
+    if expected_sha and dest.is_file() and _file_sha256(dest) == expected_sha.lower():
+        return dest
+    candidates = [f"{p}{url}" for p in GITHUB_MIRRORS] if url.startswith("https://github.com/") else [url]
     last_err = None
-    for attempt in range(8):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "yudi-installer/1.0"})
-            h = hashlib.sha256()
-            with urllib.request.urlopen(req, timeout=45) as r, dest.open("wb") as out:
-                while True:
-                    buf = r.read(256 << 10)
-                    if not buf:
-                        break
-                    out.write(buf)
-                    h.update(buf)
-            if expected_sha and h.hexdigest().lower() != expected_sha.lower():
+    for cand in candidates:
+        for attempt in range(2):
+            if cancel_evt and cancel_evt.is_set():
+                raise RuntimeError("用户取消了下载")
+            try:
+                req = urllib.request.Request(cand, headers={"User-Agent": "yudi-installer/1.0"})
+                h = hashlib.sha256()
+                t0 = time.monotonic()
+                done = 0
+                with urllib.request.urlopen(req, timeout=15) as r, dest.open("wb") as out:
+                    total = int(r.headers.get("Content-Length") or 0)
+                    while True:
+                        if cancel_evt and cancel_evt.is_set():
+                            raise RuntimeError("用户取消了下载")
+                        buf = r.read(256 << 10)
+                        if not buf:
+                            break
+                        out.write(buf)
+                        h.update(buf)
+                        done += len(buf)
+                        if report and total > 0:
+                            dt = max(0.3, time.monotonic() - t0)
+                            rate = int(done / dt)
+                            report("download", 12, done, total, rate, int(max(0, total - done) / rate) if rate > 0 else None)
+                if expected_sha and h.hexdigest().lower() != expected_sha.lower():
+                    dest.unlink(missing_ok=True)
+                    raise RuntimeError(f"SHA-256 mismatch for {dest.name}: got {h.hexdigest()} != {expected_sha}")
+                return dest
+            except Exception as e:
+                last_err = e
                 dest.unlink(missing_ok=True)
-                raise RuntimeError(f"SHA-256 mismatch for {dest.name}: got {h.hexdigest()} != {expected_sha}")
-            return dest
-        except Exception as e:
-            last_err = e
-            dest.unlink(missing_ok=True)
-            if attempt < 7:
-                time.sleep(min(10, 2 * (attempt + 1)))
+                if cancel_evt and cancel_evt.is_set():
+                    raise
+                if attempt == 0:
+                    time.sleep(1)
     raise RuntimeError(f"Download failed for {url}: {last_err}") from last_err
 
 
-def fetch_github_prebuilts(work: Path, need_userland: bool = True) -> dict[str, Path]:
-    base = RELEASE_BASE
-    try:
-        sums_path = download_url(f"{base}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS")
-    except Exception:
-        base = RELEASE_FALLBACK
-        sums_path = download_url(f"{base}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS")
-    sums = {}
-    for line in sums_path.read_text().splitlines():
+def _parse_sha256sums(path: Path) -> dict[str, str]:
+    sums: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
         parts = line.strip().split()
         if len(parts) == 2:
-            sums[parts[1]] = parts[0]
+            sums[parts[1]] = parts[0].lower()
+    return sums
+
+
+def fetch_github_prebuilts(work: Path, need_userland: bool = True, report=None, cancel_evt=None) -> dict[str, Path]:
+    local_sums = LOCAL_PREBUILTS / "PREBUILT-SHA256SUMS"
+    base = RELEASE_BASE
+    if local_sums.is_file():
+        sums = _parse_sha256sums(local_sums)
+    else:
+        try:
+            sums_path = download_url(f"{base}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS", cancel_evt=cancel_evt)
+        except Exception:
+            base = RELEASE_FALLBACK
+            sums_path = download_url(f"{base}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS", cancel_evt=cancel_evt)
+        sums = _parse_sha256sums(sums_path)
 
     def pick_name(prefix: str, ext: str) -> str:
         for k in sorted(sums.keys(), reverse=True):
@@ -307,11 +337,17 @@ def fetch_github_prebuilts(work: Path, need_userland: bool = True) -> dict[str, 
     want = (k_name, b_name, u_name) if need_userland else (k_name, b_name)
     out = {}
     for name in want:
+        expected = sums.get(name)
+        local_pkg = LOCAL_PREBUILTS / name
+        if local_pkg.is_file() and (not expected or _file_sha256(local_pkg) == expected):
+            print(f"[prebuilt] using bundled verified {local_pkg}", flush=True)
+            out[name] = local_pkg
+            continue
         try:
-            out[name] = download_url(f"{base}/{name}", work / name, expected_sha=sums.get(name))
+            out[name] = download_url(f"{base}/{name}", work / name, expected_sha=expected, report=report, cancel_evt=cancel_evt)
         except Exception:
             if base != RELEASE_FALLBACK and "-v1.0.1." in name:
-                out[name] = download_url(f"{RELEASE_FALLBACK}/{name}", work / name, expected_sha=sums.get(name))
+                out[name] = download_url(f"{RELEASE_FALLBACK}/{name}", work / name, expected_sha=expected, report=report, cancel_evt=cancel_evt)
             else:
                 raise
 
@@ -320,6 +356,7 @@ def fetch_github_prebuilts(work: Path, need_userland: bool = True) -> dict[str, 
     b_dir = work / "prebuilt-boot"
     u_dir = work / "prebuilt-userland"
     for d in (k_dir, b_dir, u_dir):
+        shutil.rmtree(d, ignore_errors=True)
         d.mkdir(parents=True, exist_ok=True)
     subprocess.run(["sh", "-c", f"zstd -dc '{out[k_name]}' | tar -xf - -C '{k_dir}'"], check=True)
     with tarfile.open(out[b_name], "r:gz") as tf:
@@ -532,21 +569,25 @@ def run_update(report, cancel_evt) -> None:
     """Lossless on-tablet update: rebuilds & flashes ONLY boot_<slot> without touching userdata."""
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(WORK / "boot-out", ignore_errors=True)
     report("check", 5)
     dtb = extract_stock_dtb_from_vendor_boot(slot, WORK / "yudi-stock.dtb")
     existing = extract_existing_boot_payload(slot, WORK)
+    report("check", 10)
 
-    report("download", 15, 0, 50 << 20, None, 30)
-    pre = fetch_github_prebuilts(WORK, need_userland=False)
+    pre = fetch_github_prebuilts(WORK, need_userland=False, report=report, cancel_evt=cancel_evt)
+    kc_total = 32_709_948
+    report("download", 12, 0, kc_total, None, 10)
     rf = HttpRangeFile(IPSW_URL)
     with zipfile.ZipFile(rf) as zf:
-        kc_im4p = extract_ipsw_member(zf, IPSW_SMALL["kernelcache"][0], WORK / "kernelcache.release.mac17j", report, cancel_evt, 15 << 20, 50 << 20)
+        kc_im4p = extract_ipsw_member(zf, IPSW_SMALL["kernelcache"][0], WORK / "kernelcache.release.mac17j", report, cancel_evt, 0, kc_total)
         if hashlib.sha256(kc_im4p.read_bytes()).hexdigest() != IPSW_SMALL["kernelcache"][1]:
             raise RuntimeError("Apple kernelcache SHA-256 mismatch!")
 
     report("assemble", 70)
     kernel_macho = prelink_kernel_on_tablet(pre["unprelinked"], kc_im4p, WORK / "kernel.macho", WORK)
 
+    report("assemble", 88)
     # Patch existing ADT to ensure maxvnodes=131072 + zero-cutout + SoC name
     adt_out = WORK / "kernel.macho.adt"
     subprocess.run([
@@ -562,7 +603,7 @@ def run_update(report, cancel_evt) -> None:
         entries = [e for e in read_addon(existing["kernel.macho.gpuaddon"]) if e[0] not in STRIPPED_LEGACY_PLISTS]
         write_addon(addon_out, entries)
 
-    report("boot", 90)
+    report("boot", 92)
     cmd = [
         sys.executable, "/opt/yudi/scripts/build_yudi_boot_image.py",
         "--bootshim", str(pre["bootshim"]),
@@ -582,6 +623,7 @@ def run_update(report, cancel_evt) -> None:
     if "scratch-data.img" in existing:
         cmd += ["--data-ramdisk", str(existing["scratch-data.img"])]
     subprocess.run(cmd, check=True)
+    report("boot", 97)
     write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)
     report("boot", 100)
 
@@ -627,7 +669,7 @@ def run_install(report, cancel_evt) -> None:
     dtb = extract_stock_dtb_from_vendor_boot(slot, WORK / "yudi-stock.dtb")
 
     report("download", 10, 0, 13_950_000_000, None, 900)
-    pre = fetch_github_prebuilts(WORK)
+    pre = fetch_github_prebuilts(WORK, need_userland=True, report=report, cancel_evt=cancel_evt)
     rf = HttpRangeFile(IPSW_URL)
     with zipfile.ZipFile(rf) as zf:
         small = {}

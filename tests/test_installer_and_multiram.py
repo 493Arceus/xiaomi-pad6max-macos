@@ -73,6 +73,66 @@ class InstallerAndMultiRamTests(unittest.TestCase):
         self.assertIn("stat.S_ISBLK", aea_src)
         self.assertIn("os.O_RDWR", aea_src)
         self.assertIn("build_data_seed_from_os_window", asm_src)
+        self.assertIn("LOCAL_PREBUILTS = Path(\"/opt/yudi/prebuilts\")", asm_src)
+        self.assertIn("GITHUB_MIRRORS", asm_src)
+        self.assertIn("$ROOT/opt/yudi/prebuilts", wf_src)
+        ui_src = (REPO / "installer/ui/ui.c").read_text(encoding="utf-8")
+        self.assertIn("%.1f / %.1f MiB%s", ui_src)
+
+    def test_fetch_github_prebuilts_uses_local_verified_bundle_without_network(self) -> None:
+        import hashlib
+        import subprocess
+        import tarfile
+
+        sys.path.insert(0, str(REPO / "installer/backend"))
+        import yudi_assemble as ya  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            local = root / "prebuilts"
+            work = root / "work"
+            src = root / "src"
+            local.mkdir()
+            work.mkdir()
+            src.mkdir()
+
+            # Build tiny fake kernel .tar.zst and boot .tar.gz
+            (src / "mach.development.bcm2837.unstripped.noctf").write_bytes(b"FAKEKRNL")
+            k_tar = root / "k.tar"
+            with tarfile.open(k_tar, "w") as tf:
+                tf.add(src / "mach.development.bcm2837.unstripped.noctf", arcname="mach.development.bcm2837.unstripped.noctf")
+            k_zst = local / "yudi-prebuilt-kernel-v1.0.1.tar.zst"
+            if subprocess.run(["which", "zstd"], capture_output=True).returncode != 0:
+                self.skipTest("zstd not installed on host")
+            subprocess.run(["zstd", "-q", "-f", str(k_tar), "-o", str(k_zst)], check=True)
+
+            (src / "BootShim.bin").write_bytes(b"SHIM")
+            (src / "SILICIUM_UEFI_yudi_darwinboot_multiram_16k.fd").write_bytes(b"UEFI")
+            b_tgz = local / "yudi-prebuilt-boot-v1.0.2.tar.gz"
+            with tarfile.open(b_tgz, "w:gz") as tf:
+                tf.add(src / "BootShim.bin", arcname="BootShim.bin")
+                tf.add(src / "SILICIUM_UEFI_yudi_darwinboot_multiram_16k.fd", arcname="SILICIUM_UEFI_yudi_darwinboot_multiram_16k.fd")
+
+            sums_text = (
+                f"{hashlib.sha256(k_zst.read_bytes()).hexdigest()}  {k_zst.name}\n"
+                f"{hashlib.sha256(b_tgz.read_bytes()).hexdigest()}  {b_tgz.name}\n"
+            )
+            (local / "PREBUILT-SHA256SUMS").write_text(sums_text, encoding="utf-8")
+
+            old_local = ya.LOCAL_PREBUILTS
+            old_dl = ya.download_url
+            try:
+                ya.LOCAL_PREBUILTS = local
+                def _fail_net(*args, **kwargs):
+                    raise AssertionError("network must not be called when verified local prebuilts exist")
+                ya.download_url = _fail_net
+                res = ya.fetch_github_prebuilts(work, need_userland=False)
+                self.assertEqual(res["unprelinked"].read_bytes(), b"FAKEKRNL")
+                self.assertEqual(res["uefi_fd"].read_bytes(), b"UEFI")
+                self.assertEqual(res["bootshim"].read_bytes(), b"SHIM")
+            finally:
+                ya.LOCAL_PREBUILTS = old_local
+                ya.download_url = old_dl
 
     def test_pcie_phy_patch_idempotent(self) -> None:
         sample = (
