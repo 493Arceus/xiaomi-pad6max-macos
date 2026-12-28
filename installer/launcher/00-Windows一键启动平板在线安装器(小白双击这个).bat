@@ -25,10 +25,15 @@ if not exist "%FB%" (
     exit /b 1
 )
 if not exist "%IMG%" (
-    echo [错误] 找不到安装器镜像: yudi-installer.img
-    echo 请从 GitHub Release 下载 yudi-installer.img 放到本脚本同级目录！
-    pause
-    exit /b 1
+    echo [自动下载] 当前目录未找到 yudi-installer.img，正在从 GitHub Release v1.0.2 自动下载（约 85 MB）...
+    curl.exe -fSL --retry 3 -o "%IMG%.tmp" "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-installer.img"
+    if errorlevel 1 (
+        del /f /q "%IMG%.tmp" 2>nul
+        echo [错误] 自动下载失败！请手动从 GitHub Release 下载 yudi-installer.img 放到本脚本同级目录！
+        pause
+        exit /b 1
+    )
+    move /y "%IMG%.tmp" "%IMG%" >nul
 )
 
 echo 请把小米平板 6 Max 14 关机后按住【音量减 + 电源键】约 8 秒进入橙色 FASTBOOT，

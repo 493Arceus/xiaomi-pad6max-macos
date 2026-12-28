@@ -24,9 +24,15 @@ if [ -z "$FB" ]; then
   exit 1
 fi
 if [ ! -f "$IMG" ]; then
-  echo "[错误] 当前目录缺少 yudi-installer.img！请从 GitHub Release 下载放到这里。"
-  read -r -p "按回车退出..." _
-  exit 1
+  echo "[自动下载] 当前目录未发现 yudi-installer.img，正在从 GitHub Release v1.0.2 自动下载（约 85 MB）..."
+  URL="https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-installer.img"
+  if ! curl -fSL --retry 3 -o "$IMG.tmp" "$URL"; then
+    rm -f "$IMG.tmp"
+    echo "[错误] 自动下载失败！请手动从 GitHub Release 下载 yudi-installer.img 放到本目录。"
+    read -r -p "按回车退出..." _
+    exit 1
+  fi
+  mv -f "$IMG.tmp" "$IMG"
 fi
 
 echo "请将小米平板 6 Max 14 关机后按住【音量减 + 电源键】约 8 秒进入 FASTBOOT 并插线..."

@@ -314,7 +314,7 @@ jobs:
           # Verified on Xiaomi Pad 6 Max 14 (yudi) Android 13 ABL: UEFI injects sm8475-xiaomi-yudi.dtb + initrd cleanly!
           mkdir -p /tmp/uefi-boot /tmp/fat-stage/EFI/UniXNU/Payloads
           curl -fSL -o /tmp/uefi-boot/prebuilt-boot.tar.gz \
-            https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.1/yudi-prebuilt-boot-v1.0.1.tar.gz
+            https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-prebuilt-boot-v1.0.2.tar.gz
           tar -xzf /tmp/uefi-boot/prebuilt-boot.tar.gz -C /tmp/uefi-boot
           cp /tmp/out/Image /tmp/fat-stage/EFI/UniXNU/Payloads/Image
           cp /tmp/out/initramfs.cpio.gz /tmp/fat-stage/EFI/UniXNU/Payloads/initramfs.cpio.gz
@@ -358,7 +358,10 @@ jobs:
           rd_path.write_bytes(bytes(hdr) + fat_bytes)
 
           shim = next(pathlib.Path("/tmp/uefi-boot").rglob("BootShim.bin")).read_bytes()
-          uefi_fd = next(pathlib.Path("/tmp/uefi-boot").rglob("SILICIUM_UEFI_yudi_darwinboot_10g_16k.fd")).read_bytes()
+          uefi_fd = (
+              next(pathlib.Path("/tmp/uefi-boot").rglob("SILICIUM_UEFI_yudi_darwinboot_multiram_16k.fd"), None)
+              or next(pathlib.Path("/tmp/uefi-boot").rglob("SILICIUM_UEFI_yudi_darwinboot_10g_16k.fd"))
+          ).read_bytes()
           dtb = pathlib.Path("/tmp/out/sm8475-xiaomi-yudi.dtb").read_bytes()
           k_path = pathlib.Path("/tmp/out/uefi-kernel")
           k_path.write_bytes(gzip.compress(shim + uefi_fd, mtime=0) + dtb)
