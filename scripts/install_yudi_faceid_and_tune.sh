@@ -116,69 +116,33 @@ fi
 
 # ----------------------------------------------------------------------------
 # 3. Disable 4K dynamic Aerial wallpaper -> crisp static wallpaper (0s black desktop)
+#    Uses pure native PlistBuddy/plutil (zero python3 / Xcode license dependency).
 # ----------------------------------------------------------------------------
 echo ""
 echo "=== [3/5] Switching Desktop from 4K Aerial video to crisp static wallpaper ==="
-STATIC_PIC=""
-for cand in \
-  "/System/Library/Desktop Pictures/Sequoia Sunrise.heic" \
-  "/System/Library/Desktop Pictures/Sequoia.heic" \
-  "/System/Library/Desktop Pictures/Sonoma.heic" \
-  "/System/Library/Desktop Pictures/Ventura Graphic.heic" \
-  "/System/Library/Desktop Pictures/Monterey Graphic.heic" \
-  "/System/Library/Desktop Pictures/Hello.heic" \
-  "/System/Library/Desktop Pictures/Solid Colors/Black.png"; do
-  if [ -f "$cand" ]; then
-    STATIC_PIC="$cand"
-    break
-  fi
-done
-if [ -z "$STATIC_PIC" ]; then
-  STATIC_PIC="$(find "/System/Library/Desktop Pictures" -maxdepth 2 -type f \( -name "*.heic" -o -name "*.jpg" -o -name "*.png" \) 2>/dev/null | head -n 1 || true)"
-fi
-
-if [ -n "$STATIC_PIC" ]; then
-  echo "Selected static wallpaper: $STATIC_PIC"
-  WP_PLIST="$CONSOLE_HOME/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
-  if [ -f "$WP_PLIST" ] && [ ! -f "${WP_PLIST}.aerial-backup" ]; then
-    cp -p "$WP_PLIST" "${WP_PLIST}.aerial-backup"
-  fi
-  run_as_user /usr/bin/osascript -e "tell application \"System Events\" to set picture of every desktop to POSIX file \"$STATIC_PIC\"" >/dev/null 2>&1 || true
-  # Also ensure Idle/Desktop wallpaper store does not stay pinned to com.apple.wallpaper.choice.aerials
-  /usr/bin/python3 - "$WP_PLIST" "$STATIC_PIC" <<'PY' || true
-import pathlib, plistlib, sys, urllib.parse
-plist_path = pathlib.Path(sys.argv[1])
-pic_path = sys.argv[2]
-if not plist_path.is_file():
-    sys.exit(0)
-data = plistlib.loads(plist_path.read_bytes())
-pic_url = "file://" + urllib.parse.quote(pic_path)
-cfg_blob = plistlib.dumps({"type": "imageFile", "url": {"relative": pic_url}}, fmt=plistlib.FMT_BINARY)
-changed = 0
-def patch_node(obj):
-    global changed
-    if isinstance(obj, dict):
-        if obj.get("Provider") == "com.apple.wallpaper.choice.aerials":
-            obj["Provider"] = "com.apple.wallpaper.choice.image"
-            obj["Configuration"] = cfg_blob
-            changed += 1
-        for v in obj.values():
-            patch_node(v)
-    elif isinstance(obj, list):
-        for item in obj:
-            patch_node(item)
-patch_node(data)
-if changed:
-    plist_path.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))
-    print(f"OK: Converted {changed} Aerial wallpaper provider slot(s) -> static imageFile.")
-else:
-    print("OK: Wallpaper store already uses static image provider.")
-PY
+WP_PLIST="$CONSOLE_HOME/Library/Application Support/com.apple.wallpaper/Store/Index.plist"
+if [ -f "$WP_PLIST" ]; then
+  [ -f "${WP_PLIST}.aerial-backup" ] || cp -p "$WP_PLIST" "${WP_PLIST}.aerial-backup"
+  CONVERTED=0
+  for sec in AllSpacesAndDisplays SystemDefault; do
+    PROV="$(/usr/libexec/PlistBuddy -c "Print :${sec}:Desktop:Content:Choices:0:Provider" "$WP_PLIST" 2>/dev/null || true)"
+    IDLE_PROV="$(/usr/libexec/PlistBuddy -c "Print :${sec}:Idle:Content:Choices:0:Provider" "$WP_PLIST" 2>/dev/null || true)"
+    if [ "$PROV" = "com.apple.wallpaper.choice.aerials" ] && [ "$IDLE_PROV" = "com.apple.wallpaper.choice.image" ]; then
+      /usr/libexec/PlistBuddy -c "Delete :${sec}:Desktop:Content" "$WP_PLIST"
+      /usr/libexec/PlistBuddy -c "Copy :${sec}:Idle:Content :${sec}:Desktop:Content" "$WP_PLIST"
+      CONVERTED=$((CONVERTED + 1))
+    fi
+  done
   chown "$CONSOLE_USER":staff "$WP_PLIST" 2>/dev/null || true
-  pkill -u "$CONSOLE_UID" -x WallpaperAgent 2>/dev/null || true
+  if [ "$CONVERTED" -gt 0 ]; then
+    echo "OK: Converted $CONVERTED Aerial wallpaper slot(s) -> static image (com.apple.wallpaper.choice.image)."
+  else
+    echo "OK: Wallpaper store already uses static image provider."
+  fi
   pkill -u "$CONSOLE_UID" -x WallpaperAerialsExtension 2>/dev/null || true
+  pkill -u "$CONSOLE_UID" -x WallpaperAgent 2>/dev/null || true
 else
-  echo "WARNING: No static image found under /System/Library/Desktop Pictures; please pick a static picture in 系统设置 -> 墙纸."
+  echo "INFO: Wallpaper Store Index.plist not found yet; set a static picture in 系统设置 -> 墙纸 if needed."
 fi
 
 # ----------------------------------------------------------------------------
