@@ -391,6 +391,9 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     #     scan arrives, suppressing premature scan_done(0) until the targeted scan completes.
     scan_vars_old = 'static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;'
     scan_vars_new = (
+        '#ifndef NW_WIFI_SCAN_FREQUENCIES_MAX\n'
+        '#define NW_WIFI_SCAN_FREQUENCIES_MAX 64\n'
+        '#endif\n'
         'static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;\n'
         'static uint32_t g_scan_freqs[NW_WIFI_SCAN_FREQUENCIES_MAX]; static size_t g_scan_nfreqs;\n'
         'static int g_scan_active_targeted;\n'
@@ -447,24 +450,25 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     assert scan_ch_old in sta, 'nw_sta.c missing do_scan channel loop anchor'
     sta = sta.replace(scan_ch_old, scan_ch_new, 1)
 
-    scan_done_old = (
-        'void nw_sta_scan_done(bool aborted) {\n'
-        '  g_scan_running = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;\n'
-        '  lx_log(6, "wifi: scan %u finished%s, %u networks", nw_wifi_stats.scans, aborted ? " (aborted)" : "", nw_wifi_stats.bss_seen);\n'
-        '  apply_country_from_scan();\n'
-        '  if (C.state == NW_STA_SCANNING) C.state = NW_STA_IDLE;\n'
-        '  if (nw_events.scan_done) nw_events.scan_done(aborted ? 0 : 1); }'
-    )
-    scan_done_new = (
-        'void nw_sta_scan_done(bool aborted) {\n'
-        '  g_scan_running = 0; g_scan_active_targeted = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;\n'
-        '  lx_log(6, "wifi: scan %u finished%s, %u networks", nw_wifi_stats.scans, aborted ? " (aborted)" : "", nw_wifi_stats.bss_seen);\n'
-        '  apply_country_from_scan();\n'
-        '  if (C.state == NW_STA_SCANNING) C.state = NW_STA_IDLE;\n'
-        '  if (!g_scan_pending && nw_events.scan_done) nw_events.scan_done(aborted ? 0 : 1); }'
-    )
-    assert scan_done_old in sta, 'nw_sta.c missing nw_sta_scan_done anchor'
-    sta = sta.replace(scan_done_old, scan_done_new, 1)
+    scan_done_hdr_old = '  g_scan_running = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;'
+    scan_done_hdr_new = '  g_scan_running = 0; g_scan_active_targeted = 0; nw_wifi_stats.scans++; nw_wifi_stats.stage = 6;'
+    assert scan_done_hdr_old in sta, 'nw_sta.c missing nw_sta_scan_done header anchor'
+    sta = sta.replace(scan_done_hdr_old, scan_done_hdr_new, 1)
+
+    if '  if (nw_events.scan_done) nw_events.scan_done(); }' in sta:
+        sta = sta.replace(
+            '  if (nw_events.scan_done) nw_events.scan_done(); }',
+            '  if (!g_scan_pending && nw_events.scan_done) nw_events.scan_done(); }',
+            1,
+        )
+    elif '  if (nw_events.scan_done) nw_events.scan_done(aborted ? 0 : 1); }' in sta:
+        sta = sta.replace(
+            '  if (nw_events.scan_done) nw_events.scan_done(aborted ? 0 : 1); }',
+            '  if (!g_scan_pending && nw_events.scan_done) nw_events.scan_done(aborted ? 0 : 1); }',
+            1,
+        )
+    else:
+        raise AssertionError('nw_sta.c missing nw_sta_scan_done callback anchor')
 
     scan_api_old = 'int nw_wifi_scan(const uint8_t *ssid, size_t len) { lock(); g_req.kind = REQ_SCAN; g_scan_directed = len != 0; g_scan_ssid_len = len > 32 ? 32 : len; if (ssid) memcpy(g_scan_ssid, ssid, g_scan_ssid_len); unlock(); return 0; }'
     scan_api_new = (
