@@ -390,8 +390,8 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
             aea_sz = stream_ipsw_member_to_dev(zf, member, ud, scratch_off, report, cancel_evt, base_done, grand_total)
             base_done += aea_sz
             report("assemble", 70)
-            subprocess.run(["losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
-            subprocess.run(["losetup", "-r", "-o", str(scratch_off), "--sizelimit", str(aea_sz), "/dev/loop1", str(ud)], check=True)
+            subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
+            subprocess.run(["/bin/losetup", "-r", "-o", str(scratch_off), "--sizelimit", str(aea_sz), "/dev/loop1", str(ud)], check=True)
             try:
                 import apple_aea
                 _, _, vals = apple_aea.metadata("/dev/loop1")
@@ -399,7 +399,7 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
                 key = apple_aea.archive_key(vals, pem)
                 dec_sz, dec_sha = apple_aea.decrypt("/dev/loop1", str(ud), key, offset=win_off)
             finally:
-                subprocess.run(["losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
+                subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
             if dec_sz != plain_sz or dec_sha != expected_sha:
                 raise RuntimeError(f"{name}: decrypted mismatch ({dec_sz} B, {dec_sha})")
         else:
@@ -409,7 +409,7 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
                 raise RuntimeError(f"{name}: size mismatch ({got_sz} != {plain_sz})")
 
         # Hash window directly off UFS via /dev/loop1 with native ARM64 C vroot_fast!
-        subprocess.run(["losetup", "-r", "-o", str(win_off), "--sizelimit", str(plain_sz), "/dev/loop1", str(ud)], check=True)
+        subprocess.run(["/bin/losetup", "-r", "-o", str(win_off), "--sizelimit", str(plain_sz), "/dev/loop1", str(ud)], check=True)
         try:
             vroot_tbl = work / f"{name}.vroot"
             hdr_bin = work / f"{name}.hdr"
@@ -428,7 +428,7 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
             manifest_entries.append((f"{name}.vroot", tbl_off, len(tbl_data), hashlib.sha256(tbl_data).digest()))
             vroot_tbl.unlink(missing_ok=True)
         finally:
-            subprocess.run(["losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
+            subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
 
     # Atomically write 4096-byte SHNGROOT v2 header at offset 0 LAST!
     total_img_bytes = 17603493888

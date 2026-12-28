@@ -40,6 +40,19 @@ class InstallerAndMultiRamTests(unittest.TestCase):
         first_line = (REPO / "installer/backend/yudi-net").read_text(encoding="utf-8").splitlines()[0]
         self.assertEqual(first_line, "#!/bin/python3")
 
+    def test_init_and_workflow_wifi_hw21_qrtr_and_losetup(self) -> None:
+        init_src = (REPO / "installer/backend/init").read_text(encoding="utf-8")
+        wf_src = (REPO / ".github/workflows/build-yudi-installer.yml").read_text(encoding="utf-8")
+        asm_src = (REPO / "installer/backend/yudi_assemble.py").read_text(encoding="utf-8")
+        self.assertIn("modprobe pci-pwrctrl-pwrseq", init_src)
+        self.assertIn("modprobe qrtr-mhi", init_src)
+        self.assertIn('"/bin/losetup"', init_src)
+        self.assertNotIn('os.system(f"losetup', init_src)
+        self.assertIn('"/bin/losetup"', asm_src)
+        self.assertNotIn('["losetup"', asm_src)
+        self.assertIn("WCN6855/hw2.1", wf_src)
+        self.assertIn("WCN6855/hw2.1", init_src)
+
     def test_pcie_phy_patch_idempotent(self) -> None:
         sample = (
             "static const struct qmp_phy_cfg sm8450_qmp_gen3x1_pciephy_cfg = {\n};\n"

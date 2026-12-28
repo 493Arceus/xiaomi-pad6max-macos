@@ -265,12 +265,23 @@ jobs:
           modprobe -d "$ROOT" -S "$KREL" --show-depends yudi_nt36532
           du -sh "$ROOT/lib/modules/$KREL"
 
-          # Standard redistributable linux-firmware WCN6855 Wi-Fi files (decompressed so ath11k loads unconditionally)
-          cp -a /lib/firmware/ath11k/WCN6855/hw2.0/* "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/" 2>/dev/null || true
-          for zf in "$ROOT"/lib/firmware/ath11k/WCN6855/hw2.0/*.zst; do
-            [ -f "$zf" ] && zstd -d --rm "$zf"
+          # Standard redistributable linux-firmware WCN6855 hw2.0/hw2.1 Wi-Fi + regulatory.db (decompressed)
+          for fw in amss.bin board-2.bin m3.bin regdb.bin; do
+            if [ -f "/lib/firmware/ath11k/WCN6855/hw2.0/${fw}.zst" ]; then
+              zstd -dc "/lib/firmware/ath11k/WCN6855/hw2.0/${fw}.zst" > "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/${fw}"
+            elif [ -f "/lib/firmware/ath11k/WCN6855/hw2.0/${fw}" ]; then
+              cp -L "/lib/firmware/ath11k/WCN6855/hw2.0/${fw}" "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/${fw}"
+            fi
           done
-          ls -lh "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/"
+          ln -sfn hw2.0 "$ROOT/lib/firmware/ath11k/WCN6855/hw2.1"
+          for rf in regulatory.db regulatory.db.p7s; do
+            if [ -f "/lib/firmware/${rf}.zst" ]; then
+              zstd -dc "/lib/firmware/${rf}.zst" > "$ROOT/lib/firmware/${rf}"
+            elif [ -f "/lib/firmware/${rf}" ]; then
+              cp -L "/lib/firmware/${rf}" "$ROOT/lib/firmware/${rf}"
+            fi
+          done
+          ls -lh "$ROOT/lib/firmware/ath11k/WCN6855/" "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/"
 
           # Installer scripts, UI font, UniXNU XnuPrelink, backend & assembly scripts
           cp installer/backend/init "$ROOT/init"

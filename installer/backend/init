@@ -16,6 +16,7 @@ mount -t tmpfs -o size=8G tmpfs /tmp
 mount -t tmpfs tmpfs /dev/shm
 mount -t devpts devpts /dev/pts 2>/dev/null || :
 mkdir -p /run/yudi /lib/firmware/qcom/sm8475/Xiaomi/yudi /lib/firmware/ath11k/WCN6855/hw2.0
+[ -e /lib/firmware/ath11k/WCN6855/hw2.1 ] || ln -sfn hw2.0 /lib/firmware/ath11k/WCN6855/hw2.1
 
 # Keep framebuffer console quiet once UI starts, mirror init log to /run/yudi/init.log
 exec >/run/yudi/init.log 2>&1
@@ -58,7 +59,7 @@ fi
 
 # 3. Extract NT36532 touch firmware + a730_zap.mbn from tablet's own super/vendor (zero proprietary blobs in installer.img!)
 python3 - <<'PY' || true
-import os, pathlib, struct
+import os, pathlib, struct, subprocess
 fw_dir = pathlib.Path("/lib/firmware/qcom/sm8475/Xiaomi/yudi")
 fw_dir.mkdir(parents=True, exist_ok=True)
 wanted = {
@@ -67,12 +68,12 @@ wanted = {
 }
 
 def mount_ro(dev: str, mp: str) -> bool:
-    for cmd in (
-        f"mount -t erofs -o ro {dev} {mp} 2>/dev/null",
-        f"mount -t ext4 -o ro {dev} {mp} 2>/dev/null",
-        f"mount -o ro {dev} {mp} 2>/dev/null",
+    for argv in (
+        ["mount", "-t", "erofs", "-o", "ro", dev, mp],
+        ["mount", "-t", "ext4", "-o", "ro", dev, mp],
+        ["mount", "-o", "ro", dev, mp],
     ):
-        if os.system(cmd) == 0:
+        if subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
             return True
     return False
 
@@ -136,24 +137,33 @@ if sup.is_block_device():
                     off_b, sz_b = target_sec * 512, num_sec * 512
                     loop_dev = f"/dev/loop{loop_idx}"
                     print(f"super LP {pname}: off={off_b} sz={sz_b} loop={loop_dev}")
-                    os.system(f"umount -l /mnt/vendor 2>/dev/null; losetup -d {loop_dev} 2>/dev/null")
-                    rc_l = os.system(f"losetup -r -o {off_b} --sizelimit {sz_b} {loop_dev} /dev/disk/by-partlabel/super")
+                    subprocess.run(["umount", "-l", "/mnt/vendor"], stderr=subprocess.DEVNULL)
+                    subprocess.run(["/bin/losetup", "-d", loop_dev], stderr=subprocess.DEVNULL)
+                    rc_l = subprocess.run([
+                        "/bin/losetup", "-r", "-o", str(off_b), "--sizelimit", str(sz_b),
+                        loop_dev, "/dev/disk/by-partlabel/super",
+                    ]).returncode
                     if rc_l == 0 and mount_ro(loop_dev, "/mnt/vendor"):
                         done = harvest(pathlib.Path("/mnt/vendor"))
-                        os.system(f"umount -l /mnt/vendor 2>/dev/null; losetup -d {loop_dev} 2>/dev/null")
+                        subprocess.run(["umount", "-l", "/mnt/vendor"], stderr=subprocess.DEVNULL)
+                        subprocess.run(["/bin/losetup", "-d", loop_dev], stderr=subprocess.DEVNULL)
                         if done:
                             raise SystemExit(0)
-                    os.system(f"losetup -d {loop_dev} 2>/dev/null")
+                    subprocess.run(["/bin/losetup", "-d", loop_dev], stderr=subprocess.DEVNULL)
 PY
 ls -lh /lib/firmware/qcom/sm8475/Xiaomi/yudi/ 2>/dev/null || true
 
-# 4. Load PCIe WCN6855 pwrctrl, Wi-Fi (ath11k_pci), and Touch (yudi_nt36532) kernel modules
-modprobe pci-pwrctl-pwrseq 2>&1 || modprobe pci-pwrctrl-pwrseq 2>&1 || true
+# 4. Load PCIe WCN6855 pwrctrl, QRTR-MHI (QMI transport), Touch (yudi_nt36532), and Wi-Fi (ath11k_pci)
+modprobe pci-pwrctrl-pwrseq 2>&1 || true
+modprobe qrtr-mhi 2>&1 || true
 modprobe yudi_nt36532 2>&1 || true
 sleep 1
 echo 1 > /sys/bus/pci/rescan 2>/dev/null || true
 modprobe ath11k_pci 2>&1 || true
-sleep 2
+for _w in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do
+    ls -d /sys/class/net/*/phy80211 >/dev/null 2>&1 && break
+    sleep 0.25
+done
 echo "Loaded modules:"
 lsmod
 echo "Network interfaces:"
