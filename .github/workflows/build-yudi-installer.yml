@@ -63,19 +63,43 @@ jobs:
           make ARCH=arm64 defconfig
           ./scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/installer/kernel/yudi_installer.config"
           make ARCH=arm64 olddefconfig
-          make ARCH=arm64 -j"$(nproc)" Image.gz qcom/sm8475-xiaomi-yudi.dtb modules
+          make ARCH=arm64 -j"$(nproc)" Image qcom/sm8475-xiaomi-yudi.dtb modules
+          # Hard CI gate: verify every critical SM8475 driver is built into Image!
+          python3 - <<'PY'
+          import pathlib
+          img = pathlib.Path("arch/arm64/boot/Image").read_bytes()
+          required = [
+              b"qcom,sm8475-tlmm",
+              b"qcom,sm8475-gcc",
+              b"qcom,sm8475-qmp-ufs-phy",
+              b"qcom,ufshc",
+              b"qcom,geni-spi",
+              b"qcom,geni-i2c",
+              b"qcom,pcie-sm8450-pcie0",
+              b"qcom,wcn6855-pmu",
+              b"nxp,eusb2-repeater",
+              b"qcom,dwc3",
+              b"qcom,pmk8350-pon",
+              b"acm",
+              b"EFI stub:",
+              b"efifb",
+          ]
+          missing = [r.decode() for r in required if r not in img]
+          assert not missing, f"CRITICAL SM8475 drivers missing from Image: {missing}"
+          print(f"Kernel binary gate PASS: all {len(required)} required SM8475 drivers verified in Image ({len(img)} B)")
+          PY
           mkdir -p /tmp/out/kernel-cache/modules
           make ARCH=arm64 INSTALL_MOD_PATH=/tmp/out/kernel-cache/modules INSTALL_MOD_STRIP=1 modules_install
-          cp arch/arm64/boot/Image.gz /tmp/out/kernel-cache/Image.gz
+          cp arch/arm64/boot/Image /tmp/out/kernel-cache/Image
           cp arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dtb /tmp/out/kernel-cache/sm8475-xiaomi-yudi.dtb
 
       - name: Stage kernel outputs from build or cache
         run: |
           mkdir -p /tmp/out
-          cp -a /tmp/out/kernel-cache/Image.gz /tmp/out/Image.gz
+          cp -a /tmp/out/kernel-cache/Image /tmp/out/Image
           cp -a /tmp/out/kernel-cache/sm8475-xiaomi-yudi.dtb /tmp/out/sm8475-xiaomi-yudi.dtb
           cp -a /tmp/out/kernel-cache/modules /tmp/out/modules
-          ls -lh /tmp/out/Image.gz /tmp/out/sm8475-xiaomi-yudi.dtb
+          ls -lh /tmp/out/Image /tmp/out/sm8475-xiaomi-yudi.dtb
           find /tmp/out/modules -name "ath11k*.ko*" -o -name "yudi_nt36532.ko*"
 
       - name: Compile native ARM64 LVGL 9.6.1 yudi-installer-ui & run headless 2880x1800 smoke test
@@ -259,30 +283,69 @@ jobs:
           (cd "$ROOT" && find . | sort | cpio -o -H newc --quiet | gzip -9 > /tmp/out/initramfs.cpio.gz)
           ls -lh /tmp/out/initramfs.cpio.gz
 
-          # Pack Android Boot Image v2 (matches Qualcomm SM8475 ABL LocateDeviceTree qcom,msm-id=0x213!)
+          # Pack UEFI Boot v4 yudi-installer.img (BootShim + SILICIUM_UEFI + PONGFAT1 UniXNU type="linux")
+          # Verified on Xiaomi Pad 6 Max 14 (yudi) Android 13 ABL: UEFI injects sm8475-xiaomi-yudi.dtb + initrd cleanly!
+          mkdir -p /tmp/uefi-boot /tmp/fat-stage/EFI/UniXNU/Payloads
+          curl -fSL -o /tmp/uefi-boot/prebuilt-boot.tar.gz \
+            https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.1/yudi-prebuilt-boot-v1.0.1.tar.gz
+          tar -xzf /tmp/uefi-boot/prebuilt-boot.tar.gz -C /tmp/uefi-boot
+          cp /tmp/out/Image /tmp/fat-stage/EFI/UniXNU/Payloads/Image
+          cp /tmp/out/initramfs.cpio.gz /tmp/fat-stage/EFI/UniXNU/Payloads/initramfs.cpio.gz
+          cp /tmp/out/sm8475-xiaomi-yudi.dtb /tmp/fat-stage/EFI/UniXNU/Payloads/sm8475-xiaomi-yudi.dtb
+          cat > /tmp/fat-stage/EFI/UniXNU/unixnu.toml <<'TOML'
+          version = 1
+          [boot]
+          timeout = 0
+          default = "installer"
+          [kits]
+          autoload = false
+          [[entry]]
+          id = "installer"
+          title = "Xiaomi Pad 6 Max 14 macOS Installer (Linux 6.13)"
+          type = "linux"
+          path = "Payloads/Image"
+          dtb = "Payloads/sm8475-xiaomi-yudi.dtb"
+          initrd = "Payloads/initramfs.cpio.gz"
+          args = "rdinit=/init console=tty0 panic=30 cpuidle.off=1 clk_ignore_unused pd_ignore_unused deferred_probe_timeout=-1"
+          TOML
           python3 - <<'PY'
-          import hashlib, pathlib, struct
-          PAGE = 4096
-          kernel = pathlib.Path("/tmp/out/Image.gz").read_bytes()
-          ramdisk = pathlib.Path("/tmp/out/initramfs.cpio.gz").read_bytes()
+          import gzip, hashlib, os, pathlib, struct, subprocess, sys, zlib
+          stage = pathlib.Path("/tmp/fat-stage")
+          total_content = sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())
+          size_mib = max(84, ((total_content // (1024 * 1024)) + 16 + 7) // 8 * 8)
+          fat_path = pathlib.Path("/tmp/out/installer-payload.fat")
+          if fat_path.exists():
+              fat_path.unlink()
+          env = dict(os.environ, MTOOLS_SKIP_CHECK="1", TZ="UTC")
+          subprocess.run(
+              ["mformat", "-C", "-F", "-T", str(size_mib * 2048), "-v", "YUDIINST", "-N", "59554449", "-i", str(fat_path), "::"],
+              env=env, check=True, stdout=subprocess.DEVNULL,
+          )
+          for entry in sorted(stage.iterdir()):
+              subprocess.run(["mcopy", "-i", str(fat_path), "-s", "-Q", "-m", str(entry), "::/"], env=env, check=True)
+          fat_bytes = fat_path.read_bytes()
+          assert fat_bytes[510] == 0x55 and fat_bytes[511] == 0xAA, "Bad FAT32 signature"
+          hdr = bytearray(4096)
+          struct.pack_into("<8sIIQI", hdr, 0, b"PONGFAT1", 1, 4096, len(fat_bytes), zlib.crc32(fat_bytes) & 0xFFFFFFFF)
+          rd_path = pathlib.Path("/tmp/out/ramdisk.pongfat1")
+          rd_path.write_bytes(bytes(hdr) + fat_bytes)
+
+          shim = next(pathlib.Path("/tmp/uefi-boot").rglob("BootShim.bin")).read_bytes()
+          uefi_fd = next(pathlib.Path("/tmp/uefi-boot").rglob("SILICIUM_UEFI_yudi_darwinboot_10g_16k.fd")).read_bytes()
           dtb = pathlib.Path("/tmp/out/sm8475-xiaomi-yudi.dtb").read_bytes()
-          cmdline = b"rdinit=/init console=tty0 earlycon panic=10 cpuidle.off=1 clk_ignore_unused pd_ignore_unused deferred_probe_timeout=-1"
-          ka, ra, tags, da = 0x00008000, 0x01000000, 0x00000100, 0x01f00000
-          hdr = bytearray(PAGE)
-          struct.pack_into("<8s10I", hdr, 0, b"ANDROID!", len(kernel), ka, len(ramdisk), ra, 0, 0, tags, PAGE, 2, 0)
-          hdr[64 : 64 + len(cmdline)] = cmdline
-          digest = hashlib.sha1()
-          for part in (kernel, ramdisk, b"", b"", dtb):
-              digest.update(part)
-              digest.update(struct.pack("<I", len(part)))
-          hdr[576:596] = digest.digest()
-          struct.pack_into("<IIQ", hdr, 1644, 1660, len(dtb), da)
-          out = bytearray(hdr)
-          for part in (kernel, ramdisk, dtb):
-              out += part + bytes((-len(part)) % PAGE)
+          k_path = pathlib.Path("/tmp/out/uefi-kernel")
+          k_path.write_bytes(gzip.compress(shim + uefi_fd, mtime=0) + dtb)
+
           dst = pathlib.Path("/tmp/out/yudi-installer.img")
-          dst.write_bytes(bytes(out))
-          print(f"PACKED {dst}: {len(out)} bytes ({len(out)/1048576:.2f} MiB), sha256={hashlib.sha256(out).hexdigest()}")
+          subprocess.run([
+              sys.executable, "installer/backend/mkbootimg_v4.py",
+              "--header_version", "4",
+              "--kernel", str(k_path),
+              "--ramdisk", str(rd_path),
+              "-o", str(dst),
+          ], check=True)
+          out = dst.read_bytes()
+          print(f"PACKED {dst}: {len(out)} bytes ({len(out)/1048576:.2f} MiB, FAT={size_mib} MiB), sha256={hashlib.sha256(out).hexdigest()}")
           assert len(out) <= 192 * 1024 * 1024, "yudi-installer.img > 192 MiB!"
           PY
 

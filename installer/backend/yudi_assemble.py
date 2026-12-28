@@ -31,7 +31,8 @@ sys.path.insert(0, "/opt/yudi")
 sys.path.insert(0, "/opt/yudi/scripts")
 from build_yudi_v15_addon import STRIPPED_LEGACY_PLISTS, build_hidpi_override_xml, read_addon, write_addon  # noqa: E402
 
-RELEASE_BASE = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.1"
+RELEASE_BASE = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2"
+RELEASE_FALLBACK = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.1"
 IPSW_URL = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
 WORK = Path("/tmp/yudi-work")
 PART_DIR = Path("/dev/disk/by-partlabel")
@@ -253,15 +254,33 @@ def download_url(url: str, dest: Path, expected_sha: str | None = None) -> Path:
 
 
 def fetch_github_prebuilts(work: Path) -> dict[str, Path]:
-    sums_path = download_url(f"{RELEASE_BASE}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS")
+    base = RELEASE_BASE
+    try:
+        sums_path = download_url(f"{base}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS")
+    except Exception:
+        base = RELEASE_FALLBACK
+        sums_path = download_url(f"{base}/PREBUILT-SHA256SUMS", work / "PREBUILT-SHA256SUMS")
     sums = {}
     for line in sums_path.read_text().splitlines():
         parts = line.strip().split()
         if len(parts) == 2:
             sums[parts[1]] = parts[0]
+
+    def pick_name(prefix: str, ext: str) -> str:
+        for k in sorted(sums.keys(), reverse=True):
+            if k.startswith(prefix) and k.endswith(ext):
+                return k
+        return f"{prefix}-v1.0.1{ext}"
+
+    k_name = pick_name("yudi-prebuilt-kernel", ".tar.zst")
+    b_name = pick_name("yudi-prebuilt-boot", ".tar.gz")
+    u_name = pick_name("yudi-prebuilt-userland", ".tar.gz")
     out = {}
-    for name in ("yudi-prebuilt-kernel-v1.0.1.tar.zst", "yudi-prebuilt-boot-v1.0.1.tar.gz", "yudi-prebuilt-userland-v1.0.1.tar.gz"):
-        out[name] = download_url(f"{RELEASE_BASE}/{name}", work / name, expected_sha=sums.get(name))
+    for name in (k_name, b_name, u_name):
+        try:
+            out[name] = download_url(f"{base}/{name}", work / name, expected_sha=sums.get(name))
+        except Exception:
+            out[name] = download_url(f"{RELEASE_FALLBACK}/{name}", work / name, expected_sha=sums.get(name))
 
     # Unpack prebuilt kernel, boot, and userland
     k_dir = work / "prebuilt-kernel"
@@ -269,10 +288,10 @@ def fetch_github_prebuilts(work: Path) -> dict[str, Path]:
     u_dir = work / "prebuilt-userland"
     for d in (k_dir, b_dir, u_dir):
         d.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["sh", "-c", f"zstd -dc '{out['yudi-prebuilt-kernel-v1.0.1.tar.zst']}' | tar -xf - -C '{k_dir}'"], check=True)
-    with tarfile.open(out["yudi-prebuilt-boot-v1.0.1.tar.gz"], "r:gz") as tf:
+    subprocess.run(["sh", "-c", f"zstd -dc '{out[k_name]}' | tar -xf - -C '{k_dir}'"], check=True)
+    with tarfile.open(out[b_name], "r:gz") as tf:
         tf.extractall(b_dir)
-    with tarfile.open(out["yudi-prebuilt-userland-v1.0.1.tar.gz"], "r:gz") as tf:
+    with tarfile.open(out[u_name], "r:gz") as tf:
         tf.extractall(u_dir)
     return {
         "unprelinked": next(k_dir.rglob("mach.development.bcm2837.unstripped.noctf")),

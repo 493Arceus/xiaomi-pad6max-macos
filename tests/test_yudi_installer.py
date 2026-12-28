@@ -86,6 +86,17 @@ class TestYudiOnTabletInstaller(unittest.TestCase):
         self.assertIn("yudi-installer-ui", wf)
         self.assertIn("vroot_fast", wf)
         self.assertIn("UniXNU", wf)
+        self.assertIn("qcom,sm8475-tlmm", wf)
+        self.assertIn("PONGFAT1", wf)
+        kcfg = (INSTALLER / "kernel/yudi_installer.config").read_text(encoding="utf-8")
+        for sym in (
+            "CONFIG_PINCTRL_SM8475=y",
+            "CONFIG_PHY_QCOM_I2C_EUSB2_REPEATER=y",
+            "CONFIG_PCI_PWRCTL_PWRSEQ=y",
+            "CONFIG_USB_F_ACM=y",
+            "CONFIG_FB_EFI=y",
+        ):
+            self.assertIn(sym, kcfg)
         for py in ("apple_aea.py", "yudi_setup.py", "yudi_assemble.py", "mkbootimg_v4.py", "yudi-net"):
             subprocess.run([sys.executable, "-m", "py_compile", str(INSTALLER / "backend" / py)], check=True)
 
