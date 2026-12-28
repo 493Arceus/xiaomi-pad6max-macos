@@ -10,6 +10,12 @@
 
 #include "ui.h"
 
+#define W 3392
+#define PHYS_W 2880
+#define H 2400
+#define PHYS_H 1800
+#define M 200
+
 static inline int32_t _sx(int32_t v) {
     if (v == LV_SIZE_CONTENT || v >= LV_COORD_MAX / 2 || v <= -LV_COORD_MAX / 2) return v;
     return (v * PHYS_W) / W;
@@ -26,13 +32,6 @@ static inline void _set_height(lv_obj_t *o, int32_t h) { lv_obj_set_height(o, _s
 #define lv_obj_set_size _set_size
 #define lv_obj_set_width _set_width
 #define lv_obj_set_height _set_height
-
-
-#define W 3392
-#define PHYS_W 2880
-#define H 2400
-#define PHYS_H 1800
-#define M 200
 
 #define C_BG 0x0A0B0E
 #define C_IDLE 0x14161B

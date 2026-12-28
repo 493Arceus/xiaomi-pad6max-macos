@@ -29,7 +29,15 @@ jobs:
             busybox-static dosfstools mtools wpasupplicant openssl \
             util-linux udev liblzfse1 linux-firmware curl unzip xz-utils
 
+      - name: Restore cached ARM64 yudi installer kernel (if installer/kernel unchanged)
+        id: kernel-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/out/kernel-cache
+          key: yudi-installer-kernel-arm64-${{ hashFiles('installer/kernel/**') }}
+
       - name: Shallow-clone sm8450-mainline/linux (next-new) & patch yudi DTS + NT36532 driver
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 -b next-new https://github.com/sm8450-mainline/linux.git /tmp/linux
           cp installer/kernel/sm8475-xiaomi-yudi.dts /tmp/linux/arch/arm64/boot/dts/qcom/
@@ -49,16 +57,24 @@ jobs:
             echo 'obj-$(CONFIG_TOUCHSCREEN_YUDI_NT36532) += yudi_nt36532.o' >> /tmp/linux/drivers/input/touchscreen/Makefile
 
       - name: Compile ARM64 Linux kernel, sm8475-xiaomi-yudi.dtb, ath11k_pci & yudi_nt36532 modules
+        if: steps.kernel-cache.outputs.cache-hit != 'true'
         run: |
           cd /tmp/linux
           make ARCH=arm64 defconfig
           ./scripts/kconfig/merge_config.sh -m .config "$GITHUB_WORKSPACE/installer/kernel/yudi_installer.config"
           make ARCH=arm64 olddefconfig
           make ARCH=arm64 -j"$(nproc)" Image.gz qcom/sm8475-xiaomi-yudi.dtb modules
-          mkdir -p /tmp/out/modules
-          make ARCH=arm64 INSTALL_MOD_PATH=/tmp/out/modules INSTALL_MOD_STRIP=1 modules_install
-          cp arch/arm64/boot/Image.gz /tmp/out/Image.gz
-          cp arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dtb /tmp/out/sm8475-xiaomi-yudi.dtb
+          mkdir -p /tmp/out/kernel-cache/modules
+          make ARCH=arm64 INSTALL_MOD_PATH=/tmp/out/kernel-cache/modules INSTALL_MOD_STRIP=1 modules_install
+          cp arch/arm64/boot/Image.gz /tmp/out/kernel-cache/Image.gz
+          cp arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dtb /tmp/out/kernel-cache/sm8475-xiaomi-yudi.dtb
+
+      - name: Stage kernel outputs from build or cache
+        run: |
+          mkdir -p /tmp/out
+          cp -a /tmp/out/kernel-cache/Image.gz /tmp/out/Image.gz
+          cp -a /tmp/out/kernel-cache/sm8475-xiaomi-yudi.dtb /tmp/out/sm8475-xiaomi-yudi.dtb
+          cp -a /tmp/out/kernel-cache/modules /tmp/out/modules
           ls -lh /tmp/out/Image.gz /tmp/out/sm8475-xiaomi-yudi.dtb
           find /tmp/out/modules -name "ath11k*.ko*" -o -name "yudi_nt36532.ko*"
 
@@ -181,8 +197,12 @@ jobs:
           find "$ROOT/lib/modules/$KREL/kernel/drivers/net/wireless" -mindepth 1 -maxdepth 1 ! -name ath -exec rm -rf {} +
           depmod -b "$ROOT" "$KREL"
 
-          # Standard redistributable linux-firmware WCN6855 Wi-Fi files
+          # Standard redistributable linux-firmware WCN6855 Wi-Fi files (decompressed so ath11k loads unconditionally)
           cp -a /lib/firmware/ath11k/WCN6855/hw2.0/* "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/" 2>/dev/null || true
+          for zf in "$ROOT"/lib/firmware/ath11k/WCN6855/hw2.0/*.zst; do
+            [ -f "$zf" ] && zstd -d --rm "$zf"
+          done
+          ls -lh "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/"
 
           # Installer scripts, UI font, UniXNU XnuPrelink, backend & assembly scripts
           cp installer/backend/init "$ROOT/init"

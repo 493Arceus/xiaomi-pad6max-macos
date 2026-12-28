@@ -1,0 +1,79 @@
+@echo off
+chcp 65001 >nul
+setlocal EnableExtensions EnableDelayedExpansion
+title 小米平板 6 Max 14 — 一键启动平板端在线安装器 (零编译小白版)
+
+set "ROOT=%~dp0"
+set "FB=%ROOT%bin\windows\fastboot.exe"
+set "ADB=%ROOT%bin\windows\adb.exe"
+set "IMG=%ROOT%yudi-installer.img"
+
+cls
+echo ====================================================================
+echo   小米平板 6 Max 14 (yudi) — 平板端在线安装器一键启动 (零编译)
+echo ====================================================================
+echo   * 对标一加平板 2 Pro 体验：电脑只负责 5 秒送入安装器到平板内存
+echo   * 绝不改写原厂分区，后续全部在平板 2880x1800 触控屏上点选完成
+echo   * 平板自己连 Wi-Fi 从 Apple 官方服务器拉取原版系统并就地安装
+echo ====================================================================
+echo.
+
+if not exist "%FB%" (
+    echo [错误] 缺少内置 fastboot 工具: bin\windows\fastboot.exe
+    echo 请确保已经【完整解压】压缩包，不要在压缩软件里直接双击运行！
+    pause
+    exit /b 1
+)
+if not exist "%IMG%" (
+    echo [错误] 找不到安装器镜像: yudi-installer.img
+    echo 请从 GitHub Release 下载 yudi-installer.img 放到本脚本同级目录！
+    pause
+    exit /b 1
+)
+
+echo 请把小米平板 6 Max 14 关机后按住【音量减 + 电源键】约 8 秒进入橙色 FASTBOOT，
+echo 然后用支持数据传输的 USB-C 数据线直连电脑 USB 口...
+echo.
+:WAIT_DEV
+"%FB%" devices 2>nul | findstr /i "fastboot" >nul
+if errorlevel 1 (
+    if exist "%ADB%" (
+        "%ADB%" devices 2>nul | findstr /r /c:"	device$" >nul
+        if not errorlevel 1 (
+            echo [自动切换] 检测到已开启 USB 调试的平板，正在自动重启进入 Fastboot...
+            "%ADB%" reboot bootloader >nul 2>&1
+        )
+    )
+    timeout /t 2 /nobreak >nul
+    goto WAIT_DEV
+)
+
+echo [已连接] 正在执行防变砖机型与 BL 解锁状态校验...
+"%FB%" getvar product 2>&1 | findstr /r /i /c:"product: *yudi" >nul
+if errorlevel 1 (
+    echo [安全拦截] 机型不是小米平板 6 Max 14 (yudi)，已自动中止！
+    pause
+    exit /b 1
+)
+"%FB%" getvar unlocked 2>&1 | findstr /r /i /c:"unlocked: *yes" >nul
+if errorlevel 1 (
+    echo [安全拦截] 平板尚未解锁 Bootloader (BL锁)，请先解锁 BL！
+    pause
+    exit /b 1
+)
+echo [校验通过] yudi + BL 已解锁！正在发送 yudi-installer.img 到平板内存（约 5 秒）...
+echo.
+"%FB%" boot "%IMG%"
+if errorlevel 1 (
+    echo [失败] 引导失败，请换主板后置 USB 口或重新进入 Fastboot 后重试。
+    pause
+    exit /b 1
+)
+
+echo.
+echo ====================================================================
+echo   ✅ 启动成功！请看平板屏幕（约 8~15 秒出现中文触控安装界面）
+echo   接下来在平板上：连接 Wi-Fi -> 点击开始 -> 等待自动下载安装即可！
+echo ====================================================================
+pause
+exit /b 0
