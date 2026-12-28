@@ -1,6 +1,9 @@
 """Board-level (yudi) Nanosic 803 magnetic keyboard & trackpad patches."""
 
 KBP_REPLS = [
+    ('#include <IOKit/IOService.h>',
+     '#include <IOKit/IOService.h>\n'
+     '#include <IOKit/IOPlatformExpert.h>'),
     ('extern "C" const uint8_t native_keyboard_firmware[];\nextern "C" const uint32_t native_keyboard_firmware_size;',
      'extern "C" { volatile uint8_t native_keyboard_last_frame[16]; volatile uint32_t native_keyboard_diag[12]; volatile uint8_t native_keyboard_tp_multi[36]; extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import)); }\n'
      'static unsigned gKbdUseHall = 0;\n'

@@ -24,6 +24,7 @@ SHENG_BATTERY_YUDI_REPLS = [
     (
         '#include <IOKit/pwr_mgt/IOPMPowerSource.h>\n',
         '#include <IOKit/pwr_mgt/IOPMPowerSource.h>\n'
+        '#include <libkern/c++/OSString.h>\n'
         '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
         '#include <IOKit/pwr_mgt/RootDomain.h>\n'
         '#endif\n',
