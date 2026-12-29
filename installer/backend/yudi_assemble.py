@@ -480,6 +480,7 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
                 raise RuntimeError(f"{name}: size mismatch ({got_sz} != {plain_sz})")
 
         # Hash window directly off UFS via /dev/loop1 with native ARM64 C vroot_fast!
+        subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
         subprocess.run(["/bin/losetup", "-r", "-o", str(win_off), "--sizelimit", str(plain_sz), "/dev/loop1", str(ud)], check=True)
         try:
             vroot_tbl = work / f"{name}.vroot"
@@ -665,6 +666,7 @@ def run_install(report, cancel_evt) -> None:
     """Full clean on-tablet install: fetches Apple 26C5035r + GitHub v1.0.1, writes SHNGROOT v2 + boot_<slot>."""
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(WORK / "boot-out", ignore_errors=True)
     report("check", 5)
     dtb = extract_stock_dtb_from_vendor_boot(slot, WORK / "yudi-stock.dtb")
 
@@ -725,7 +727,7 @@ def run_install(report, cancel_evt) -> None:
         cdh = extract_macho_cdhash(body)
         if cdh:
             owner_cdhashes.append(cdh)
-        if rstr.startswith("GPUBundles/") or rstr.startswith("Library/") or rstr.startswith("bootshim/") or rstr.startswith("lib/") or rstr == "bin/yudi-npu-cli" or rstr == "bin/unixnu-absentd":
+        if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "lib/", "sbin/")) or rstr in ("bin/yudi-npu-cli", "bin/unixnu-absentd"):
             if rstr not in STRIPPED_LEGACY_PLISTS:
                 addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
                 seen_names.add(rstr)

@@ -1,10 +1,16 @@
+#include <fcntl.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#endif
 
 typedef struct {
     const uint8_t *hashes;
@@ -49,6 +55,18 @@ int main(int argc, char **argv) {
         struct stat st;
         if (stat(img_path, &st) != 0) { perror("stat"); return 4; }
         uint64_t img_bytes = (uint64_t)st.st_size;
+#ifdef BLKGETSIZE64
+        if (S_ISBLK(st.st_mode)) {
+            int bfd = open(img_path, O_RDONLY);
+            if (bfd < 0 || ioctl(bfd, BLKGETSIZE64, &img_bytes) != 0) {
+                perror("BLKGETSIZE64");
+                if (bfd >= 0) close(bfd);
+                return 4;
+            }
+            close(bfd);
+        }
+#endif
+        if (img_bytes == 0) { fprintf(stderr, "empty input image: %s\n", img_path); return 4; }
         uint64_t blocks = (img_bytes + 4095) / 4096;
 
         uint8_t anchor[395];

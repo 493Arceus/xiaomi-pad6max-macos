@@ -160,11 +160,34 @@ jobs:
 
       - name: Compile native ARM64 vroot_fast, mkapfs & reboot-bootloader
         run: |
-          clang -O3 -std=c11 -Wall -Wextra -Iinstaller/vroot \
+          clang -O3 -std=c11 -Wall -Wextra -Werror -Iinstaller/vroot \
             installer/vroot/vroot_fast_window.c \
             installer/vroot/verified_root.c \
             installer/vroot/openssl_provider.c \
             -lcrypto -o /tmp/out/vroot_fast
+          # Hard CI gate: verify vroot_fast hashes a real Linux /dev/loop* block device with --sizelimit (BLKGETSIZE64)
+          python3 - <<'PY'
+          import os, subprocess, tempfile
+          with tempfile.TemporaryDirectory() as td:
+              img = os.path.join(td, "disk.img")
+              key = os.path.join(td, "key.bin")
+              open(img, "wb").write(os.urandom(6 * 1024 * 1024))
+              open(key, "wb").write(bytes(395))
+              loop = subprocess.check_output(
+                  ["sudo", "losetup", "--find", "--show", "-r", "-o", "1048576", "--sizelimit", "4194304", img],
+                  text=True,
+              ).strip()
+              try:
+                  out = subprocess.check_output(
+                      ["sudo", "/tmp/out/vroot_fast", "hash", loop, key, "84581E99-85BE-4957-AC53-2947E887B3E4", "1",
+                       os.path.join(td, "out.vroot"), os.path.join(td, "out.hdr")],
+                      text=True,
+                  )
+                  assert "HASH_OK bytes=4194304 blocks=1024" in out, f"Unexpected vroot_fast output: {out}"
+                  print("vroot_fast block-device gate PASS:", out.strip())
+              finally:
+                  subprocess.run(["sudo", "losetup", "-d", loop], check=False)
+          PY
           clang -nostdlib -static -fuse-ld=lld -Wl,-s \
             installer/backend/reboot-bootloader.S -o /tmp/out/reboot-bootloader
           git clone https://github.com/linux-apfs/apfsprogs.git /tmp/apfsprogs
@@ -322,8 +345,8 @@ jobs:
           cp installer/backend/yudi-net "$ROOT/bin/yudi-net"
           cp installer/backend/udhcpc.script "$ROOT/etc/udhcpc.script"
           chmod 0755 "$ROOT/init" "$ROOT/bin/yudi-net" "$ROOT/etc/udhcpc.script"
-          cp installer/backend/apple_aea.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py installer/backend/mkbootimg_v4.py installer/backend/packed_ramdisk.py installer/backend/yudi_data_seed.py "$ROOT/opt/yudi/"
-          chmod 0755 "$ROOT/opt/yudi/mkbootimg_v4.py"
+          cp installer/backend/apple_aea.py installer/backend/boot_slot.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py installer/backend/mkbootimg_v4.py installer/backend/packed_ramdisk.py installer/backend/yudi_data_seed.py "$ROOT/opt/yudi/"
+          chmod 0755 "$ROOT/opt/yudi/mkbootimg_v4.py" "$ROOT/opt/yudi/boot_slot.py"
           cp /tmp/out/NotoSansCJKsc-Regular.otf "$ROOT/opt/yudi/"
           cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/patch_yudi_adt.py scripts/merge_addon_trustcache.py scripts/local_prelink_yudi.py "$ROOT/opt/yudi/scripts/"
 
