@@ -694,6 +694,19 @@ BOOT_RESET_16K_REPLS: list[tuple[str, str]] = [
 
 BOOT_LOG_BOOTLOADER_MARK_REPLS: list[tuple[str, str]] = [
     (
+        "static char boot_log_reset_probe_text[240], boot_log_reset_result[120], boot_log_reset_mark[64], boot_log_reset_watchdog[120];",
+        "static char boot_log_reset_probe_text[240], boot_log_reset_result[120], boot_log_reset_mark[64];\n"
+        "char boot_log_reset_watchdog[120];",
+    ),
+    (
+        "  if (boot_log_reset_probe_text[0]) {\n"
+        "    at = put(out, at, cap, \"[reset]\", 8);\n"
+        "    at = put(out, at, cap, boot_log_reset_probe_text, sizeof boot_log_reset_probe_text);",
+        "  if (boot_log_reset_probe_text[0] || boot_log_reset_watchdog[0]) {\n"
+        "    at = put(out, at, cap, \"[reset]\", 8);\n"
+        "    if (boot_log_reset_probe_text[0]) at = put(out, at, cap, boot_log_reset_probe_text, sizeof boot_log_reset_probe_text);",
+    ),
+    (
         "  if ((autoreset || inherited) && &boot_reset_probe &&\n"
         "      boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text) == 0) {\n"
         "    if (&boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);\n"
@@ -951,7 +964,7 @@ extern volatile int32_t yudi_charge_bypass_cfg __attribute__((weak_import));
 extern void sheng_battery_set_charge_control(int limit_pct, int bypass) __attribute__((weak_import));
 extern int boot_reset_mark_bootloader(char *text, size_t cap) __attribute__((weak_import));
 extern volatile int32_t boot_reset_wdt_stats[4] __attribute__((weak_import));
-extern char boot_log_reset_watchdog[96] __attribute__((weak_import));
+extern char boot_log_reset_watchdog[120] __attribute__((weak_import));
 extern size_t yudi_turnip_describe(char *out, size_t cap) __attribute__((weak_import));
 extern _Bool yudi_turnip_active(void) __attribute__((weak_import));
 extern uint32_t yudi_turnip_submit_count(void) __attribute__((weak_import));
