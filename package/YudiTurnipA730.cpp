@@ -23,16 +23,14 @@ static inline bool yudiPm4Type7(uint32_t opcode, uint32_t count, uint32_t *hdr) 
 #include "GpuSpace.h"
 #include "GpuUserClient.h"
 #include "AdrenoPM4.h"
-#include "NativeAdrenoGpuContext.h"
-#include "NativeAdrenoRing.h"
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <kern/thread.h>
+#include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 
 extern "C" {
-extern uint64_t max_mem;
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 }
 
@@ -279,10 +277,8 @@ void walkerFault(void *) {
 /* ---- Ring 0 hardware callbacks for YudiA730Rings ---- */
 
 IOReturn hwRingSubmit(void *, uint32_t context, bool hasIbs, const uint32_t *words, size_t count, uint32_t *hwFence) {
-    NativeAdrenoRing *ring = gTurnip.hw.ring0;
-    if (!ring || !hwFence) return kIOReturnNotReady;
-    if (hasIbs && context != 0u) ring->useContext(context);
-    return ring->submitFramed(words, count, hwFence);
+    if (!gTurnip.hw.ringSubmitFramed || !hwFence) return kIOReturnNotReady;
+    return gTurnip.hw.ringSubmitFramed(context, hasIbs, words, count, hwFence);
 }
 
 uint32_t hwRingCompleted(void *) {
@@ -357,9 +353,9 @@ void turnipTickThread(void *, wait_result_t) {
 }
 
 /* Smoke-test that the GPU walks our newly installed GpuSpace TTBR0 by issuing a CP_MEM_WRITE to scratch+8. */
-IOReturn smokeTestSpace(NativeAdrenoRing *ring, uint64_t scratchIova, volatile uint32_t *scratchCpu,
-                        volatile uint32_t *memptrsCpu) {
-    if (!ring || !scratchCpu || !memptrsCpu) return kIOReturnBadArgument;
+IOReturn smokeTestSpace(IOReturn (*submitRaw)(const uint32_t *, size_t, uint32_t *), uint64_t scratchIova,
+                        volatile uint32_t *scratchCpu, volatile uint32_t *memptrsCpu) {
+    if (!submitRaw || !scratchCpu || !memptrsCpu) return kIOReturnBadArgument;
     constexpr uint32_t kMagic = 0x7031900du;
     scratchCpu[2] = 0u;
     __asm__ volatile("dsb sy" ::: "memory");
@@ -370,7 +366,7 @@ IOReturn smokeTestSpace(NativeAdrenoRing *ring, uint64_t scratchIova, volatile u
     words[2] = uint32_t(dst >> 32);
     words[3] = kMagic;
     uint32_t fence = 0u;
-    const IOReturn st = ring->submit(words, 4u, &fence);
+    const IOReturn st = submitRaw(words, 4u, &fence);
     if (st != kIOReturnSuccess) return st;
     for (unsigned i = 0; i < 2000u; ++i) {
         if (int32_t(__atomic_load_n(&memptrsCpu[1], __ATOMIC_ACQUIRE) - fence) >= 0) break;
@@ -439,7 +435,8 @@ extern "C" IOReturn yudi_turnip_new_user_client(IOService *provider, task_t task
 }
 
 extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *accelerator) {
-    if (!hw || !accelerator || !hw->ring0 || !hw->smmuBase || !hw->buffers || !hw->memptrsCpu || !hw->scratchCpu) {
+    if (!hw || !accelerator || !hw->smmuBase || !hw->memptrsCpu || !hw->scratchCpu ||
+        !hw->installTtbr0 || !hw->ringSubmitRaw || !hw->ringSubmitFramed) {
         IOLog("[YUDI-TURNIP] invalid hw args\n");
         return kIOReturnBadArgument;
     }
@@ -448,10 +445,9 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
         IOLog("[YUDI-TURNIP] GpuCpuPagesFit() failed\n");
         return kIOReturnUnsupported;
     }
-    NativeAdrenoGpuContext *ctx = NativeAdrenoGpuContextObject ? NativeAdrenoGpuContextObject() : nullptr;
-    const unsigned ias = NativeAdrenoGpuContextInputBits ? NativeAdrenoGpuContextInputBits() : 0u;
-    if (!ctx || ias < 36u || ias > 48u) {
-        IOLog("[YUDI-TURNIP] bad GPU context (ctx=%p ias=%u)\n", ctx, ias);
+    const unsigned ias = hw->ias;
+    if (ias < 36u || ias > 48u) {
+        IOLog("[YUDI-TURNIP] bad GPU context (ias=%u)\n", ias);
         return kIOReturnNotReady;
     }
 
@@ -463,7 +459,7 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
     if (!gTurnip.rings->init(nullptr, hwRingSubmit, hwRingCompleted)) return kIOReturnNoMemory;
 
     const uint64_t spaceBytes = UINT64_C(1) << ias;
-    const uint64_t poolStart = GpuClientVaStart;   /* 0x100000000 (4 GiB) */
+    const uint64_t poolStart = UINT64_C(0x100000000);   /* 4 GiB, matching NativeAdrenoGpuContext GpuClientVaStart */
     const uint64_t maxPoolEnd = poolStart + (UINT64_C(512) << 30);
     const uint64_t poolEnd = spaceBytes < maxPoolEnd ? spaceBytes : maxPoolEnd;
     const GpuSpaceConfig spaceCfg = {ias, 40u, spaceBytes, poolStart, poolEnd};
@@ -482,7 +478,7 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
 
     /* Map the 5 fixed kernel GPU buffers (sqe R+X, ring0/memptrs0/pwrup/scratch R+W, NC) at identical IOVAs. */
     for (unsigned i = 0; i < kKernelBufCount; ++i) {
-        const NativeAdrenoGpuBuffer &b = hw->buffers[i];
+        const YudiTurnipKbuf &b = hw->buffers[i];
         IODeviceMemory *dm = IODeviceMemory::withRange(b.physical, b.bytes);
         if (!dm) {
             IOLog("[YUDI-TURNIP] kbuf[%u] withRange failed (pa=0x%llx len=0x%llx)\n",
@@ -506,16 +502,14 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
 
     /* Switch SMMU CB0 TTBR0 from NativeAdrenoVm's boot table to GpuSpace's dynamic page table. */
     const uint64_t ttbr0 = rootPa | (uint64_t(hw->asid) << 48);
-    st = ctx->enableSwitching();
-    if (!st) st = ctx->writeTtbr0(ttbr0);
+    st = hw->installTtbr0(ttbr0);
     if (!st) st = smmuSyncTlb(0u, 0u);
     if (st != kIOReturnSuccess) {
         IOLog("[YUDI-TURNIP] TTBR0 switch failed: 0x%x (ttbr0=0x%llx)\n", unsigned(st), (unsigned long long)ttbr0);
         return st;
     }
-    hw->ring0->tableInstalled(ttbr0);
 
-    st = smokeTestSpace(hw->ring0, hw->buffers[4].iova, hw->scratchCpu, hw->memptrsCpu);
+    st = smokeTestSpace(hw->ringSubmitRaw, hw->buffers[4].iova, hw->scratchCpu, hw->memptrsCpu);
     if (st != kIOReturnSuccess) {
         IOLog("[YUDI-TURNIP] GpuSpace smoke test FAILED: 0x%x\n", unsigned(st));
         return st;

@@ -10,23 +10,30 @@
 class IOService;
 class IOUserClient;
 class OSDictionary;
-class NativeAdrenoRing;
-struct NativeAdrenoGpuBuffer;
 #ifndef GPU_HOST_TEST
 #include <mach/mach_types.h>
 #endif
 
+struct YudiTurnipKbuf {
+    uint64_t physical;
+    uint64_t bytes;
+    uint64_t iova;
+};
+
 struct YudiTurnipHw {
-    NativeAdrenoRing *ring0;
     volatile uint8_t *smmuBase;
     size_t smmuBytes;
     uint64_t cb0Offset;
+    unsigned ias;
     unsigned asid;
-    const NativeAdrenoGpuBuffer *buffers;   /* at least 5 entries: sqe, ring0, memptrs0, pwrup, scratch */
+    YudiTurnipKbuf buffers[5];              /* sqe, ring0, memptrs0, pwrup, scratch */
     volatile uint32_t *memptrsCpu;          /* CPU WC mapping of buffers[2] (memptrs0): [0]=rptr, [1]=fence */
     volatile uint32_t *scratchCpu;          /* CPU WC mapping of buffers[4] (scratch) */
     uint32_t (*gpuRd)(uint32_t regDword);
     void (*gpuWr)(uint32_t regDword, uint32_t value);
+    IOReturn (*installTtbr0)(uint64_t ttbr0);
+    IOReturn (*ringSubmitRaw)(const uint32_t *words, size_t count, uint32_t *fence);
+    IOReturn (*ringSubmitFramed)(uint32_t context, bool hasIbs, const uint32_t *words, size_t count, uint32_t *fence);
     uint32_t chipId;
     uint32_t hbb;
     bool ioCoherent;

@@ -1144,7 +1144,7 @@ tm_inc = (
     '-I', str(TURNIP_DIR / 'kernel'),
     '-I', str(TURNIP_DIR / 'kernel/ArmSmmu4K'),
     '-I', str(KITS),
-    *gpu_inc,
+    '-I', str(ROOT / 'kits/AdrenoPM4'),
     '-DXNU_TARGET_OS_OSX=1',
     '-mgeneral-regs-only',
     '-Wno-unused-function',
@@ -1152,7 +1152,7 @@ tm_inc = (
     '-Wno-sign-compare',
 )
 compile_c(TURNIP_DIR / 'kernel/ArmSmmu4K/ArmSmmu4KPaged.c', TURNIP_OUT / 'ArmSmmu4KPaged.o',
-          extra=('-I', str(TURNIP_DIR / 'kernel/ArmSmmu4K'), '-I', str(ROOT / 'kits/ArmSmmu4K')))
+          extra=('-I', str(TURNIP_DIR / 'kernel/ArmSmmu4K')))
 turnip_objs.append(TURNIP_OUT / 'ArmSmmu4KPaged.o')
 for stem in (
     'GpuCache', 'GpuDevice', 'GpuMemory', 'GpuResidency', 'GpuScheduler',
