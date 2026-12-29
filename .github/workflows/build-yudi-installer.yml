@@ -407,6 +407,8 @@ jobs:
           assert "verify_kernel_vroot_binding" in asm_txt, "VROOTKEY binding gate missing in yudi_assemble.py"
           assert "init_shngdata_store" in asm_txt, "SHNGDATA init missing in yudi_assemble.py"
           assert "uefi-watchdog=0" in asm_txt, "FATAL: SM8475 yudi has no Gunyah EL2 WDT; uefi-watchdog=0 must be set in yudi_assemble.py!"
+          assert "cdsp=0" in asm_txt and "cam=0" in asm_txt, "FATAL: yudi_assemble.py must explicitly disable cdsp=0 cam=0 on default boot!"
+          assert "--strip-outside-memory" in asm_txt, "FATAL: yudi_assemble.py must strip unsafe darwinboot-memory-outside!"
           assert (root / "lib/firmware/regulatory.db").stat().st_size > 1000, "regulatory.db missing or empty"
           assert (root / "lib/firmware/regulatory.db.p7s").stat().st_size > 100, "regulatory.db.p7s missing or empty"
           with tempfile.TemporaryDirectory() as td:
@@ -424,6 +426,10 @@ jobs:
               assert b"High Bank Low" in fv, "UEFI FD missing High Bank Low region"
               for bad_region in (b"HLOS Modem", b"HLOS Middle", b"HLOS Trusted UI"):
                   assert bad_region not in fv, f"FATAL: UEFI FD contains unsafe low-bank override {bad_region!r}"
+              if '"--outside-memory"' in asm_txt:
+                  assert b"darwinboot-memory-outside-kept" in fv, (
+                      "FATAL: yudi_assemble.py passes --outside-memory but UEFI FD lacks darwinboot-memory-outside-kept!"
+                  )
               # 2. Verify unprelinked kernel has unique VROOTKEY + NVT + ZAP placeholders
               kdir = tdp / "kernel"; kdir.mkdir()
               subprocess.run(["sh", "-c", f"zstd -dc '{pb}/yudi-prebuilt-kernel-{ver}.tar.zst' | tar -xf - -C '{kdir}'"], check=True)
@@ -433,6 +439,13 @@ jobs:
               assert kb.count(b"YUDI_OSS_PLACEHOLDER_ZAP_011608!") == 1, "Missing ZAP placeholder"
               assert b"gpu-turnip" in kb, "Kernel missing TurnipMetal A730 support"
               assert b"uefi-watchdog=0" in kb, "Kernel PE_builtin_boot_args missing uefi-watchdog=0"
+              bidx = kb.find(b"owner-staged-apps=1")
+              assert bidx >= 0, "Kernel missing PE_builtin_boot_args"
+              builtin_str = kb[bidx : kb.index(b"\x00", bidx)].decode("ascii", "ignore")
+              builtin_toks = set(builtin_str.split())
+              assert "cdsp=1" not in builtin_toks and "cam=1" not in builtin_toks, (
+                  f"FATAL: PE_builtin_boot_args silently enables unverified bring-up peripherals: {builtin_str}"
+              )
               # Verify unprelinked __DATA fits inside XnuPrelink root __DATA hole (<= 0x280000, ZERO __NATIVE_DATA spillover!)
               k_ncmds = struct.unpack_from("<I", kb, 16)[0]
               k_off = 32

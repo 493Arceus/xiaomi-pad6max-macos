@@ -337,11 +337,12 @@ def _add_clean_user_and_settings(
     if lw_prefs:
         _write_root(lw_path, plistlib.dumps(lw_prefs, fmt=plistlib.FMT_BINARY), 0o644)
 
-    for root_s, ds, fs in os.walk(home):
-        os.chown(root_s, 501, 20)
+    for root_s, ds, fs in os.walk(home, followlinks=False):
+        os.lchown(root_s, 501, 20)
+        for dn in ds:
+            os.lchown(Path(root_s) / dn, 501, 20)
         for fn in fs:
-            p = Path(root_s) / fn
-            os.lchown(p, 501, 20)
+            os.lchown(Path(root_s) / fn, 501, 20)
     os.chmod(home, 0o750)
     for priv in ("Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures"):
         if (home / priv).is_dir():
@@ -449,6 +450,7 @@ def build_data_seed_from_os_window(
     subprocess.run(["/bin/losetup", "/dev/loop4", str(raw_img)], check=True)
     try:
         subprocess.run(["mount", "-t", "apfs", "-o", "ro", "/dev/loop3", str(os_mp)], check=True)
+        os_err = False
         try:
             if extract_bluetoothd_to is not None:
                 bt_src = os_mp / "usr/sbin/bluetoothd"
@@ -457,16 +459,23 @@ def build_data_seed_from_os_window(
                     shutil.copyfile(bt_src, extract_bluetoothd_to)
                     print(f"Extracted Apple usr/sbin/bluetoothd from OS volume ({extract_bluetoothd_to.stat().st_size} B)", flush=True)
             subprocess.run(["mount", "-t", "apfs", "-o", "readwrite", "/dev/loop4", str(data_mp)], check=True)
+            data_err = False
             try:
                 kept, linked = _populate_template(os_mp, data_mp)
                 _add_clean_user_and_settings(os_mp, data_mp)
                 extras = _install_open_source_extras(data_mp, userland_dir)
                 subprocess.run(["sync"], check=False)
                 print(f"APFS Data seed populated ({gib} GiB container): {kept} kept files, {linked} template symlinks, {extras} open-source extras", flush=True)
+            except BaseException:
+                data_err = True
+                raise
             finally:
-                subprocess.run(["umount", str(data_mp)], check=True)
+                subprocess.run(["umount", str(data_mp)], check=not data_err)
+        except BaseException:
+            os_err = True
+            raise
         finally:
-            subprocess.run(["umount", str(os_mp)], check=True)
+            subprocess.run(["umount", str(os_mp)], check=not os_err)
     finally:
         subprocess.run(["/bin/losetup", "-d", "/dev/loop4"], stderr=subprocess.DEVNULL)
         subprocess.run(["/bin/losetup", "-d", "/dev/loop3"], stderr=subprocess.DEVNULL)

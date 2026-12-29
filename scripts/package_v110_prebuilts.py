@@ -98,20 +98,32 @@ def main() -> int:
         if not p.exists():
             raise SystemExit(f"ERROR: missing input {p}")
 
-    # Hard check UEFI FD is the proven low-bank-recovered multiram FD (60cc4e95...)
+    # Hard check UEFI FD uses clean Multi-RAM high-bank discovery with ZERO unsafe low-bank HLOS overrides
     fd_bytes = uefi_fd.read_bytes()
     lz_pos = fd_bytes.find(bytes.fromhex("98584eee143959429d6edc7bd79403cf"))
     assert lz_pos > 0, "UEFI FD missing LZMA section"
     doff = struct.unpack_from("<H", fd_bytes, lz_pos + 16)[0]
     fv = lzma.decompress(fd_bytes[(lz_pos - 4) + doff :], format=lzma.FORMAT_ALONE)
-    assert b"HLOS Trusted UI" in fv, f"{uefi_fd} missing HLOS Trusted UI low-bank recovery"
+    assert b"High Bank Low" in fv, f"{uefi_fd} missing High Bank Low region"
+    for bad_region in (b"HLOS Modem", b"HLOS Middle", b"HLOS Trusted UI"):
+        assert bad_region not in fv, f"FATAL: {uefi_fd} contains unsafe low-bank override {bad_region!r}"
 
-    # Hard check unprelinked kernel has unique VROOTKEY + placeholders + TurnipMetal
+    # Hard check unprelinked kernel has unique VROOTKEY + placeholders + TurnipMetal + safe __DATA + clean builtins
     kb = unpre.read_bytes()
     assert kb.count(b"VROOTKEY") == 1, "Unprelinked kernel must have exactly 1 VROOTKEY"
     assert kb.count(b"YUDI_OSS_PLACEHOLDER_NVT_245760!") == 1, "Missing NVT placeholder"
     assert kb.count(b"YUDI_OSS_PLACEHOLDER_ZAP_011608!") == 1, "Missing ZAP placeholder"
     assert b"gpu-turnip" in kb, "Unprelinked kernel missing gpu-turnip"
+    assert b"uefi-watchdog=0" in kb, "Unprelinked kernel missing uefi-watchdog=0"
+    k_ncmds = struct.unpack_from("<I", kb, 16)[0]
+    k_off = 32
+    k_data_sz = 0
+    for _ in range(k_ncmds):
+        k_cmd, k_csz = struct.unpack_from("<II", kb, k_off)
+        if k_cmd == 0x19 and kb[k_off + 8 : k_off + 24].split(b"\x00", 1)[0] == b"__DATA":
+            k_data_sz = struct.unpack_from("<Q", kb, k_off + 32)[0]
+        k_off += k_csz
+    assert 0 < k_data_sz <= 0x280000, f"LETHAL: unprelinked __DATA vmsize={k_data_sz:#x} > 0x280000"
 
     with tempfile.TemporaryDirectory(prefix="yudi-v110-pb-") as td:
         tdp = Path(td)

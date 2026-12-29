@@ -69,7 +69,8 @@ static inline yudi_battery_view_t yudi_battery_reserve_next(
     const yudi_battery_state_t *b,
     uint64_t now_ms
 ) {
-    yudi_battery_view_t v;
+    yudi_battery_view_t v = {false, false, false, false, YUDI_BATTERY_UNKNOWN_MIN};
+    if (!r || !b) return v;
     v.charging = b->online && b->charging && !b->full && b->milliamperes > 0;
     const bool draining = b->online && !v.charging && b->milliamperes < 0;
     if (draining && !r->draining) r->since_ms = now_ms;

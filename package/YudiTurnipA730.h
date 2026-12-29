@@ -34,6 +34,7 @@ struct YudiTurnipHw {
     IOReturn (*installTtbr0)(uint64_t ttbr0);
     IOReturn (*ringSubmitRaw)(const uint32_t *words, size_t count, uint32_t *fence);
     IOReturn (*ringSubmitFramed)(uint32_t context, bool hasIbs, const uint32_t *words, size_t count, uint32_t *fence);
+    IOReturn (*restartGpu)(uint32_t completed);
     uint32_t chipId;
     uint32_t hbb;
     bool ioCoherent;

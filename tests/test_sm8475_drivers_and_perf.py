@@ -39,7 +39,7 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         parts = re.findall(r'"([^"]*)"', m.group(1))
         args = "".join(parts)
         self.assertLessEqual(len(args), 990, f"DEFAULT_KERNEL_ARGS too long: {len(args)}B")
-        for req in ("panel-esd=1", "dpu-vblank=0", "ir3-debug=noaliastex", "vsync=120", "platform-sleep=0", "cpufreq-mem-bcm=1", "gpu-dcvs=1", "slpi=1", "cdsp=1", "cam=1"):
+        for req in ("panel-esd=1", "dpu-vblank=0", "ir3-debug=noaliastex", "vsync=120", "platform-sleep=0", "cpufreq-mem-bcm=1", "gpu-dcvs=1", "slpi=1", "cdsp=0", "cam=0"):
             self.assertIn(req, args)
         self.assertNotIn("-v", args.split(), "pure graphical boot: no console text overlay on sleep/wake")
         self.assertNotIn("vc-text=1", args)
@@ -49,7 +49,8 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         self.assertIn("gop-timed-present=0", bwp)
         self.assertIn("touch-split=1", bwp)
         self.assertIn("dpu-vblank=0", bwp)
-        self.assertIn("cdsp=1 cam=1", bwp)
+        self.assertNotIn("cdsp=1", bwp)
+        self.assertNotIn("cam=1", bwp)
         self.assertIn("adsp=2", bwp)
         self.assertIn("battery=1", bwp)
         self.assertIn("audio=5 audio-smmu=1", bwp)

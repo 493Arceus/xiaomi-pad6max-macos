@@ -156,9 +156,13 @@ int main() {
     uint32_t over = 0;
     assert(rings.submit(GpuRings::Desktop, 7u, nullptr, 0u, &over) == kIOReturnBusy);
 
-    // 8. stop() rejects all future submissions
+    // 8. stop() rejects all future submissions; resumeAfterRestart() restores submission cleanly
     rings.stop();
     assert(rings.submit(1u, 11u, nullptr, 0u, &over) == kIOReturnNotReady);
+    rings.resumeAfterRestart();
+    uint32_t sAfter = 0;
+    assert(rings.submit(1u, 11u, &ibs[0], 1u, &sAfter) == kIOReturnSuccess);
+    assert(sAfter > 2u);
 
     printf("YudiA730Rings host C++ test PASS (submits=%u)\n", rings.submitCount());
     return 0;

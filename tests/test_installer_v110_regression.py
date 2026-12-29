@@ -159,6 +159,8 @@ class TestInstallerV110Regression(unittest.TestCase):
             self.assertLess(len(full.encode("utf-8")), 900, f"V110_KERNEL_ARGS too close to 1000B limit: {len(full)} B")
             toks = set(full.split())
             self.assertIn("uefi-watchdog=0", toks, "SM8475 yudi has no Gunyah EL2 WDT; uefi-watchdog=0 must be set!")
+            self.assertIn("cdsp=0", toks, "cdsp=0 must be set explicitly on default v1.1.0 boot")
+            self.assertIn("cam=0", toks, "cam=0 must be set explicitly on default v1.1.0 boot")
             self.assertIn("gpu-turnip=1", toks)
             self.assertIn("gpu-metal=1", toks)
             self.assertIn("use_contiguous_hint=0", toks)
@@ -398,10 +400,11 @@ class TestInstallerV110Regression(unittest.TestCase):
         calls: list[str] = []
 
         class FakeResp:
-            def __init__(self, data: bytes) -> None:
+            def __init__(self, data: bytes, *, status: int = 206, headers: dict | None = None) -> None:
                 self._data = data
                 self._off = 0
-                self.headers = {"Content-Length": str(len(payload))}
+                self.status = status
+                self.headers = headers if headers is not None else {"Content-Length": str(len(payload))}
 
             def read(self, n: int = -1) -> bytes:
                 if n < 0:
@@ -422,9 +425,13 @@ class TestInstallerV110Regression(unittest.TestCase):
             rng = req.get_header("Range")
             calls.append(rng or "HEAD")
             if not rng:
-                return FakeResp(b"")
+                return FakeResp(b"", status=200, headers={"Content-Length": str(len(payload))})
             s, e = (int(x) for x in rng.split("=")[1].split("-"))
-            return FakeResp(payload[s : e + 1])
+            return FakeResp(
+                payload[s : e + 1],
+                status=206,
+                headers={"Content-Range": f"bytes {s}-{e}/{len(payload)}"},
+            )
 
         rf = ya.HttpRangeFile(
             "https://updates.cdn-apple.com/test.ipsw",
@@ -438,13 +445,19 @@ class TestInstallerV110Regression(unittest.TestCase):
         range_calls = [c for c in calls if c != "HEAD"]
         self.assertEqual(len(range_calls), 1, f"Expected 1 read-ahead Range request, got {range_calls}")
 
-        # Verify stalled-edge abort & retry switches to a fresh connection and completes cleanly
-        big = b"Z" * (2 << 20)
+        # Verify stalled-edge abort resumes from start + len(got) with ZERO double-counting in on_bytes!
+        big = bytes((i * 17) & 0xFF for i in range(2 << 20))
         attempts = {"n": 0}
+        seen_ranges: list[str] = []
+        counted_bytes = {"n": 0}
 
         class SlowThenFastResp(FakeResp):
-            def __init__(self, data: bytes, slow: bool) -> None:
-                super().__init__(data)
+            def __init__(self, data: bytes, slow: bool, start_off: int) -> None:
+                super().__init__(
+                    data,
+                    status=206,
+                    headers={"Content-Range": f"bytes {start_off}-{start_off + len(data) - 1}/{len(big)}"},
+                )
                 self._slow = slow
 
             def read(self, n: int = -1) -> bytes:
@@ -456,7 +469,10 @@ class TestInstallerV110Regression(unittest.TestCase):
 
         def flaky_opener(req, timeout=30):
             attempts["n"] += 1
-            return SlowThenFastResp(big, slow=(attempts["n"] == 1))
+            rng = req.get_header("Range")
+            seen_ranges.append(rng)
+            s, e = (int(x) for x in rng.split("=")[1].split("-"))
+            return SlowThenFastResp(big[s : e + 1], slow=(attempts["n"] == 1), start_off=s)
 
         rf2 = ya.HttpRangeFile(
             "https://updates.cdn-apple.com/test2.ipsw",
@@ -466,8 +482,144 @@ class TestInstallerV110Regression(unittest.TestCase):
             min_rate_bps=500 * 1024,
             retry_sleep_s=0.0,
         )
-        self.assertEqual(rf2.fetch_range(0, len(big) - 1), big)
+        self.assertEqual(
+            rf2.fetch_range(0, len(big) - 1, on_bytes=lambda n: counted_bytes.__setitem__("n", counted_bytes["n"] + n)),
+            big,
+        )
         self.assertEqual(attempts["n"], 2, "Stalled CDN edge should abort after stall_check_s and succeed on retry")
+        self.assertEqual(seen_ranges[0], f"bytes=0-{len(big) - 1}")
+        self.assertTrue(seen_ranges[1].startswith("bytes=1024-"), f"Expected partial resume at 1024, got {seen_ranges}")
+        self.assertEqual(counted_bytes["n"], len(big), "on_bytes must NEVER double-count bytes across retries!")
+
+        # Verify HTTP 200 (non-206) is rejected immediately, HTTP 404 fails fast on 1st attempt,
+        # and HEAD without Content-Length falls back to Range: bytes=0-0!
+        import urllib.error
+        rf_bad200 = ya.HttpRangeFile(
+            "https://updates.cdn-apple.com/bad200.ipsw",
+            size=4096,
+            opener=lambda req, timeout=30: FakeResp(b"X" * 4096, status=200),
+            max_retries=2,
+            retry_sleep_s=0.0,
+        )
+        with self.assertRaises(RuntimeError):
+            rf_bad200.fetch_range(0, 1023)
+
+        c404 = {"n": 0}
+        def err404_opener(req, timeout=30):
+            c404["n"] += 1
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+        rf_404 = ya.HttpRangeFile(
+            "https://updates.cdn-apple.com/missing.ipsw",
+            size=4096,
+            opener=err404_opener,
+            max_retries=6,
+            retry_sleep_s=0.0,
+        )
+        with self.assertRaises(urllib.error.HTTPError):
+            rf_404.fetch_range(0, 1023)
+        self.assertEqual(c404["n"], 1, "HTTP 404 must fail fast on 1st attempt without retrying")
+
+        def head_no_cl_opener(req, timeout=30):
+            if req.get_method() == "HEAD":
+                return FakeResp(b"", status=200, headers={})
+            return FakeResp(b"P", status=206, headers={"Content-Range": "bytes 0-0/123456789"})
+        rf_probe = ya.HttpRangeFile(
+            "https://updates.cdn-apple.com/probe.ipsw",
+            opener=head_no_cl_opener,
+            retry_sleep_s=0.0,
+        )
+        self.assertEqual(rf_probe.size, 123456789)
+
+    def test_write_all_handles_short_writes_and_rc6_audit_invariants(self) -> None:
+        # 1. write_all loops until every byte is written
+        class ShortWriter:
+            def __init__(self) -> None:
+                self.buf = bytearray()
+            def write(self, view):
+                chunk = bytes(view[:7])
+                self.buf.extend(chunk)
+                return len(chunk)
+        sw = ShortWriter()
+        ya.write_all(sw, b"0123456789abcdef" * 3)
+        self.assertEqual(bytes(sw.buf), b"0123456789abcdef" * 3)
+
+        # 2. --strip-outside-memory removes unsafe darwinboot-memory-outside* and restores high bank
+        import patch_yudi_adt as pa
+        chosen = pa.AdtNode(
+            properties=[
+                ("name", 0, b"chosen\x00"),
+                ("dram-base", 0, struct.pack("<Q", 0x80000000)),
+                ("dram-size", 0, struct.pack("<Q", 0x80000000)),
+                ("darwinboot-memory-size", 0, struct.pack("<Q", 0x180000000)),
+                ("darwinboot-memory-outside", 0, bytes(64 * 16)),
+                ("darwinboot-memory-outside-kept", 0, bytes(8 * 16)),
+            ]
+        )
+        root = pa.AdtNode(properties=[("name", 0, b"device-tree\x00")], children=[chosen])
+        with tempfile.TemporaryDirectory() as td:
+            inp, outp = Path(td) / "in.adt", Path(td) / "out.adt"
+            inp.write_bytes(pa.serialize_adt(root))
+            subprocess.run(
+                [sys.executable, str(REPO / "scripts/patch_yudi_adt.py"), str(inp), "-o", str(outp), "--strip-outside-memory"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            props = {k: v for k, _, v in pa.parse_adt(outp.read_bytes()).find("/chosen").properties}
+            self.assertNotIn("darwinboot-memory-outside", props)
+            self.assertNotIn("darwinboot-memory-outside-kept", props)
+            self.assertEqual(struct.unpack("<Q", props["dram-base"])[0], 0x800000000)
+            self.assertEqual(struct.unpack("<Q", props["dram-size"])[0], 0x280000000)
+            self.assertEqual(struct.unpack("<Q", props["darwinboot-memory-size"])[0], 0x280000000)
+
+        # 3. Code-level audit invariants across kernel + installer
+        with self.assertRaises(ValueError):
+            ya.official_apple_url("https://evil.example/fake.ipsw")
+        with self.assertRaises(ValueError):
+            ya.AppleRedirect().redirect_request(None, None, 302, "Found", {}, "https://evil.example/fake.ipsw")
+        asm_txt = (REPO / "installer/backend/yudi_assemble.py").read_text(encoding="utf-8")
+        self.assertNotIn('"--outside-memory"', asm_txt, "LETHAL: must not pass --outside-memory with FD lacking outside-kept")
+        self.assertIn('"--strip-outside-memory"', asm_txt)
+        self.assertIn("build_opener(AppleRedirect())", asm_txt)
+        self.assertIn("write_all(", asm_txt)
+        self.assertIn("hpbtfw21.tlv", asm_txt)
+
+        bwp_txt = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
+        self.assertNotIn("cdsp=1", bwp_txt)
+        self.assertNotIn("cam=1", bwp_txt)
+        self.assertNotIn("cpufreq-boost=1", bwp_txt)
+
+        stage_txt = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
+        self.assertIn("if (inherited && &boot_reset_watchdog)", stage_txt)
+        self.assertIn("thw.restartGpu = restartGpu;", stage_txt)
+        self.assertIn("attachParent->detach(origAttachParent)", stage_txt)
+
+        ath_txt = (REPO / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8")
+        self.assertIn("__atomic_compare_exchange_n(&g_bss", ath_txt)
+        self.assertIn("__atomic_compare_exchange_n(&g_tx_ring", ath_txt)
+        self.assertIn("nw_wifi_bss_count(void) { lock();", ath_txt)
+
+        tm_patch_txt = (REPO / "scripts/patch_turnipmetal_a730.py").read_text(encoding="utf-8")
+        self.assertIn("spans[i].bytes%PAGE_SIZE", tm_patch_txt)
+        self.assertIn("address%GPU_CPU_PAGE_SIZE", tm_patch_txt)
+
+        touch_txt = (REPO / "package/YudiTouchProbe.cpp").read_text(encoding="utf-8")
+        self.assertIn("idlePolls >= 64u", touch_txt)
+
+        bat_txt = (REPO / "package/YudiBatteryReserve.h").read_text(encoding="utf-8")
+        self.assertIn("if (!r || !b) return v;", bat_txt)
+
+        setup_txt = (REPO / "installer/backend/yudi_setup.py").read_text(encoding="utf-8")
+        self.assertIn("self._tx_active", setup_txt)
+        self.assertIn("boot_slot.Damaged", setup_txt)
+        self.assertIn("1024 if gb > 700", setup_txt)
+
+        pkg_txt = (REPO / "scripts/package_v110_prebuilts.py").read_text(encoding="utf-8")
+        self.assertIn('assert b"High Bank Low" in fv', pkg_txt)
+        self.assertIn("assert bad_region not in fv", pkg_txt)
+
+        seed_txt = (REPO / "installer/backend/yudi_data_seed.py").read_text(encoding="utf-8")
+        self.assertIn("check=not data_err", seed_txt)
+        self.assertIn("for dn in ds:", seed_txt)
 
     def test_collect_userland_excludes_benchmarks_and_monotonic_progress(self) -> None:
         with tempfile.TemporaryDirectory() as td:

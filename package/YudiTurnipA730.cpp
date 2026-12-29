@@ -169,6 +169,18 @@ public:
 
     void stop() override { __atomic_store_n(&stopped_, true, __ATOMIC_RELEASE); }
 
+    void resumeAfterRestart() {
+        {
+            GpuHeld held(spin_);
+            for (unsigned r = 0; r < Count; ++r) {
+                rings_[r].head = 0u;
+                rings_[r].tail = 0u;
+                __atomic_store_n(&completedSeq_[r], rings_[r].nextSeq, __ATOMIC_RELEASE);
+            }
+        }
+        __atomic_store_n(&stopped_, false, __ATOMIC_RELEASE);
+    }
+
     GpuTimes &switches() override { return switches_; }
 
     uint32_t submitCount() const { return __atomic_load_n(&submits_, __ATOMIC_RELAXED); }
@@ -288,8 +300,12 @@ struct TurnipState {
     GpuMemory kmem[kKernelBufCount];
     GpuRange krange[kKernelBufCount];
     GpuCall *retireCall = nullptr;
+    GpuCall *recoverCall = nullptr;
+    uint64_t rootPa = 0u;
     uint32_t active = 0u;
     uint32_t faulted = 0u;
+    uint32_t recovering = 0u;
+    uint32_t recoveries = 0u;
     uint32_t displayWakes = 0u;
     void (*displayWakeCb)(void *) = nullptr;
     void *displayWakeCtx = nullptr;
@@ -351,14 +367,59 @@ uint32_t hwRingCompleted(void *) {
 
 /* ---- GpuPower callbacks ---- */
 
+IOReturn smokeTestSpace(IOReturn (*submitRaw)(const uint32_t *, size_t, uint32_t *), uint64_t scratchIova,
+                        volatile uint32_t *scratchCpu, volatile uint32_t *memptrsCpu);
+bool readClockPair(uint64_t *gpuTicks, uint64_t *cpuAbs);
+
+void turnipRecoverCall(void *, void *) {
+    if (!gTurnip.device || !gTurnip.rings) {
+        __atomic_store_n(&gTurnip.recovering, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    IOLog("[YUDI-TURNIP] starting GPU hang recovery #%u\n", gTurnip.recoveries + 1u);
+    gTurnip.device->halt(true);
+    gTurnip.rings->stop();
+    const uint32_t hwDone = hwRingCompleted(nullptr);
+    IOReturn st = gTurnip.hw.restartGpu ? gTurnip.hw.restartGpu(hwDone) : kIOReturnUnsupported;
+    if (!st) {
+        const uint64_t ttbr0 = gTurnip.rootPa | (uint64_t(gTurnip.hw.asid) << 48);
+        st = gTurnip.hw.installTtbr0(ttbr0);
+        if (!st) st = smmuSyncTlb(0u, 0u);
+    }
+    if (!st) {
+        st = smokeTestSpace(gTurnip.hw.ringSubmitRaw, gTurnip.hw.buffers[4].iova,
+                            gTurnip.hw.scratchCpu, gTurnip.hw.memptrsCpu);
+    }
+    if (st != kIOReturnSuccess) {
+        IOLog("[YUDI-TURNIP] GPU recovery failed (0x%x); marking device lost\n", unsigned(st));
+        __atomic_store_n(&gTurnip.faulted, 1u, __ATOMIC_RELEASE);
+        gTurnip.device->lose();
+        __atomic_store_n(&gTurnip.recovering, 0u, __ATOMIC_RELEASE);
+        return;
+    }
+    uint32_t replayed = 0u;
+    const uint32_t culprit = gTurnip.device->rewind(true, &replayed);
+    gTurnip.rings->resumeAfterRestart();
+    uint64_t gpuTicks = 0u, cpuAbs = 0u;
+    if (readClockPair(&gpuTicks, &cpuAbs)) gTurnip.device->setClock(gpuTicks, cpuAbs);
+    __atomic_fetch_add(&gTurnip.recoveries, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gTurnip.recovering, 0u, __ATOMIC_RELEASE);
+    gTurnip.device->halt(false);
+    gTurnip.device->retired();
+    IOLog("[YUDI-TURNIP] GPU hang recovery #%u OK (culprit=%u replayed=%u)\n",
+          gTurnip.recoveries, culprit, replayed);
+}
+
 IOReturn powerAcquire(void *) {
     if (__atomic_load_n(&gTurnip.faulted, __ATOMIC_ACQUIRE)) return kIOReturnNotResponding;
+    if (__atomic_load_n(&gTurnip.recovering, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
     if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
     return kIOReturnSuccess;
 }
 void powerRelease(void *) {}
 bool powerAwake(void *) {
     if (__atomic_load_n(&gTurnip.faulted, __ATOMIC_ACQUIRE)) return false;
+    if (__atomic_load_n(&gTurnip.recovering, __ATOMIC_ACQUIRE)) return false;
     if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) return false;
     return true;
 }
@@ -367,7 +428,15 @@ void powerPlaced(void *) {
 }
 bool powerPolled(void *) { return !gTurnip.hw.irqAttached; }
 void powerRingFailed(void *) {
-    IOLog("[YUDI-TURNIP] ring failure / GPU hang detected; marking device lost\n");
+    if (__atomic_load_n(&gTurnip.faulted, __ATOMIC_ACQUIRE)) return;
+    if (gTurnip.hw.restartGpu && gTurnip.recoverCall) {
+        if (__atomic_exchange_n(&gTurnip.recovering, 1u, __ATOMIC_ACQ_REL) == 0u) {
+            IOLog("[YUDI-TURNIP] ring failure / GPU hang detected; scheduling recovery\n");
+            GpuCallEnter(gTurnip.recoverCall);
+        }
+        return;
+    }
+    IOLog("[YUDI-TURNIP] ring failure / GPU hang detected (no restart hook); marking device lost\n");
     __atomic_store_n(&gTurnip.faulted, 1u, __ATOMIC_RELEASE);
     if (gTurnip.device) gTurnip.device->lose();
 }
@@ -514,11 +583,38 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
     }
 
     gTurnip.hw = *hw;
+    bool ttbrSwitched = false;
+    auto cleanupPartial = [&]() {
+        if (gTurnip.recoverCall) { thread_call_free(gTurnip.recoverCall); gTurnip.recoverCall = nullptr; }
+        if (gTurnip.retireCall) { thread_call_free(gTurnip.retireCall); gTurnip.retireCall = nullptr; }
+        if (!ttbrSwitched) {
+            for (unsigned i = 0; i < kKernelBufCount; ++i) {
+                if (gTurnip.space && gTurnip.krange[i].mapped) gTurnip.space->unmap(&gTurnip.krange[i]);
+                if (gTurnip.space && gTurnip.krange[i].bytes) gTurnip.space->release(&gTurnip.krange[i]);
+                gTurnip.krange[i] = {};
+                gTurnip.kmem[i].release();
+            }
+            if (gTurnip.space && gTurnip.gmemRange.bytes) gTurnip.space->release(&gTurnip.gmemRange);
+            gTurnip.gmemRange = {};
+            if (gTurnip.space && gTurnip.nullRange.mapped) gTurnip.space->unmap(&gTurnip.nullRange);
+            if (gTurnip.space && gTurnip.nullRange.bytes) gTurnip.space->release(&gTurnip.nullRange);
+            gTurnip.nullRange = {};
+            gTurnip.zeros.release();
+            delete gTurnip.space;
+            gTurnip.space = nullptr;
+        }
+        delete gTurnip.device;
+        gTurnip.device = nullptr;
+        delete gTurnip.rings;
+        gTurnip.rings = nullptr;
+        gTurnip.rootPa = 0u;
+    };
+
     gTurnip.space = new GpuSpace;
     gTurnip.device = new GpuDevice;
     gTurnip.rings = new YudiA730Rings;
-    if (!gTurnip.space || !gTurnip.device || !gTurnip.rings) return kIOReturnNoMemory;
-    if (!gTurnip.rings->init(nullptr, hwRingSubmit, hwRingCompleted)) return kIOReturnNoMemory;
+    if (!gTurnip.space || !gTurnip.device || !gTurnip.rings) { cleanupPartial(); return kIOReturnNoMemory; }
+    if (!gTurnip.rings->init(nullptr, hwRingSubmit, hwRingCompleted)) { cleanupPartial(); return kIOReturnNoMemory; }
 
     const uint64_t spaceBytes = UINT64_C(1) << ias;
     const uint64_t poolStart = UINT64_C(0x100000000);   /* 4 GiB, matching NativeAdrenoGpuContext GpuClientVaStart */
@@ -529,12 +625,15 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
     IOReturn st = gTurnip.space->prepare(spaceCfg, &rootPa);
     if (st != kIOReturnSuccess) {
         IOLog("[YUDI-TURNIP] GpuSpace::prepare failed: 0x%x\n", unsigned(st));
+        cleanupPartial();
         return st;
     }
+    gTurnip.rootPa = rootPa;
     const GpuWalker walker = {nullptr, rootPa, walkerFlush, walkerStill, walkerSettle, walkerFault, nullptr};
     st = gTurnip.space->attach(walker);
     if (st != kIOReturnSuccess) {
         IOLog("[YUDI-TURNIP] GpuSpace::attach failed: 0x%x\n", unsigned(st));
+        cleanupPartial();
         return st;
     }
 
@@ -549,6 +648,7 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
     if (!st) st = gTurnip.space->reserveAt(&gTurnip.gmemRange, kGmemBase, kGmemBytes);
     if (st != kIOReturnSuccess) {
         IOLog("[YUDI-TURNIP] null/gmem guard map failed: 0x%x\n", unsigned(st));
+        cleanupPartial();
         return st;
     }
 
@@ -559,6 +659,7 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
         if (!dm) {
             IOLog("[YUDI-TURNIP] kbuf[%u] withRange failed (pa=0x%llx len=0x%llx)\n",
                   i, (unsigned long long)b.physical, (unsigned long long)b.bytes);
+            cleanupPartial();
             return kIOReturnNoMemory;
         }
         st = gTurnip.kmem[i].import(dm, 0u, size_t(b.bytes), 40u);
@@ -573,6 +674,7 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
         if (st != kIOReturnSuccess) {
             IOLog("[YUDI-TURNIP] kbuf[%u] map failed: 0x%x (iova=0x%llx len=0x%llx)\n",
                   i, unsigned(st), (unsigned long long)b.iova, (unsigned long long)b.bytes);
+            cleanupPartial();
             return st;
         }
     }
@@ -580,15 +682,20 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
     /* Switch SMMU CB0 TTBR0 from NativeAdrenoVm's boot table to GpuSpace's dynamic page table. */
     const uint64_t ttbr0 = rootPa | (uint64_t(hw->asid) << 48);
     st = hw->installTtbr0(ttbr0);
-    if (!st) st = smmuSyncTlb(0u, 0u);
+    if (!st) {
+        ttbrSwitched = true;
+        st = smmuSyncTlb(0u, 0u);
+    }
     if (st != kIOReturnSuccess) {
         IOLog("[YUDI-TURNIP] TTBR0 switch failed: 0x%x (ttbr0=0x%llx)\n", unsigned(st), (unsigned long long)ttbr0);
+        cleanupPartial();
         return st;
     }
 
     st = smokeTestSpace(hw->ringSubmitRaw, hw->buffers[4].iova, hw->scratchCpu, hw->memptrsCpu);
     if (st != kIOReturnSuccess) {
         IOLog("[YUDI-TURNIP] GpuSpace smoke test FAILED: 0x%x\n", unsigned(st));
+        cleanupPartial();
         return st;
     }
 
@@ -619,7 +726,11 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
     info.budget_bytes = uint64_t(budgetMib) << 20;
 
     gTurnip.retireCall = GpuCallAllocate(turnipRetireCall, nullptr);
-    if (!gTurnip.retireCall) return kIOReturnNoMemory;
+    gTurnip.recoverCall = GpuCallAllocate(turnipRecoverCall, nullptr);
+    if (!gTurnip.retireCall || !gTurnip.recoverCall) {
+        cleanupPartial();
+        return kIOReturnNoMemory;
+    }
 
     GpuDeviceConfig cfg{};
     cfg.rings = gTurnip.rings;
@@ -632,6 +743,7 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
     st = GpuStart(gTurnip.device, accelerator, cfg);
     if (st != kIOReturnSuccess) {
         IOLog("[YUDI-TURNIP] GpuStart failed: 0x%x\n", unsigned(st));
+        cleanupPartial();
         return st;
     }
 

@@ -82,8 +82,8 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 // during initialization and disables Metal Tier-2 argument-buffer encoding (newArgumentEncoderWithBufferBinding:)
 // whenever it reads 1 (verified on both Apple silicon stock macOS and Adreno 740), leaving Weather's animated 3D sky
 // background as a flat gradient with zero clouds or particles. The kernel compares each name with proc_best_name and
-// keeps 255 bytes of the list; a name with a space (the "AirPlay Receiver" app) cannot be listed, as the boot arguments
-// are split at spaces.
+// keeps 1023 bytes of the list (expanded from 255 by scripts/patch_unixnu_sm8475.py); a name with a space (the
+// "AirPlay Receiver" app) cannot be listed, as the boot arguments are split at spaces (use '+' for space).
 // ReportMemoryException is off: small daemons cross their advisory memory limits here, and it wrote a diagnostic for each
 // crossing at up to 62% of a CPU (macOS cd43/cd44).
 char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=0 "
@@ -94,9 +94,9 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
 #endif
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
 #if XNU_TARGET_OS_OSX
-    " timebase-hz=24000000 timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,AppleIDSettings,appleaccountd,accountsd,cloudd,SystemSettings,appstored,appstoreagent,appstorecomponentsd,storekitagent,App+Store,storeaccountd,storeassetd,storedownloadd,storeuid,storelegacy,ReceiptInstaller,commerce,amsaccountsd,amsengagementd,installd,system_installd,appinstalld,installcoordinationd,familycircled,passd,financed,TV,Music,AMPLibraryAgent,AMPArtworkAgent,AMPDevicesAgent"
+    " timebase-hz=24000000 timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,AppleIDSettings,appleaccountd,accountsd,cloudd,SystemSettings,appstored,appstoreagent,appstorecomponentsd,storekitagent,App+Store,storeaccountd,storeassetd,storedownloadd,storeuid,storelegacy,ReceiptInstaller,commerce,amsaccountsd,amsengagementd,installd,system_installd,appinstalld,installcoordinationd,familycircled,passd,financed,TV,Music,AMPLibraryAgent,AMPArtworkAgent,AMPDevicesAgent"
     " text-fixup0=appstoreagent,6d3388,412a009021801f91,c12a009021803391 text-fixup1=dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294"
-    " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 offline-key-events=1 gop-timed-present=0 touch-split=1 dpu-vblank=0 dpu-ubwc=2 sheng-video=1 vt-paravirt=1 log-video=0 aks-sls=3 aks-data-identity=2 aks-keybag=1 cdsp=1 cam=1 adsp=2 battery=1 audio=5 audio-smmu=1"
+    " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 offline-key-events=1 gop-timed-present=0 touch-split=1 dpu-vblank=0 dpu-ubwc=2 sheng-video=1 vt-paravirt=1 log-video=0 aks-sls=3 aks-data-identity=2 aks-keybag=1 adsp=2 battery=1 audio=5 audio-smmu=1"
     " gpu-dcvs-span=1 gpu-dcvs-min=1 gpu-dcvs-active-min=3 gpu-dcvs-display-top=0 gpu-dcvs-display-wake=1 gpu-dcvs-boost-ms=250 cpufreq-min=691 cpufreq-e-min=691 cpufreq-mem-bcm=1 cpufreq-d1-lmh-cap=0 cpufreq-frame-pct=45 cpufreq-boost-ms=350 armcpu-spi-ipi=1 armcpu-self-ipi=1 charge-auth=1 usb-sdp-ma=900"
 #endif
     ;

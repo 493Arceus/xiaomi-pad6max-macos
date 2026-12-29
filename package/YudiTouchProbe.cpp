@@ -364,7 +364,9 @@ bool geniTransfer(const uint8_t *tx, uint8_t *rx, uint32_t len) {
     gSe.w(kSpiRxTransLen, len);
     gSe.w(kGeniMCmd0, kSpiFullDuplex);
 
+    unsigned idlePolls = 0;
     while (mach_absolute_time() < deadline) {
+        const uint32_t sentBefore = sent, gotBefore = got;
         while (sent < len) {
             const uint32_t used = gSe.r(kGeniTxFifoStatus) & 0x01ffffffu;
             if (used >= gFifoDepth) break;
@@ -382,7 +384,17 @@ bool geniTransfer(const uint8_t *tx, uint8_t *rx, uint32_t len) {
             geniDrain(rx, len, &got);
             return got == len;
         }
-        spinUs(1);
+        if (sent != sentBefore || got != gotBefore) {
+            idlePolls = 0;
+            spinUs(1);
+        } else if (++idlePolls >= 64u) {
+            /* Yield off CPU during sustained SPI waits / large FW downloads so yudi-touch
+             * never triggers XNU's 1,000,000 us fixed-priority scheduler fail-safe. */
+            idlePolls = 0;
+            IOSleep(1);
+        } else {
+            spinUs(1);
+        }
     }
     geniRecover();
     return false;

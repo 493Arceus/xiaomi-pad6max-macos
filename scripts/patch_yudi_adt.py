@@ -198,7 +198,12 @@ def main() -> int:
     ap.add_argument(
         "--outside-memory",
         action="store_true",
-        help="Populate /chosen/darwinboot-memory-outside (64 zero slots) and /chosen/darwinboot-memory-outside-kept (SM8475 forbidden bands) for +1.44 GiB low-bank DRAM recovery",
+        help="Populate /chosen/darwinboot-memory-outside and darwinboot-memory-outside-kept (ONLY for UEFI FDs that implement darwinboot-memory-outside-kept!)",
+    )
+    ap.add_argument(
+        "--strip-outside-memory",
+        action="store_true",
+        help="Remove darwinboot-memory-outside* properties and restore proven high-bank dram-base=0x800000000, dram-size=0x280000000, darwinboot-memory-size=0x280000000",
     )
     ap.add_argument(
         "--verify-roundtrip",
@@ -278,6 +283,25 @@ def main() -> int:
         chosen.set_property("text-fixups", MACOS27_TEXT_FIXUPS)
         n_entries = len([x for x in MACOS27_TEXT_FIXUPS.split(b"\x00") if x])
         print(f"Set /chosen/text-fixups ({len(MACOS27_TEXT_FIXUPS)} bytes, {n_entries} entries)")
+
+    if args.outside_memory and args.strip_outside_memory:
+        raise SystemExit("ERROR: --outside-memory and --strip-outside-memory are mutually exclusive")
+
+    if args.strip_outside_memory:
+        chosen = root.find("/chosen")
+        if chosen is None:
+            chosen = AdtNode(properties=[("name", 0, b"chosen\x00")])
+            root.children.append(chosen)
+        chosen.delete_property("darwinboot-memory-outside")
+        chosen.delete_property("darwinboot-memory-outside-kept")
+        chosen.delete_property("darwinboot-memory-floor")
+        chosen.set_property("dram-base", struct.pack("<Q", 0x800000000))
+        chosen.set_property("dram-size", struct.pack("<Q", 0x280000000))
+        chosen.set_property("darwinboot-memory-size", struct.pack("<Q", 0x280000000))
+        print(
+            "Stripped /chosen/darwinboot-memory-outside* and restored safe high-bank "
+            "dram-base=0x800000000, dram-size=0x280000000, darwinboot-memory-size=0x280000000"
+        )
 
     if args.outside_memory:
         chosen = root.find("/chosen")

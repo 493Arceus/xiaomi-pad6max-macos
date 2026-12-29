@@ -22,6 +22,7 @@ os.environ.setdefault("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
 os.environ.setdefault("GCONV_PATH", "/usr/lib/aarch64-linux-gnu/gconv")
 
 sys.path.insert(0, "/opt/yudi")
+import boot_slot  # noqa: E402
 import yudi_assemble  # noqa: E402
 
 UI_BIN = "/bin/yudi-installer-ui"
@@ -52,7 +53,7 @@ def read_device_info() -> dict:
     try:
         sec = int(Path("/sys/class/block/sda/size").read_text().strip())
         gb = round(sec * 512 / (1000 ** 3))
-        disk_gb = 512 if gb > 350 else 256
+        disk_gb = 1024 if gb > 700 else (512 if gb > 350 else 256)
     except Exception:
         pass
 
@@ -90,6 +91,9 @@ class InstallerApp:
         self.connected_ssid: str | None = None
         self.proxy: str = ""
         self.cancel_evt = threading.Event()
+        self._tx_active = False
+        self._tx_phase = "idle"
+        self._gpt_damaged = False
 
         cmd = [UI_BIN, "--lang", "zh"]
         if Path(FONT_PATH).is_file():
@@ -239,6 +243,8 @@ class InstallerApp:
             def wrapped_report(step_id: str, percent: int, done_b: int = 0, total_b: int = 0, rate_bps: int | None = None, eta_s: int | None = None) -> None:
                 nonlocal cur_step
                 cur_step = step_id
+                with self.lock:
+                    self._tx_phase = step_id
                 report(step_id, percent, done_b, total_b, rate_bps, eta_s)
 
             if self.mode == "update":
@@ -253,6 +259,17 @@ class InstallerApp:
                 "reserved": [],
                 "unmarked": unmarked,
             })
+        except boot_slot.Damaged as e:
+            traceback.print_exc()
+            with self.lock:
+                self._gpt_damaged = True
+            self.send({
+                "screen": "error",
+                "step": cur_step,
+                "detail": boot_slot.DAMAGED.format(err=e)[:400],
+                "log": str(LOG_PATH),
+                "no_reboot": True,
+            })
         except Exception as e:
             traceback.print_exc()
             self.send({
@@ -261,6 +278,10 @@ class InstallerApp:
                 "detail": str(e)[:400],
                 "log": str(LOG_PATH),
             })
+        finally:
+            with self.lock:
+                self._tx_active = False
+                self._tx_phase = "idle"
 
     def loop(self) -> int:
         self.show_welcome()
@@ -299,21 +320,45 @@ class InstallerApp:
             elif act == "check_update":
                 self.show_welcome(update_check={"state": "up_to_date", "version": VERSION})
             elif act == "confirm":
+                with self.lock:
+                    if self._tx_active or self._gpt_damaged:
+                        print(f"[ui->backend] ignored duplicate/blocked confirm (active={self._tx_active}, damaged={self._gpt_damaged})", flush=True)
+                        continue
+                    self._tx_active = True
+                    self._tx_phase = "check"
                 threading.Thread(target=self.run_transaction_bg, daemon=True).start()
             elif act == "back":
+                with self.lock:
+                    if self._tx_active or self._gpt_damaged:
+                        continue
                 if self.cur_screen == "confirm":
                     self.show_wifi()
                 else:
                     self.show_welcome()
             elif act == "change_network":
+                with self.lock:
+                    if self._tx_active and self._tx_phase not in ("check", "download"):
+                        print(f"[ui->backend] ignored change_network during {self._tx_phase} phase", flush=True)
+                        continue
                 self.cancel_evt.set()
                 self.show_wifi()
             elif act == "retry":
+                with self.lock:
+                    if self._tx_active or self._gpt_damaged:
+                        continue
                 self.show_welcome()
             elif act == "reboot":
+                with self.lock:
+                    if self._gpt_damaged:
+                        print("[ui->backend] BLOCKED reboot because GPT rollback failed (boot_slot.Damaged)", flush=True)
+                        continue
                 subprocess.run(["sync"])
                 subprocess.run(["reboot", "-f"])
             elif act == "poweroff":
+                with self.lock:
+                    if self._gpt_damaged:
+                        print("[ui->backend] BLOCKED poweroff because GPT rollback failed (boot_slot.Damaged)", flush=True)
+                        continue
                 subprocess.run(["sync"])
                 subprocess.run(["poweroff", "-f"])
         return self.ui.wait()

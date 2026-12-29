@@ -122,9 +122,11 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
             "    for(size_t i=0;i<count;++i)\n"
             "        for(uint64_t at=0;at<spans[i].bytes;at+=GpuPageSize)\n"
             "            pmap_set_cache_attributes(ppnum_t((spans[i].physical+at)/GpuPageSize),write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);",
-            "    /* All of them first: a physically contiguous run can cross a hole in DRAM. */\n"
+            "    /* All of them first: a physically contiguous run can cross a hole in DRAM.\n"
+            "     * Require full PAGE_SIZE alignment on both base and span length so 16 KiB XNU never\n"
+            "     * widens write-combine attributes onto unrelated adjacent 4 KiB sub-pages. */\n"
             "    for(size_t i=0;i<count;++i) {\n"
-            "        if(spans[i].physical%PAGE_SIZE)return kIOReturnBadArgument;\n"
+            "        if((spans[i].physical%PAGE_SIZE) || (spans[i].bytes%PAGE_SIZE))return kIOReturnBadArgument;\n"
             "        for(uint64_t at=0;at<spans[i].bytes;at+=PAGE_SIZE)if(!pmap_valid_address(spans[i].physical+at))return kIOReturnBadArgument;\n"
             "    }\n"
             "    for(size_t i=0;i<count;++i)\n"
@@ -180,6 +182,10 @@ KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
         (
             "    shared_=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,bytes,GpuPageSize);",
             "    shared_=IOBufferMemoryDescriptor::inTaskWithOptions(nullptr,options,bytes,GPU_CPU_PAGE_SIZE);",
+        ),
+        (
+            "    if(!task || !address || address%GpuPageSize || !sizeFits(bytes,bits) || address>UINT64_MAX-bytes)return kIOReturnBadArgument;",
+            "    if(!task || !address || (address%GPU_CPU_PAGE_SIZE) || (bytes%GPU_CPU_PAGE_SIZE) || !sizeFits(bytes,bits) || address>UINT64_MAX-bytes)return kIOReturnBadArgument;",
         ),
     ],
     "kernel/GpuResidency.cpp": [

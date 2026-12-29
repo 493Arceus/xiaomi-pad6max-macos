@@ -759,6 +759,15 @@ jobs:
           print(f"Unprelinked __DATA vmsize = {data_sz:#x} ({data_sz / 1048576:.3f} MiB)")
           assert 0 < data_sz <= 0x280000, f"LETHAL: unprelinked __DATA {data_sz:#x} > 0x280000 (spills into __NATIVE_DATA!)"
           assert b"uefi-watchdog=0" in kb, "Missing uefi-watchdog=0 in PE_builtin_boot_args"
+          bidx = kb.find(b"owner-staged-apps=1")
+          assert bidx >= 0, "Missing PE_builtin_boot_args in unprelinked kernel"
+          builtin_str = kb[bidx : kb.index(b"\x00", bidx)].decode("ascii", "ignore")
+          builtin_toks = set(builtin_str.split())
+          assert "cdsp=1" not in builtin_toks and "cam=1" not in builtin_toks, (
+              f"FATAL: PE_builtin_boot_args silently enables unverified peripherals: {builtin_str}"
+          )
+          assert b"App+Store" in kb and b"AMPDevicesAgent" in kb, "Missing full vmm-hide list in unprelinked kernel"
+          assert b"[YUDI-TURNIP] starting GPU hang recovery" in kb, "Missing TurnipMetal GPU hang recovery in kernel"
           PYDATA
 
           # Build updated 4K ShengAudio.driver with responsive perceptual volume curve (fixes barely-audible bars 1-5)

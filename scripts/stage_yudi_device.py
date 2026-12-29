@@ -341,6 +341,7 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "        if (OSData *dd = OSData::withBytes(&chipDid, sizeof(chipDid))) { accelerator->setProperty(\"device-id\", dd); dd->release(); }\n"
         "        if (OSData *dt = OSData::withBytes(\"sgx\", 4)) { accelerator->setProperty(\"device_type\", dt); dt->release(); }\n"
         "    }\n"
+        "    IOService *origAttachParent = attachParent;\n"
         "    IOService *gpuNode = new IOService;\n"
         "    if (gpuNode && gpuNode->init()) {\n"
         "        gpuNode->setName(\"sgx\");\n"
@@ -349,7 +350,12 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "    const bool gpuNodeUp = (attachParent == gpuNode);\n"
         "    OSSafeReleaseNULL(gpuNode);\n"
         "#endif\n"
-        "    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}\n"
+        "    if (!accelerator->attach(attachParent)) {\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "        if (gpuNodeUp) attachParent->detach(origAttachParent);\n"
+        "#endif\n"
+        "        accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;\n"
+        "    }\n"
         "    if (useTurnip) {\n"
         "        const uint32_t id1 = native_gpu_context.id1;\n"
         "        const size_t smmuPage = (id1 >> 31) ? 0x10000u : 0x1000u;\n"
@@ -369,6 +375,9 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "            if (hasIbs && context != 0u) gRing.useContext(context);\n"
         "            return gRing.submitFramed(words, count, fence);\n"
         "        };\n"
+        "        auto restartGpu = [](uint32_t completed) -> IOReturn {\n"
+        "            return gpuRestart(nullptr, &gRing, completed);\n"
+        "        };\n"
         "        YudiTurnipHw thw{};\n"
         "        thw.smmuBase = gSmmuMap ? reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()) : nullptr;\n"
         "        thw.smmuBytes = kSmmuWindow;\n"
@@ -385,6 +394,7 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "        thw.installTtbr0 = installTtbr0;\n"
         "        thw.ringSubmitRaw = submitRaw;\n"
         "        thw.ringSubmitFramed = submitFramed;\n"
+        "        thw.restartGpu = restartGpu;\n"
         "        thw.chipId = gDeviceInfo.chip_id;\n"
         "        thw.hbb = gDeviceInfo.highest_bank_bit;\n"
         "        thw.ioCoherent = (&native_adreno_io_coherent && native_adreno_io_coherent != 0u);\n"
@@ -394,6 +404,9 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "        if (tst != kIOReturnSuccess) {\n"
         "            IOLog(\"[YUDI-GPU-METAL] TurnipMetal start failed: 0x%x\\n\", unsigned(tst));\n"
         "            accelerator->detach(attachParent);\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "            if (gpuNodeUp) attachParent->detach(origAttachParent);\n"
+        "#endif\n"
         "            accelerator->release();\n"
         "            gMetalStatus = tst;\n"
         "            return;\n"
@@ -718,7 +731,7 @@ BOOT_LOG_BOOTLOADER_MARK_REPLS: list[tuple[str, str]] = [
         "  if ((autoreset || inherited) && &boot_reset_probe &&\n"
         "      boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text) == 0) {\n"
         "    if (autoreset && &boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);\n"
-        "    if (&boot_reset_watchdog) {\n"
+        "    if (inherited && &boot_reset_watchdog) {\n"
         "      boot_reset_watchdog(autoreset ? autoreset + 30 : 0, boot_log_reset_watchdog, sizeof boot_log_reset_watchdog);\n"
         "      IOLog(\"[YUDI-WDT] arm autoreset=%u inherited=%u -> %s\\n\", autoreset, inherited, boot_log_reset_watchdog);\n"
         "    }\n"
@@ -1679,16 +1692,19 @@ def stage_device(
 
     # Stage TurnipMetal kernel core (patched for 16 KiB XNU + TurnipDeviceUserClient + C++17)
     tm_src = turnip_dir if (turnip_dir and (turnip_dir / "kernel" / "GpuDevice.cpp").is_file()) else (ws_root / "TurnipMetal")
-    if (tm_src / "kernel" / "GpuDevice.cpp").is_file() and (tm_src / "gpu_abi.h").is_file():
-        tm_dst = yudi_dev / "drivers" / "TurnipMetal"
-        tm_dst.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(tm_src / "gpu_abi.h", tm_dst / "gpu_abi.h")
-        shutil.copytree(tm_src / "kernel", tm_dst / "kernel", dirs_exist_ok=True)
-        subprocess.run(
-            [sys.executable, str(yudi_lab / "scripts" / "patch_turnipmetal_a730.py"), "--dir", str(tm_dst), "--mode", "kernel"],
-            check=True,
+    if not ((tm_src / "kernel" / "GpuDevice.cpp").is_file() and (tm_src / "gpu_abi.h").is_file()):
+        raise RuntimeError(
+            f"Missing TurnipMetal kernel core at {tm_src} (pass --turnip-dir or clone TurnipMetal into {ws_root / 'TurnipMetal'})"
         )
-        print(f"Staged TurnipMetal kernel core at {tm_dst}")
+    tm_dst = yudi_dev / "drivers" / "TurnipMetal"
+    tm_dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(tm_src / "gpu_abi.h", tm_dst / "gpu_abi.h")
+    shutil.copytree(tm_src / "kernel", tm_dst / "kernel", dirs_exist_ok=True)
+    subprocess.run(
+        [sys.executable, str(yudi_lab / "scripts" / "patch_turnipmetal_a730.py"), "--dir", str(tm_dst), "--mode", "kernel"],
+        check=True,
+    )
+    print(f"Staged TurnipMetal kernel core at {tm_dst}")
 
     pol_src = yudi_lab / "policies" / "macos-27.3-26C5035r"
     if pol_src.is_dir():
