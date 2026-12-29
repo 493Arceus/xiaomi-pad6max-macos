@@ -317,6 +317,10 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "        }",
     ),
     (
+        "void publishMetal() {",
+        "IOReturn gpuRestart(void *, NativeAdrenoRing *, uint32_t);\nvoid publishMetal() {",
+    ),
+    (
         "    accelerator->setProperty(\"MetalPluginName\", \"NativeAdrenoMetal\");\n"
         "    // Every process that opens this accelerator gets it in place of the sandbox verdict (\"*\", patches/xnu/zzw-native-adreno-sandbox-grant.patch):\n"
         "    // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.\n"
