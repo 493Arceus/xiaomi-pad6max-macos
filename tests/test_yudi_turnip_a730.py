@@ -199,7 +199,7 @@ class YudiTurnipA730Tests(unittest.TestCase):
                 ignore=shutil.ignore_patterns(".git", "build", "inputs"),
             )
             changed1 = tm_patch.patch_turnipmetal(dst, "all")
-            self.assertEqual(changed1, 10, "Expected all 10 TurnipMetal files patched")
+            self.assertEqual(changed1, 11, "Expected all 11 TurnipMetal files patched")
             changed2 = tm_patch.patch_turnipmetal(dst, "all")
             self.assertEqual(changed2, 0, "patch_turnipmetal must be 100% idempotent")
 
@@ -223,6 +223,9 @@ class YudiTurnipA730Tests(unittest.TestCase):
 
             mb = (dst / "tools/metal_backend.py").read_text(encoding="utf-8")
             self.assertIn("GENERATION = '<A7XX>'", mb)
+
+            mc = (dst / "compiler/machine_code.cpp").read_text(encoding="utf-8")
+            self.assertIn("k.real_wavesize = IR3_SINGLE_ONLY;", mc)
 
             # Verify kernel 16K + dual-backend + C++17
             uc = (dst / "kernel/GpuUserClient.cpp").read_text(encoding="utf-8")

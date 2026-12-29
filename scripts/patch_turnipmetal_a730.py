@@ -88,6 +88,20 @@ USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
             "GENERATION = '<A7XX>'",
         ),
     ],
+    "compiler/machine_code.cpp": [
+        (
+            "        tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);\n"
+            "        const unsigned width = state->info.threadsize_base * (k.real_wavesize == IR3_DOUBLE_ONLY ? 2 : 1);",
+            "        tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);\n"
+            "        /* A730 (a7xx_gen1) exposes double_threadsize (128) and returns IR3_SINGLE_OR_DOUBLE here;\n"
+            "         * pin to IR3_SINGLE_ONLY (64) so ir3's compiled wave width matches splitWaves(s, 64, 32). */\n"
+            "        if (k.real_wavesize == IR3_SINGLE_OR_DOUBLE) {\n"
+            "            k.api_wavesize = IR3_SINGLE_ONLY;\n"
+            "            k.real_wavesize = IR3_SINGLE_ONLY;\n"
+            "        }\n"
+            "        const unsigned width = state->info.threadsize_base * (k.real_wavesize == IR3_DOUBLE_ONLY ? 2 : 1);",
+        ),
+    ],
 }
 
 KERNEL_REPLS: dict[str, list[tuple[str, str]]] = {
