@@ -56,24 +56,45 @@ int main() {
     YudiA730Rings rings;
     assert(rings.init(&hw, fakeSubmit, fakeCompleted));
 
-    // 1. Submit 2 IBs on Desktop (ring 0)
+    // 1. Submit 2 IBs on Desktop (ring 0), second with GpuIbBegins -> emits BR/BV CP_THREAD_CONTROL sync pair
     GpuIb ibs[2] = {
         {0x100010000ull, 64u, GpuIbBegins},
-        {0x100020000ull, 128u, 0u},
+        {0x100020000ull, 128u, GpuIbBegins},
     };
     uint32_t seq0 = 0;
     assert(rings.submit(GpuRings::Desktop, 7u, ibs, 2u, &seq0) == kIOReturnSuccess);
     assert(seq0 == 1u);
     assert(hw.lastCtx == 7u && hw.lastHasIbs);
-    assert(hw.lastWords.size() == 8u);
-    // Verify PM4 Type-7 CP_INDIRECT_BUFFER (0x3f, count=3)
+    assert(hw.lastWords.size() == 12u);
+    // Verify PM4 Type-7 CP_INDIRECT_BUFFER (0x3f, count=3), then CP_THREAD_CONTROL SYNC|BR + BOTH, then IB 2
     assert((hw.lastWords[0] >> 28) == 7u);
     assert(((hw.lastWords[0] >> 16) & 0x7fu) == 0x3fu);
     assert((hw.lastWords[0] & 0x3fffu) == 3u);
     assert(hw.lastWords[1] == 0x00010000u);
     assert(hw.lastWords[2] == 0x1u);
     assert(hw.lastWords[3] == 64u);
-    assert(hw.lastWords[7] == 128u);
+    assert(((hw.lastWords[4] >> 16) & 0x7fu) == 0x17u && hw.lastWords[5] == ((1u << 31) | 1u));
+    assert(((hw.lastWords[6] >> 16) & 0x7fu) == 0x17u && hw.lastWords[7] == 3u);
+    assert(((hw.lastWords[8] >> 16) & 0x7fu) == 0x3fu && hw.lastWords[11] == 128u);
+    assert(rings.current() == GpuRings::Desktop);
+    assert(rings.completed(GpuRings::Desktop) == 0u);
+
+    // 1b. Submit 2 IBs where 2nd IB does NOT have GpuIbBegins -> no extra sync packets
+    GpuIb ibsCont[2] = {
+        {0x100010000ull, 32u, GpuIbBegins},
+        {0x100020000ull, 48u, 0u},
+    };
+    uint32_t seq0b = 0;
+    assert(rings.submit(GpuRings::Desktop, 7u, ibsCont, 2u, &seq0b) == kIOReturnSuccess);
+    assert(seq0b == 2u && hw.lastWords.size() == 8u);
+    hw.hwDone = 102u;
+    assert(rings.completed(GpuRings::Desktop) == 2u);
+    // Reset baseline for subsequent assertions
+    hw.nextHwFence = 100u;
+    hw.hwDone = 100u;
+    assert(rings.init(&hw, fakeSubmit, fakeCompleted));
+    assert(rings.submit(GpuRings::Desktop, 7u, ibsCont, 2u, &seq0) == kIOReturnSuccess);
+    assert(seq0 == 1u && hw.lastWords.size() == 8u);
     assert(rings.current() == GpuRings::Desktop);
     assert(rings.completed(GpuRings::Desktop) == 0u);
 
@@ -190,6 +211,7 @@ class YudiTurnipA730Tests(unittest.TestCase):
 
             rec = (dst / "backend/record.cc").read_text(encoding="utf-8")
             self.assertIn("CP_ALWAYS_ON_COUNTER(A7XX)", rec)
+            self.assertNotIn("CP_BARRIER", rec)
             self.assertIn("REG_A6XX_PC_CNTL", rec)
             self.assertIn("REG_A7XX_VPC_PC_CNTL", rec)
             self.assertIn("REG_A6XX_PC_RESTART_INDEX", rec)

@@ -35,7 +35,15 @@ USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
     ],
     "backend/record.cc": [
         (
+            "    if (afterWork) {\n"
+            "        tu_cs_emit_wfi(cs);\n"
+            "        tu_cs_emit_pkt7(cs, CP_BARRIER, 1);\n"
+            "        tu_cs_emit(cs, 1);\n"
+            "    }\n"
             "    cs->reg_to_mem(to, CP_ALWAYS_ON_COUNTER(A8XX));",
+            "    if (afterWork) {\n"
+            "        tu_cs_emit_wfi(cs);\n"
+            "    }\n"
             "    cs->reg_to_mem(to, CP_ALWAYS_ON_COUNTER(A7XX));",
         ),
         (

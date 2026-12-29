@@ -48,7 +48,10 @@ public:
 
     static constexpr unsigned kQueueCap = 256u;
     static constexpr uint32_t kPm4Nop = 0x10u;
+    static constexpr uint32_t kPm4ThreadControl = 0x17u;
     static constexpr uint32_t kPm4IndirectBuffer = 0x3fu;
+    static constexpr uint32_t kThreadSyncBr = (1u << 31) | 1u;
+    static constexpr uint32_t kThreadBoth = 3u;
 
     bool init(void *ctx, SubmitFn submitFn, CompletedFn completedFn) {
         if (!submitFn || !completedFn) return false;
@@ -59,6 +62,8 @@ public:
         stopped_ = false;
         lastRing_ = Desktop;
         submits_ = 0u;
+        traceCount_ = 0u;
+        for (unsigned i = 0; i < 4u; ++i) trace_[i] = {};
         for (unsigned r = 0; r < Count; ++r) {
             rings_[r] = {};
             __atomic_store_n(&completedSeq_[r], 0u, __ATOMIC_RELEASE);
@@ -83,6 +88,14 @@ public:
             words_[n++] = 0u;
         } else {
             for (unsigned i = 0; i < count; ++i) {
+                /* Between consecutive command buffers in one GpuSubmit, synchronize BR & BV on the ring
+                 * (matching A830Rings::submit / NativeAdrenoRing::between) so BV never deadlocks inside an IB. */
+                if (i && (ibs[i].flags & GpuIbBegins)) {
+                    if (!yudiPm4Type7(kPm4ThreadControl, 1u, &words_[n++])) return kIOReturnInternalError;
+                    words_[n++] = kThreadSyncBr;
+                    if (!yudiPm4Type7(kPm4ThreadControl, 1u, &words_[n++])) return kIOReturnInternalError;
+                    words_[n++] = kThreadBoth;
+                }
                 if (!yudiPm4Type7(kPm4IndirectBuffer, 3u, &words_[n++])) return kIOReturnInternalError;
                 words_[n++] = uint32_t(ibs[i].iova);
                 words_[n++] = uint32_t(ibs[i].iova >> 32);
@@ -104,6 +117,15 @@ public:
             rs.entries[idx] = {hwFence, logicalSeq, now};
             ++rs.tail;
             lastRing_ = ring;
+            TraceEntry &tr = trace_[traceCount_ & 3u];
+            tr.ring = ring;
+            tr.context = context;
+            tr.hwFence = hwFence;
+            tr.ibCount = count;
+            tr.ib0Iova = count ? ibs[0].iova : 0ull;
+            tr.ib0Dwords = count ? ibs[0].dwords : 0u;
+            tr.ib0Flags = count ? ibs[0].flags : 0u;
+            ++traceCount_;
         }
         __atomic_fetch_add(&submits_, 1u, __ATOMIC_RELAXED);
         *seq = logicalSeq;
@@ -151,11 +173,43 @@ public:
 
     uint32_t submitCount() const { return __atomic_load_n(&submits_, __ATOMIC_RELAXED); }
 
+    size_t describeRecent(char *out, size_t cap) {
+        if (!out || cap < 2u) return 0u;
+        TraceEntry snap[4]{};
+        uint32_t count = 0u;
+        {
+            GpuHeld held(spin_);
+            count = traceCount_;
+            const unsigned show = count < 4u ? count : 4u;
+            for (unsigned i = 0; i < show; ++i) snap[i] = trace_[(count - show + i) & 3u];
+        }
+        const unsigned show = count < 4u ? count : 4u;
+        size_t used = 0u;
+        for (unsigned i = 0; i < show && used + 1u < cap; ++i) {
+            const int n = snprintf(out + used, cap - used,
+                                   "sub[%u] r=%u ctx=%u hw=%u n=%u ib0=0x%llx:%u f=0x%x\n",
+                                   count - show + i, snap[i].ring, snap[i].context, snap[i].hwFence,
+                                   snap[i].ibCount, (unsigned long long)snap[i].ib0Iova,
+                                   snap[i].ib0Dwords, snap[i].ib0Flags);
+            if (n > 0) used += size_t(n) < cap - used ? size_t(n) : cap - used - 1u;
+        }
+        return used;
+    }
+
 private:
     struct Entry {
         uint32_t hwFence;
         uint32_t logicalSeq;
         uint64_t submittedAt;
+    };
+    struct TraceEntry {
+        uint32_t ring;
+        uint32_t context;
+        uint32_t hwFence;
+        uint32_t ibCount;
+        uint64_t ib0Iova;
+        uint32_t ib0Dwords;
+        uint32_t ib0Flags;
     };
     struct RingState {
         Entry entries[kQueueCap];
@@ -195,7 +249,9 @@ private:
     RingState rings_[Count]{};
     uint32_t completedSeq_[Count]{};
     uint64_t used_[Count]{};
-    uint32_t words_[GpuMaxIbs * 4]{};
+    uint32_t words_[GpuMaxIbs * 8]{};
+    TraceEntry trace_[4]{};
+    uint32_t traceCount_ = 0u;
     GpuTimes switches_{};
     unsigned lastRing_ = Desktop;
     uint32_t submits_ = 0u;
@@ -577,12 +633,52 @@ extern "C" size_t yudi_turnip_describe(char *out, size_t cap) {
         out[0] = 0;
         return 0u;
     }
+    auto append = [&](int n) {
+        if (n > 0) used += size_t(n) < cap - used ? size_t(n) : cap - used - 1u;
+    };
     size_t used = 0u;
-    const int hdr = snprintf(out, cap, "turnip active=1 submits=%u dwakes=%u fault=%u\n",
-                             gTurnip.rings ? gTurnip.rings->submitCount() : 0u,
-                             __atomic_load_n(&gTurnip.displayWakes, __ATOMIC_RELAXED),
-                             __atomic_load_n(&gTurnip.faulted, __ATOMIC_ACQUIRE));
-    if (hdr > 0) used += size_t(hdr) < cap ? size_t(hdr) : cap - 1u;
+    append(snprintf(out, cap, "turnip active=1 submits=%u dwakes=%u fault=%u\n",
+                    gTurnip.rings ? gTurnip.rings->submitCount() : 0u,
+                    __atomic_load_n(&gTurnip.displayWakes, __ATOMIC_RELAXED),
+                    __atomic_load_n(&gTurnip.faulted, __ATOMIC_ACQUIRE)));
+    const bool sleeping = (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u);
+    if (!sleeping && gTurnip.hw.gpuRd && used + 1u < cap) {
+        auto rd = gTurnip.hw.gpuRd;
+        const uint32_t rbbm = rd(0x0210u), int0 = rd(0x0201u);
+        const uint32_t hwf = rd(0x0821u), cpst1 = rd(0x0825u), prot = rd(0x0824u);
+        const uint32_t rptr = rd(0x0806u), wptr = rd(0x0807u), bvRptr = rd(0x0a66u);
+        const uint64_t ib1 = (uint64_t(rd(0x0929u)) << 32) | rd(0x0928u);
+        const uint32_t ib1Rem = rd(0x092au);
+        const uint64_t ib2 = (uint64_t(rd(0x092cu)) << 32) | rd(0x092bu);
+        const uint32_t ib2Rem = rd(0x092du);
+        const uint64_t bvIb1 = (uint64_t(rd(0x0a6eu)) << 32) | rd(0x0a6du);
+        const uint32_t bvIb1Rem = rd(0x0a70u);
+        const volatile uint32_t *m = gTurnip.hw.memptrsCpu;
+        const uint32_t m0 = m ? __atomic_load_n(&m[0], __ATOMIC_ACQUIRE) : 0u;
+        const uint32_t m1 = m ? __atomic_load_n(&m[1], __ATOMIC_ACQUIRE) : 0u;
+        const uint32_t m2 = m ? __atomic_load_n(&m[2], __ATOMIC_ACQUIRE) : 0u;
+        const uint32_t m3 = m ? __atomic_load_n(&m[3], __ATOMIC_ACQUIRE) : 0u;
+        append(snprintf(out + used, cap - used,
+                        "hw rbbm=0x%x int0=0x%x hwf=0x%x cpst1=0x%x prot=0x%x rb=%u/%u bv_rb=%u mem=%u/%u/%u/%u\n",
+                        rbbm, int0, hwf, cpst1, prot, rptr, wptr, bvRptr, m0, m1, m2, m3));
+        if (used + 1u < cap) {
+            append(snprintf(out + used, cap - used,
+                            "ib br1=0x%llx:%u br2=0x%llx:%u bv1=0x%llx:%u\n",
+                            (unsigned long long)ib1, ib1Rem,
+                            (unsigned long long)ib2, ib2Rem,
+                            (unsigned long long)bvIb1, bvIb1Rem));
+        }
+        if (gTurnip.hw.smmuBase && gTurnip.hw.cb0Offset + 0x70u <= gTurnip.hw.smmuBytes && used + 1u < cap) {
+            const volatile uint32_t *cb = reinterpret_cast<const volatile uint32_t *>(gTurnip.hw.smmuBase + gTurnip.hw.cb0Offset);
+            const uint32_t fsr = cb[0x58u / 4u], syn0 = cb[0x68u / 4u];
+            const uint64_t far = (uint64_t(cb[0x64u / 4u]) << 32) | cb[0x60u / 4u];
+            const uint64_t ttbr0 = (uint64_t(cb[0x24u / 4u]) << 32) | cb[0x20u / 4u];
+            append(snprintf(out + used, cap - used,
+                            "smmu fsr=0x%x far=0x%llx syn0=0x%x ttbr0=0x%llx\n",
+                            fsr, (unsigned long long)far, syn0, (unsigned long long)ttbr0));
+        }
+    }
+    if (gTurnip.rings && used + 1u < cap) used += gTurnip.rings->describeRecent(out + used, cap - used);
     if (used + 1u < cap) used += gTurnip.device->describe(out + used, cap - used);
     return used;
 }
