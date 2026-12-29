@@ -63,9 +63,11 @@ USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
             "@property (nonatomic, readonly, nullable) MTLTensorAuxiliaryPlaneDescriptorMap *auxiliaryPlanes;",
             "#if !defined(__MAC_OS_X_VERSION_MAX_ALLOWED) || __MAC_OS_X_VERSION_MAX_ALLOWED < 270000\n"
             "@interface MTLTensorAuxiliaryPlaneDescriptorMap : NSObject\n"
+            "#else\n"
+            "@interface MTLTensorAuxiliaryPlaneDescriptorMap (SPI)\n"
+            "#endif\n"
             "@property (nonatomic, readonly) BOOL isEmpty;\n"
             "@end\n"
-            "#endif\n"
             "@interface MTLTensorDescriptor (SPI)\n"
             "#if !defined(__MAC_OS_X_VERSION_MAX_ALLOWED) || __MAC_OS_X_VERSION_MAX_ALLOWED < 270000\n"
             "@property (nonatomic, readonly, nullable) MTLTensorAuxiliaryPlaneDescriptorMap *auxiliaryPlanes;\n"
