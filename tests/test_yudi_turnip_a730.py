@@ -178,7 +178,7 @@ class YudiTurnipA730Tests(unittest.TestCase):
                 ignore=shutil.ignore_patterns(".git", "build", "inputs"),
             )
             changed1 = tm_patch.patch_turnipmetal(dst, "all")
-            self.assertEqual(changed1, 9, "Expected all 9 TurnipMetal files patched")
+            self.assertEqual(changed1, 10, "Expected all 10 TurnipMetal files patched")
             changed2 = tm_patch.patch_turnipmetal(dst, "all")
             self.assertEqual(changed2, 0, "patch_turnipmetal must be 100% idempotent")
 

@@ -481,6 +481,7 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
                 raise RuntimeError(f"{name}: size mismatch ({got_sz} != {plain_sz})")
 
         # Hash window directly off UFS via /dev/loop1 with native ARM64 C vroot_fast!
+        subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
         subprocess.run(["/bin/losetup", "-r", "-o", str(win_off), "--sizelimit", str(plain_sz), "/dev/loop1", str(ud)], check=True)
         try:
             vroot_tbl = work / f"{name}.vroot"
@@ -676,6 +677,7 @@ def run_install(report, cancel_evt) -> bool:
     """
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(WORK / "boot-out", ignore_errors=True)
     report("check", 5)
     dtb = extract_stock_dtb_from_vendor_boot(slot, WORK / "yudi-stock.dtb")
 

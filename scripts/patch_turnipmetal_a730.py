@@ -54,6 +54,24 @@ USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
             '- (NSString *)productName { return @"730"; }',
         ),
     ],
+    "driver/MetalSPI.h": [
+        (
+            "@interface MTLTensorAuxiliaryPlaneDescriptorMap : NSObject\n"
+            "@property (nonatomic, readonly) BOOL isEmpty;\n"
+            "@end\n"
+            "@interface MTLTensorDescriptor (SPI)\n"
+            "@property (nonatomic, readonly, nullable) MTLTensorAuxiliaryPlaneDescriptorMap *auxiliaryPlanes;",
+            "#if !defined(__MAC_OS_X_VERSION_MAX_ALLOWED) || __MAC_OS_X_VERSION_MAX_ALLOWED < 270000\n"
+            "@interface MTLTensorAuxiliaryPlaneDescriptorMap : NSObject\n"
+            "@property (nonatomic, readonly) BOOL isEmpty;\n"
+            "@end\n"
+            "#endif\n"
+            "@interface MTLTensorDescriptor (SPI)\n"
+            "#if !defined(__MAC_OS_X_VERSION_MAX_ALLOWED) || __MAC_OS_X_VERSION_MAX_ALLOWED < 270000\n"
+            "@property (nonatomic, readonly, nullable) MTLTensorAuxiliaryPlaneDescriptorMap *auxiliaryPlanes;\n"
+            "#endif",
+        ),
+    ],
     "tools/metal_backend.py": [
         (
             "GENERATION = '<A8XX>'",
