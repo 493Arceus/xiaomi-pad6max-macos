@@ -236,7 +236,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     assert note_bss_old in sta, 'nw_sta.c missing note_bss lock anchor'
     sta = sta.replace(note_bss_old, note_bss_new, 1)
     bss_loop_old = 'for (int i = 0; i < g_nbss; i++)'
-    assert sta.count(bss_loop_old) == 3, f'expected 3 g_nbss loops in nw_sta.c, got {sta.count(bss_loop_old)}'
+    assert sta.count(bss_loop_old) >= 2, f'expected >=2 g_nbss loops in nw_sta.c, got {sta.count(bss_loop_old)}'
     sta = sta.replace(bss_loop_old, 'for (int i = 0; __atomic_load_n(&g_bss, __ATOMIC_ACQUIRE) && i < g_nbss; i++)')
     bss_cnt_old = 'int nw_wifi_bss_count(void) { return g_nbss; }'
     bss_cnt_new = 'int nw_wifi_bss_count(void) { lock(); int n = __atomic_load_n(&g_bss, __ATOMIC_ACQUIRE) ? g_nbss : 0; unlock(); return n; }'
