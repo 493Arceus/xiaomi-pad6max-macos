@@ -218,6 +218,21 @@ class TestInstallerV110Regression(unittest.TestCase):
         seed_src = (REPO / "installer/backend/yudi_data_seed.py").read_text(encoding="utf-8")
         self.assertIn(f'"{prog}"', seed_src)
 
+    def test_data_seed_auto_login_virtual_keyboard_and_no_disabled_securetoken(self) -> None:
+        import yudi_data_seed as yds
+        seed_src = (REPO / "installer/backend/yudi_data_seed.py").read_text(encoding="utf-8")
+        code_only = "\n".join(l for l in seed_src.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("DisabledTags;SecureToken", code_only)
+        self.assertIn('"autoLoginUser"', code_only)
+        self.assertIn("encode_kcpassword", code_only)
+        self.assertIn("virtualKeyboardOnOff", code_only)
+        self.assertIn("virtualKeyboardEnabledByAccessibility", code_only)
+        # Verify kcpassword encoding round-trips exact 12-byte padded XOR for "1234"
+        enc = yds.encode_kcpassword("1234")
+        self.assertEqual(len(enc), 12)
+        dec = bytes(b ^ yds.KCPASSWORD_KEY[i % len(yds.KCPASSWORD_KEY)] for i, b in enumerate(enc))
+        self.assertEqual(dec.split(b"\x00", 1)[0], b"1234")
+
 
 if __name__ == "__main__":
     unittest.main()
