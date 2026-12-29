@@ -42,12 +42,25 @@ def interface():
         time.sleep(0.25)
 
 
+def ensure_mac_address(ifname):
+    """Xiaomi's own bd_m80.elf holds an all-zero MAC; assign a valid locally-administered MAC so link up succeeds."""
+    addr_path = Path('/sys/class/net') / ifname / 'address'
+    try:
+        if not int(addr_path.read_text().strip().replace(':', ''), 16):
+            raw = bytearray(os.urandom(6))
+            raw[0] = (raw[0] & 0xFC) | 0x02
+            subprocess.run(['ip', 'link', 'set', ifname, 'address', raw.hex(':')], check=True)
+    except OSError:
+        pass
+
+
 class Supplicant:
     def __init__(self, ifname):
         self.ifname = ifname
         if not (CTRL / ifname).exists():
             CONF.parent.mkdir(parents=True, exist_ok=True)
             CONF.write_text(f'ctrl_interface={CTRL}\nupdate_config=0\n')
+            ensure_mac_address(ifname)
             subprocess.run(['ip', 'link', 'set', ifname, 'up'], check=True)
             subprocess.run(['wpa_supplicant', '-B', '-i', ifname, '-c', CONF, '-P', '/run/wpa_supplicant.pid'],
                            check=True, stdout=subprocess.DEVNULL)
@@ -98,6 +111,22 @@ def bars(dbm):
     return 0 if dbm <= -90 else 1 if dbm <= -80 else 2 if dbm <= -70 else 3 if dbm <= -60 else 4
 
 
+def heard(wpa):
+    """Paginate every BSS from wpa_supplicant (SCAN_RESULTS truncates silently at 4096 B,
+    dropping 5 GHz APs in dense environments; ported from liuqin installer/tablet/net.py)."""
+    first = 0
+    while True:
+        reply = wpa.request(f'BSS RANGE={first}- MASK=0x21881')
+        entries = [
+            dict(line.split('=', 1) for line in entry.splitlines() if '=' in line)
+            for entry in re.split(r'^(?:====|####)$', reply, flags=re.M)[:-1]
+        ]
+        if not entries:
+            return
+        yield from entries
+        first = int(entries[-1]['id']) + 1
+
+
 def scan(wpa):
     wpa.request('ATTACH')
     if wpa.request('SCAN') not in ('OK', 'FAIL-BUSY'):
@@ -108,11 +137,11 @@ def scan(wpa):
         if event and event.startswith('CTRL-EVENT-SCAN-RESULTS'):
             break
     best = {}
-    for line in wpa.request('SCAN_RESULTS').splitlines()[1:]:
-        fields = line.split('\t')
-        if len(fields) < 5 or not fields[4]:
+    for one in heard(wpa):
+        ssid = unescape(one.get('ssid', ''))
+        if not ssid.strip('\0 ') or 'level' not in one:
             continue
-        ssid, level, flags = unescape(fields[4]), int(fields[2]), fields[3]
+        level, flags = int(one['level']), one.get('flags', '')
         if ssid not in best or level > best[ssid][0]:
             best[ssid] = (level, any(k in flags for k in ('WPA', 'WEP', 'SAE', 'RSN')))
     for ssid, (level, secure) in sorted(best.items(), key=lambda item: -item[1][0]):
@@ -124,8 +153,10 @@ def connect(wpa, ssid, psk):
     network = wpa.request('ADD_NETWORK')
     settings = [('ssid', ssid.encode().hex()), ('scan_ssid', '1')]
     if psk:
-        settings += [('key_mgmt', 'WPA-PSK WPA-PSK-SHA256 SAE'), ('ieee80211w', '1'), ('psk', json.dumps(psk)),
-                     ('sae_password', json.dumps(psk))]
+        # SET_NETWORK takes bytes between outer quotes literally, without JSON escapes (erhai 0396459).
+        quoted = f'"{psk}"'
+        settings += [('key_mgmt', 'WPA-PSK WPA-PSK-SHA256 SAE'), ('ieee80211w', '1'), ('psk', quoted),
+                     ('sae_password', quoted)]
     else:
         settings += [('key_mgmt', 'NONE')]
     for key, value in settings:

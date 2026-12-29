@@ -35,7 +35,7 @@ jobs:
             build-essential clang lld ninja-build device-tree-compiler \
             python3 python3-cryptography python3-pip \
             busybox-static dosfstools mtools wpasupplicant openssl \
-            util-linux udev liblzfse1 linux-firmware curl unzip xz-utils
+            util-linux udev liblzfse1 linux-firmware wireless-regdb curl unzip xz-utils
 
       - name: Restore cached ARM64 yudi installer kernel (if installer/kernel unchanged)
         id: kernel-cache
@@ -90,6 +90,8 @@ jobs:
               b"nxp,eusb2-repeater",
               b"qcom,dwc3",
               b"qcom,pmk8350-pon",
+              b"qcom,spmi-sdam",
+              b"nvmem-reboot-mode",
               b"acm",
               b"EFI stub:",
               b"efifb",
@@ -346,14 +348,18 @@ jobs:
               cp -L "/lib/firmware/${rf}" "$ROOT/lib/firmware/${rf}"
             fi
           done
-          ls -lh "$ROOT/lib/firmware/ath11k/WCN6855/" "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/"
+          # Hard CI gate: regulatory.db + signature MUST be present (without them 5 GHz stays passive/NO_IR!)
+          test -s "$ROOT/lib/firmware/regulatory.db"
+          test -s "$ROOT/lib/firmware/regulatory.db.p7s"
+          ls -lh "$ROOT/lib/firmware/regulatory.db"* "$ROOT/lib/firmware/ath11k/WCN6855/" "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/"
 
           # Installer scripts, UI font, UniXNU XnuPrelink, backend & assembly scripts
           cp installer/backend/init "$ROOT/init"
           cp installer/backend/yudi-net "$ROOT/bin/yudi-net"
           cp installer/backend/udhcpc.script "$ROOT/etc/udhcpc.script"
           chmod 0755 "$ROOT/init" "$ROOT/bin/yudi-net" "$ROOT/etc/udhcpc.script"
-          cp installer/backend/apple_aea.py installer/backend/boot_slot.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py installer/backend/mkbootimg_v4.py installer/backend/packed_ramdisk.py installer/backend/yudi_data_seed.py "$ROOT/opt/yudi/"
+          cp installer/backend/apple_aea.py installer/backend/boot_slot.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py installer/backend/yudi_bt_patcher.py installer/backend/mkbootimg_v4.py installer/backend/packed_ramdisk.py installer/backend/yudi_data_seed.py "$ROOT/opt/yudi/"
+          cp -a installer/backend/qca_bt_tools "$ROOT/opt/yudi/"
           chmod 0755 "$ROOT/opt/yudi/mkbootimg_v4.py" "$ROOT/opt/yudi/boot_slot.py"
           cp /tmp/out/NotoSansCJKsc-Regular.otf "$ROOT/opt/yudi/"
           cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/patch_yudi_adt.py scripts/merge_addon_trustcache.py scripts/local_prelink_yudi.py "$ROOT/opt/yudi/scripts/"
@@ -392,12 +398,17 @@ jobs:
           root = pathlib.Path(sys.argv[1])
           ver = sys.argv[2]
           pb = root / "opt/yudi/prebuilts"
-          for req in ("boot_slot.py", "yudi_assemble.py", "yudi_data_seed.py", "yudi_setup.py", "mkbootimg_v4.py"):
+          for req in ("boot_slot.py", "yudi_assemble.py", "yudi_bt_patcher.py", "yudi_data_seed.py", "yudi_setup.py", "mkbootimg_v4.py"):
               assert (root / "opt/yudi" / req).is_file(), f"Missing /opt/yudi/{req}"
+          assert (root / "opt/yudi/qca_bt_tools/native_macos27.py").is_file(), "Missing qca_bt_tools/native_macos27.py"
           asm_txt = (root / "opt/yudi/yudi_assemble.py").read_text(encoding="utf-8")
           assert "<32sQQII32s40s" in asm_txt, "SHNGROOT v2 128-byte layout missing in yudi_assemble.py"
           assert "--vroot-key" in asm_txt, "VROOTKEY injection missing in yudi_assemble.py"
           assert "verify_kernel_vroot_binding" in asm_txt, "VROOTKEY binding gate missing in yudi_assemble.py"
+          assert "init_shngdata_store" in asm_txt, "SHNGDATA init missing in yudi_assemble.py"
+          assert "uefi-watchdog=0" not in asm_txt, "FATAL: uefi-watchdog=0 must NEVER be in yudi_assemble.py!"
+          assert (root / "lib/firmware/regulatory.db").stat().st_size > 1000, "regulatory.db missing or empty"
+          assert (root / "lib/firmware/regulatory.db.p7s").stat().st_size > 100, "regulatory.db.p7s missing or empty"
           with tempfile.TemporaryDirectory() as td:
               tdp = pathlib.Path(td)
               # 1. Verify boot UEFI FD has low-bank HLOS Trusted UI recovery
@@ -424,6 +435,9 @@ jobs:
               with tarfile.open(pb / f"yudi-prebuilt-userland-{ver}.tar.gz", "r:gz") as tf:
                   tf.extractall(udir)
               assert (udir / "GPUBundles/TurnipMetal.bundle/Contents/MacOS/TurnipMetal").is_file(), "Missing TurnipMetal.bundle"
+              assert (udir / "bin/unixnu-osk").is_file(), "Missing bin/unixnu-osk"
+              assert (udir / "Library/LaunchAgents/org.unixnu.osk.plist").is_file(), "Missing org.unixnu.osk.plist"
+              assert (udir / "Library/Input Methods/UnixNUTouchKeyboard.app/Contents/MacOS/UnixNUTouchKeyboard").is_file(), "Missing UnixNUTouchKeyboard.app"
               machos = 0
               for f in sorted(udir.rglob("*")):
                   if not f.is_file():

@@ -66,18 +66,20 @@ V110_KERNEL_ARGS = (
     "kt_fixed_zones=120 use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 "
     "offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 "
     "offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 "
-    "offline-legacy-transfer=1 offline-legacy-phase=4 aks=1 uefi-watchdog=0 offline-hid-input=1 "
+    "offline-legacy-transfer=1 offline-legacy-phase=4 aks=1 offline-hid-input=1 "
     "offline-hid-home=1 touch=4 touch-hid=1 touch-poll=1 keyboard=1 keyboard-rails=1 keyboard-hall=1 "
-    "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 dpu-vblank=0 cpufreq=4 "
-    "cpufreq-mem-bcm=1 cpufreq-e-min=691 vsync=120 vsync-fixed=1 gpu-dcvs=1 gpu-import-rw-coherent=1 "
-    "ir3-debug=noaliastex yudi-cdc=1 yudi-cdc-smmu=1 timebase-hz=24000000 smp=1 armcpu-spi-ipi=1 "
-    "armcpu-self-ipi=1 data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 gpu-power=9 gpu-turnip=1 "
+    "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 cpufreq=4 "
+    "vsync=120 vsync-fixed=1 gpu-dcvs=1 gpu-import-rw-coherent=1 "
+    "ir3-debug=noaliastex yudi-cdc=1 yudi-cdc-smmu=1 smp=1 "
+    "data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 gpu-power=9 gpu-turnip=1 "
     "gpu-metal=1 fb-gpu=1 fb-bgra=1 fb-half=2 gpu-addon=1 ci-mps=0 ca-triple-buffer=1 buttons=1 "
-    "platform-sleep=0 bluetooth=1 slpi=1 cdsp=1 cam=1"
+    "platform-sleep=0 bluetooth=1 slpi=1"
 )
 # Backwards-compatible alias for unit tests and callers
 STAGE153_KERNEL_ARGS = V110_KERNEL_ARGS
 SHNGROOT_TOTAL_BYTES = 17603493888
+SHNGDATA_RESERVE_MIB = 1024
+SHNGDATA_GUARD_BLOCKS = 1024
 BOOT_PARTITION_MAX_BYTES = 201_326_592  # 192 MiB on Xiaomi Pad 6 Max 14 (yudi) boot_a/boot_b
 
 
@@ -835,7 +837,35 @@ def run_update(report, cancel_evt) -> bool:
         if "kernel.macho.gpuaddon" in existing
         else []
     )
-    new_entries, new_cdhashes = collect_userland_addon_entries(pre["userland_dir"], include_modem_bt=False)
+    new_entries, new_cdhashes = collect_userland_addon_entries(pre["userland_dir"], include_modem_bt=True)
+    # If updating an older install whose addon lacked on-tablet Type0-patched bluetoothd, extract & patch it now.
+    have_bt_daemon = any(e[0] == "sbin/bluetoothd" for e in existing_entries) or any(e[0] == "sbin/bluetoothd" for e in new_entries)
+    if not have_bt_daemon:
+        ud = PART_DIR / "userdata"
+        if ud.exists():
+            import yudi_bt_patcher
+            subprocess.run(["modprobe", "apfs"], check=False)
+            os_mp = WORK / "mnt-os-upd"
+            os_mp.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["/bin/losetup", "-d", "/dev/loop3"], stderr=subprocess.DEVNULL)
+            rc_lo = subprocess.run(
+                ["/bin/losetup", "-r", "-o", str(SHNG_VOLUMES[0][5]), "--sizelimit", str(SHNG_VOLUMES[0][4]), "/dev/loop3", str(ud)],
+                check=False,
+            ).returncode
+            if rc_lo == 0:
+                try:
+                    if subprocess.run(["mount", "-t", "apfs", "-o", "ro", "/dev/loop3", str(os_mp)], check=False).returncode == 0:
+                        try:
+                            bt_src = os_mp / "usr/sbin/bluetoothd"
+                            if bt_src.is_file():
+                                bt_signed, bt_cdhash = yudi_bt_patcher.patch_and_sign_bluetoothd(bt_src, WORK / "bt-patch-upd", page_size=16384)
+                                new_entries.append(("sbin/bluetoothd", 0o755, bt_signed))
+                                new_cdhashes.append(bt_cdhash)
+                                print(f"[bluetooth] update patched tablet bluetoothd ({len(bt_signed)} B, cdhash={bt_cdhash.hex()})", flush=True)
+                        finally:
+                            subprocess.run(["umount", str(os_mp)], check=False)
+                finally:
+                    subprocess.run(["/bin/losetup", "-d", "/dev/loop3"], stderr=subprocess.DEVNULL)
     new_names = {e[0] for e in new_entries}
     merged_entries = [e for e in existing_entries if e[0] not in new_names] + new_entries
     write_addon(addon_out, merged_entries)
@@ -903,6 +933,114 @@ def extract_macho_cdhash(body: bytes) -> bytes | None:
     return None
 
 
+def compute_dbr_seed_identity(dbr_path: Path) -> tuple[int, str]:
+    """Compute `(disk_bytes, sha256_hex)` matching RamBlock `SeedDisk.h` / liuqin `seed.py` (`SHNGSEED2`)."""
+    blob = dbr_path.read_bytes()
+    if len(blob) < 32:
+        raise RuntimeError(f"DBRDISK1 seed too small: {dbr_path}")
+    magic, version, page, size, count = struct.unpack_from("<8sIIQQ", blob, 0)
+    if magic != b"DBRDISK1" or version != 1 or page != 4096 or count > 65536:
+        raise RuntimeError(f"Invalid DBRDISK1 header in {dbr_path}: magic={magic!r}, ver={version}, page={page}, count={count}")
+    pages: dict[int, bytes] = {}
+    at, end = 32 + 16 * count, 0
+    for idx in range(count):
+        offset, length = struct.unpack_from("<QQ", blob, 32 + 16 * idx)
+        if not length or ((offset | length) & 4095) or offset < end or offset + length > size or at + length > len(blob):
+            raise RuntimeError(f"Corrupt DBRDISK1 run[{idx}] in {dbr_path}")
+        for step in range(0, length, 4096):
+            chunk = blob[at + step : at + step + 4096]
+            if any(chunk):
+                pages[(offset + step) // 4096] = chunk
+        at += length
+        end = offset + length
+    if at != len(blob):
+        raise RuntimeError(f"DBRDISK1 trailing bytes in {dbr_path}: {at} != {len(blob)}")
+    digest = hashlib.sha256(b"SHNGSEED2" + struct.pack("<Q", size))
+    for pno in sorted(pages):
+        digest.update(struct.pack("<Q", pno) + pages[pno])
+    return size, digest.hexdigest()
+
+
+def init_shngdata_store(
+    userdata_dev: Path,
+    seed_bytes: int,
+    identity_hex: str,
+    *,
+    userdata_bytes: int | None = None,
+    root_img_bytes: int = SHNGROOT_TOTAL_BYTES,
+    reserve_mib: int = SHNGDATA_RESERVE_MIB,
+) -> int:
+    """Initialize and CRC32-verify an empty SHNGDATA v1 store at the tail of `userdata` (liuqin `system.py:new_store`).
+
+    Returns `first_lba` (4096-byte block index of the SHNGDATA header).
+    """
+    import zlib
+
+    block = 4096
+    if seed_bytes <= 0 or (seed_bytes % block) != 0:
+        raise RuntimeError(f"Invalid SHNGDATA seed_bytes={seed_bytes}")
+    ident_bytes = bytes.fromhex(identity_hex)
+    if len(ident_bytes) != 32:
+        raise RuntimeError(f"Invalid SHNGDATA identity length: {len(ident_bytes)}")
+
+    fd = os.open(str(userdata_dev), os.O_RDWR)
+    try:
+        ud_bytes = userdata_bytes if userdata_bytes is not None else os.lseek(fd, 0, os.SEEK_END)
+        pages = seed_bytes // block
+        bitmap_blocks = (pages + 8 * block - 1) // (8 * block)
+        reserve_blocks = (reserve_mib * 1024 * 1024) // block
+        first = (ud_bytes // block) - reserve_blocks - (1 + bitmap_blocks + pages)
+        min_first = ((root_img_bytes + block - 1) // block) + SHNGDATA_GUARD_BLOCKS
+        if first < min_first:
+            raise RuntimeError(
+                f"SHNGDATA store overlaps SHNGROOT (first={first} < min={min_first}, ud={ud_bytes}, seed={seed_bytes})"
+            )
+
+        def pwrite_all(data: bytes, offset: int) -> None:
+            view = memoryview(data)
+            pos = offset
+            while view:
+                written = os.pwrite(fd, view, pos)
+                if written <= 0:
+                    raise RuntimeError(f"Short pwrite to {userdata_dev} at {pos}")
+                view = view[written:]
+                pos += written
+
+        at = first * block
+        # 1. Invalidate any prior header first and flush
+        pwrite_all(bytes(block), at)
+        os.fsync(fd)
+        # 2. Zero the entire dirty-page bitmap
+        for start in range(0, bitmap_blocks, 1024):
+            chunk_blocks = min(1024, bitmap_blocks - start)
+            pwrite_all(bytes(chunk_blocks * block), at + block * (1 + start))
+        os.fsync(fd)
+        # 3. Write signed SHNGDATA v1 header (gen=1, CRC32 over bytes 0..59) and flush
+        header = struct.pack("<8sIIQ32sI", b"SHNGDATA", 1, 64, pages, ident_bytes, 1)
+        crc = zlib.crc32(header) & 0xFFFFFFFF
+        hdr_block = (header + struct.pack("<I", crc)).ljust(block, b"\x00")
+        pwrite_all(hdr_block, at)
+        os.fsync(fd)
+        # 4. Readback verification gate
+        rb = os.pread(fd, 64, at)
+        if (
+            len(rb) != 64
+            or rb[:8] != b"SHNGDATA"
+            or (zlib.crc32(rb[:60]) & 0xFFFFFFFF) != struct.unpack_from("<I", rb, 60)[0]
+            or struct.unpack_from("<Q", rb, 16)[0] != pages
+            or rb[24:56] != ident_bytes
+        ):
+            raise RuntimeError(f"SHNGDATA readback verification FAILED at first_lba={first}")
+        print(
+            f"[SHNGDATA] initialized clean persistent store at first_lba={first} "
+            f"(pages={pages} [{seed_bytes >> 30} GiB], bitmap={bitmap_blocks} blks, id={identity_hex[:16]}...)",
+            flush=True,
+        )
+        return first
+    finally:
+        os.close(fd)
+
+
 def build_owner_trustcache_module(hashes: list[bytes]) -> bytes:
     """Build a strictly-sorted DarwinBoot v2 owner trustcache module from 20-byte CDHashes."""
     uniq = sorted({h for h in hashes if len(h) == 20})
@@ -929,6 +1067,7 @@ def collect_userland_addon_entries(u_dir: Path, include_modem_bt: bool = True) -
         if cdh:
             owner_cdhashes.append(cdh)
         if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "lib/", "sbin/")) or rstr in (
+            "bin/unixnu-osk",
             "bin/yudi-npu-cli",
             "bin/unixnu-absentd",
             "bin/metal-bench",
@@ -946,11 +1085,17 @@ def collect_userland_addon_entries(u_dir: Path, include_modem_bt: bool = True) -
     if "Library/User Template/Non_localized/.skipbuddy" not in seen_names:
         addon_entries.append(("Library/User Template/Non_localized/.skipbuddy", 0o644, b"\n"))
     if include_modem_bt:
-        modem_img = Path("/mnt/modem/image")
-        if modem_img.is_dir():
-            for fw in sorted(modem_img.glob("hp*")):
-                if fw.is_file():
+        # Xiaomi Pad 6 Max 14 stores WCN6855 BT firmware (hpbtfw21.tlv + hpnv21g.*) in bluetooth_a:/image/
+        # (fallback to /mnt/modem/image/ if present).
+        bt_added: set[str] = set()
+        for fw_root in (Path("/mnt/bluetooth/image"), Path("/mnt/modem/image")):
+            if not fw_root.is_dir():
+                continue
+            for fw in sorted(fw_root.glob("hp*")):
+                if fw.is_file() and fw.name not in bt_added:
                     addon_entries.append((f"firmware/qca/{fw.name}", 0o755, fw.read_bytes()))
+                    bt_added.add(fw.name)
+        print(f"[bluetooth] collected {len(bt_added)} WCN6855 BT firmware file(s): {sorted(bt_added)[:8]}", flush=True)
     return addon_entries, owner_cdhashes
 
 
@@ -1013,9 +1158,41 @@ def run_install(report, cancel_evt) -> bool:
         "--fairplay-defaults", "--no-effaceable-storage", "--outside-memory", "--maxvnodes", "131072", "--macos27-text-fixups",
     ], check=True)
 
-    # Build clean NGPUADD2 addon from open-source 16K userland + HiDPI override + tablet's own modem BT firmware
+    # Build real ~20 MiB DBRDISK1 APFS Data seed from userdata's decrypted OS window (via apfs.ko + mkapfs)
+    # and simultaneously extract the tablet's own Apple usr/sbin/bluetoothd for pure-Python Type0 patching!
+    import yudi_bt_patcher
+    import yudi_data_seed
+    ud = PART_DIR / "userdata"
+    ud_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(ud)], text=True).strip())
+    apple_bt_orig = WORK / "apple-bluetoothd-orig"
+    apple_bt_orig.unlink(missing_ok=True)
+    seed_out = yudi_data_seed.build_data_seed_from_os_window(
+        userdata_dev=ud,
+        os_win_off=SHNG_VOLUMES[0][5],
+        os_win_sz=SHNG_VOLUMES[0][4],
+        userdata_bytes=ud_bytes,
+        out_dbr=WORK / "scratch-data.img",
+        work_dir=WORK,
+        userland_dir=u_dir,
+        extract_bluetoothd_to=apple_bt_orig,
+    )
+    # Initialize clean CRC32-signed SHNGDATA v1 persistent store at the tail of userdata matching seed_out!
+    seed_disk_bytes, seed_identity = compute_dbr_seed_identity(seed_out)
+    init_shngdata_store(ud, seed_disk_bytes, seed_identity, userdata_bytes=ud_bytes)
+
+    # Build clean NGPUADD2 addon from open-source 16K userland + HiDPI override + tablet's own BT firmware
+    # + on-tablet Type0-patched & 16K-signed Apple bluetoothd (zero Apple binaries shipped in installer!).
     u_dir = pre["userland_dir"]
     addon_entries, owner_cdhashes = collect_userland_addon_entries(u_dir, include_modem_bt=True)
+    if apple_bt_orig.is_file():
+        bt_signed, bt_cdhash = yudi_bt_patcher.patch_and_sign_bluetoothd(apple_bt_orig, WORK / "bt-patch", page_size=16384)
+        addon_entries = [e for e in addon_entries if e[0] != "sbin/bluetoothd"]
+        addon_entries.append(("sbin/bluetoothd", 0o755, bt_signed))
+        owner_cdhashes.append(bt_cdhash)
+        apple_bt_orig.unlink(missing_ok=True)
+        print(f"[bluetooth] patched & 16K-signed tablet's own bluetoothd ({len(bt_signed)} B, cdhash={bt_cdhash.hex()})", flush=True)
+    else:
+        raise RuntimeError("Missing usr/sbin/bluetoothd on decrypted Apple OS volume")
     addon_out = WORK / "desktop-addon-clean.bin"
     write_addon(addon_out, addon_entries)
 
@@ -1033,20 +1210,6 @@ def run_install(report, cancel_evt) -> bool:
         raise RuntimeError("Generated TrustCache failed ValidTrustCaches loader check")
     tc_out = WORK / "kernel.macho.trustcache"
     tc_out.write_bytes(tc_blob)
-
-    # Build real ~20 MiB DBRDISK1 APFS Data seed from userdata's decrypted OS window (via apfs.ko + mkapfs)
-    import yudi_data_seed
-    ud = PART_DIR / "userdata"
-    ud_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(ud)], text=True).strip())
-    seed_out = yudi_data_seed.build_data_seed_from_os_window(
-        userdata_dev=ud,
-        os_win_off=SHNG_VOLUMES[0][5],
-        os_win_sz=SHNG_VOLUMES[0][4],
-        userdata_bytes=ud_bytes,
-        out_dbr=WORK / "scratch-data.img",
-        work_dir=WORK,
-        userland_dir=u_dir,
-    )
 
     report("boot", 92)
     subprocess.run([

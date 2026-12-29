@@ -694,8 +694,21 @@ BOOT_RESET_16K_REPLS: list[tuple[str, str]] = [
 
 BOOT_LOG_BOOTLOADER_MARK_REPLS: list[tuple[str, str]] = [
     (
-        "    if (&boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);",
-        "    if (autoreset && &boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);",
+        "  if ((autoreset || inherited) && &boot_reset_probe &&\n"
+        "      boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text) == 0) {\n"
+        "    if (&boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);\n"
+        "    if (&boot_reset_watchdog) boot_reset_watchdog(autoreset ? autoreset + 30 : 0, boot_log_reset_watchdog, sizeof boot_log_reset_watchdog);\n"
+        "  }",
+        "  /* Always take over an inherited Gunyah EL2 watchdog (uefi-watchdog=1) via SMC without\n"
+        "   * gating on SPMI boot_reset_probe(), while keeping SDAM bootloader marking autoreset-only. */\n"
+        "  if (autoreset && &boot_reset_probe &&\n"
+        "      boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text) == 0) {\n"
+        "    if (autoreset && &boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);\n"
+        "  }\n"
+        "  if ((autoreset || inherited) && &boot_reset_watchdog) {\n"
+        "    boot_reset_watchdog(autoreset ? autoreset + 30 : 0, boot_log_reset_watchdog, sizeof boot_log_reset_watchdog);\n"
+        "    IOLog(\"[YUDI-WDT] arm autoreset=%u inherited=%u -> %s\\n\", autoreset, inherited, boot_log_reset_watchdog);\n"
+        "  }",
     ),
 ]
 
@@ -937,6 +950,8 @@ extern volatile int32_t yudi_charge_limit_pct_cfg __attribute__((weak_import));
 extern volatile int32_t yudi_charge_bypass_cfg __attribute__((weak_import));
 extern void sheng_battery_set_charge_control(int limit_pct, int bypass) __attribute__((weak_import));
 extern int boot_reset_mark_bootloader(char *text, size_t cap) __attribute__((weak_import));
+extern volatile int32_t boot_reset_wdt_stats[4] __attribute__((weak_import));
+extern char boot_log_reset_watchdog[96] __attribute__((weak_import));
 extern size_t yudi_turnip_describe(char *out, size_t cap) __attribute__((weak_import));
 extern _Bool yudi_turnip_active(void) __attribute__((weak_import));
 extern uint32_t yudi_turnip_submit_count(void) __attribute__((weak_import));
@@ -1096,6 +1111,13 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
   if (&native_vmm_hide_hits) {
     int n = snprintf(buf + off, cap - off, "vmm_hide_hits=%u\\n",
                      __atomic_load_n(&native_vmm_hide_hits, __ATOMIC_RELAXED));
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
+  }
+  if (&boot_reset_wdt_stats) {
+    int n = snprintf(buf + off, cap - off, "wdt st=%d prep=%d en=%d pings=%d text=%s\\n",
+                     boot_reset_wdt_stats[0], boot_reset_wdt_stats[1],
+                     boot_reset_wdt_stats[2], boot_reset_wdt_stats[3],
+                     &boot_log_reset_watchdog ? boot_log_reset_watchdog : "");
     if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   {

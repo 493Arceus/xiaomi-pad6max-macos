@@ -91,11 +91,11 @@ class TestAdtPatcher(unittest.TestCase):
             parsed = adt.parse_adt(out.read_bytes())
             chosen = dict((k, v) for k, _, v in parsed.find("/chosen").properties)
             entries = [x for x in chosen["text-fixups"].split(b"\x00") if x]
-            self.assertEqual(len(entries), 10)
+            self.assertEqual(len(entries), 14)
             joined = b"\n".join(entries).decode()
             self.assertIn("appstoreagent,6d3388", joined)
-            self.assertIn("MenuBarAgent,cf9698", joined)
-            self.assertIn("MenuBarAgent,583d94", joined)
+            self.assertIn("MenuBarAgent,1fba74", joined)
+            self.assertIn("MenuBarAgent,1b86e8", joined)
             self.assertIn("loginwindow,7e53c,65050054,1f2003d5", joined)
             self.assertIn("loginwindow,7e5f0,44b1ff54,8afdff17", joined)
 

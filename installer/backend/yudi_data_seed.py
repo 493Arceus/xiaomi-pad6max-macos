@@ -406,6 +406,13 @@ def _install_open_source_extras(data_root: Path, userland_dir: Path | None) -> i
     if powerbtn.is_file():
         _write_root(data_root / "usr/local/bin/yudi-powerbtn", powerbtn.read_bytes(), 0o755)
         installed += 1
+    osk_plist = userland_dir / "Library/LaunchAgents/org.unixnu.osk.plist"
+    if osk_plist.is_file():
+        _write_root(data_root / "Library/LaunchAgents/org.unixnu.osk.plist", osk_plist.read_bytes(), 0o644)
+        installed += 1
+    osk_app = userland_dir / "Library/Input Methods/UnixNUTouchKeyboard.app"
+    if osk_app.is_dir():
+        installed += _copy_tree_root(osk_app, data_root / "Library/Input Methods/UnixNUTouchKeyboard.app")
     return installed
 
 
@@ -418,6 +425,7 @@ def build_data_seed_from_os_window(
     work_dir: Path,
     volume_uuid: str = OWNER_DATA_UUID,
     userland_dir: Path | None = None,
+    extract_bluetoothd_to: Path | None = None,
 ) -> Path:
     """Create a real ~20 MiB DBRDISK1 APFS Data seed from userdata's decrypted OS window."""
     subprocess.run(["modprobe", "apfs"], check=True)
@@ -442,6 +450,12 @@ def build_data_seed_from_os_window(
     try:
         subprocess.run(["mount", "-t", "apfs", "-o", "ro", "/dev/loop3", str(os_mp)], check=True)
         try:
+            if extract_bluetoothd_to is not None:
+                bt_src = os_mp / "usr/sbin/bluetoothd"
+                if bt_src.is_file():
+                    extract_bluetoothd_to.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(bt_src, extract_bluetoothd_to)
+                    print(f"Extracted Apple usr/sbin/bluetoothd from OS volume ({extract_bluetoothd_to.stat().st_size} B)", flush=True)
             subprocess.run(["mount", "-t", "apfs", "-o", "readwrite", "/dev/loop4", str(data_mp)], check=True)
             try:
                 kept, linked = _populate_template(os_mp, data_mp)

@@ -47,6 +47,15 @@ typedef struct {
     uint64_t since_ms;
 } yudi_battery_reserve_t;
 
+/* Clear weak-source drain settle latch on sleep wake or ADSP/PMIC channel reset (erhai 1675322),
+ * so a negotiating charger on the first sample after wake/reset gets a fresh 30 s window. */
+static inline void yudi_battery_reserve_reset(yudi_battery_reserve_t *r) {
+    if (!r) return;
+    r->draining = false;
+    r->drawn = false;
+    r->since_ms = 0;
+}
+
 typedef struct {
     bool external;
     bool charging;

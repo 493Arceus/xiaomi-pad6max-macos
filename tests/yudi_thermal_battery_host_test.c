@@ -54,8 +54,23 @@ int main(void) {
     b.millivolts = 3700; /* <=2% and <3800mV -> critical! */
     v = yudi_battery_reserve_next(&r, &b, 33000);
     assert(v.critical == true);
+    /* Reset on wake / ADSP stale (erhai 1675322): negotiating charger gets a fresh 30 s window */
+    yudi_battery_reserve_reset(&r);
+    assert(r.draining == false && r.drawn == false && r.since_ms == 0);
+    v = yudi_battery_reserve_next(&r, &b, 40000);
+    assert(v.external == true && v.critical == false);
+    v = yudi_battery_reserve_next(&r, &b, 69999);
+    assert(v.external == true && v.critical == false);
+    v = yudi_battery_reserve_next(&r, &b, 70000);
+    assert(v.external == false && v.critical == true);
+    /* Offline <= 2% stays immediately critical even right after reset */
+    yudi_battery_reserve_reset(&r);
+    b.online = false;
+    v = yudi_battery_reserve_next(&r, &b, 71000);
+    assert(v.external == false && v.critical == true);
+    b.online = true;
     b.milliamperes = 1500; b.percent = 50; /* real wall charger recovers immediately */
-    v = yudi_battery_reserve_next(&r, &b, 34000);
+    v = yudi_battery_reserve_next(&r, &b, 72000);
     assert(v.charging == true && v.external == true && v.warn == false && v.critical == false);
 
     /* 3. ShengChargeThermal: cold (<15C / <10C / <5C) and hot (>=45C) JEITA backstops */

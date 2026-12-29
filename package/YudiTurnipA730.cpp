@@ -272,6 +272,9 @@ enum : uint32_t {
     kSmmuCbTlbstatus = 0x7f4u,
     kSmmuTlbSyncBudget = 262144u,
     kKernelBufCount = 5u,
+    kNullBytes = 0x10000u,
+    kGmemBase = 0x1000000u,
+    kGmemBytes = 2u << 20,
 };
 
 struct TurnipState {
@@ -279,6 +282,9 @@ struct TurnipState {
     GpuSpace *space = nullptr;
     GpuDevice *device = nullptr;
     YudiA730Rings *rings = nullptr;
+    GpuMemory zeros;
+    GpuRange nullRange;
+    GpuRange gmemRange;
     GpuMemory kmem[kKernelBufCount];
     GpuRange krange[kKernelBufCount];
     GpuCall *retireCall = nullptr;
@@ -532,7 +538,21 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
         return st;
     }
 
-    /* Map the 5 fixed kernel GPU buffers (sqe R+X, ring0/memptrs0/pwrup/scratch R+W, NC) at identical IOVAs. */
+    /* SMMU safety guards (matching LiuqinGpuHandOver.cpp):
+     * 1. Map IOVA 0..64 KiB read-only to a zeroed page so NULL GPU pointers never fault SMMU CB0.
+     * 2. Reserve GMEM IOVA aperture (0x1000000..0x1200000) out of client allocations.
+     * 3. Mark ring0/memptrs0/pwrup/scratch ArmSmmu4KPrivileged (hw_apriv) so unprivileged user IBs
+     *    cannot corrupt CP kernel buffers while CP itself accesses them via CP_APRIV_CNTL. */
+    st = gTurnip.zeros.allocate(GpuPageSize, 40u, true);
+    if (!st) st = gTurnip.space->reserveAt(&gTurnip.nullRange, 0u, kNullBytes);
+    if (!st) st = gTurnip.space->fill(&gTurnip.nullRange, gTurnip.zeros, {ArmSmmu4KRead, false});
+    if (!st) st = gTurnip.space->reserveAt(&gTurnip.gmemRange, kGmemBase, kGmemBytes);
+    if (st != kIOReturnSuccess) {
+        IOLog("[YUDI-TURNIP] null/gmem guard map failed: 0x%x\n", unsigned(st));
+        return st;
+    }
+
+    /* Map the 5 fixed kernel GPU buffers (sqe R+X, ring0 R+Priv, memptrs0/pwrup/scratch R+W+Priv, NC). */
     for (unsigned i = 0; i < kKernelBufCount; ++i) {
         const YudiTurnipKbuf &b = hw->buffers[i];
         IODeviceMemory *dm = IODeviceMemory::withRange(b.physical, b.bytes);
@@ -545,9 +565,10 @@ extern "C" IOReturn yudi_turnip_start(const YudiTurnipHw *hw, IOService *acceler
         dm->release();
         if (!st) st = gTurnip.kmem[i].wire();
         if (!st) st = gTurnip.space->reserveAt(&gTurnip.krange[i], b.iova, b.bytes);
-        const GpuAccess acc = {i == 0u ? unsigned(ArmSmmu4KRead | ArmSmmu4KExecute)
-                                       : unsigned(ArmSmmu4KRead | ArmSmmu4KWrite),
-                               false};
+        const unsigned perms = (i == 0u) ? unsigned(ArmSmmu4KRead | ArmSmmu4KExecute)
+                             : (i == 1u) ? unsigned(ArmSmmu4KRead | ArmSmmu4KPrivileged)
+                                         : unsigned(ArmSmmu4KRead | ArmSmmu4KWrite | ArmSmmu4KPrivileged);
+        const GpuAccess acc = {perms, false};
         if (!st) st = gTurnip.space->map(&gTurnip.krange[i], gTurnip.kmem[i], acc);
         if (st != kIOReturnSuccess) {
             IOLog("[YUDI-TURNIP] kbuf[%u] map failed: 0x%x (iova=0x%llx len=0x%llx)\n",

@@ -156,8 +156,9 @@ class TestInstallerV110Regression(unittest.TestCase):
     def test_v110_kernel_args_and_16k_pagesize_gate(self) -> None:
         for mode_arg in ("aks-data-identity=1", "aks-data-identity=2"):
             full = f"{ya.V110_KERNEL_ARGS} {mode_arg}"
-            self.assertLessEqual(len(full.encode("utf-8")), 1023)
+            self.assertLess(len(full.encode("utf-8")), 900, f"V110_KERNEL_ARGS too close to 1000B limit: {len(full)} B")
             toks = set(full.split())
+            self.assertNotIn("uefi-watchdog=0", toks, "FATAL: uefi-watchdog=0 causes ~30s Gunyah EL2 WDT hard reset!")
             self.assertIn("gpu-turnip=1", toks)
             self.assertIn("gpu-metal=1", toks)
             self.assertIn("use_contiguous_hint=0", toks)
@@ -232,6 +233,119 @@ class TestInstallerV110Regression(unittest.TestCase):
         self.assertEqual(len(enc), 12)
         dec = bytes(b ^ yds.KCPASSWORD_KEY[i % len(yds.KCPASSWORD_KEY)] for i, b in enumerate(enc))
         self.assertEqual(dec.split(b"\x00", 1)[0], b"1234")
+
+    def test_shngdata_init_and_dbr_seed_identity_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            # Build a synthetic DBRDISK1 seed (logical 8 MiB, 2 non-zero pages)
+            disk_sz = 8 * 1024 * 1024
+            p0 = b"\xAA" * 4096
+            p3 = b"\x55" * 4096
+            dbr = (
+                struct.pack("<8sIIQQ", b"DBRDISK1", 1, 4096, disk_sz, 2)
+                + struct.pack("<QQ", 0, 4096)
+                + struct.pack("<QQ", 3 * 4096, 4096)
+                + p0
+                + p3
+            )
+            dbr_path = tdp / "scratch-data.img"
+            dbr_path.write_bytes(dbr)
+            got_sz, got_id = ya.compute_dbr_seed_identity(dbr_path)
+            self.assertEqual(got_sz, disk_sz)
+            expected_id = hashlib.sha256(
+                b"SHNGSEED2" + struct.pack("<Q", disk_sz)
+                + struct.pack("<Q", 0) + p0
+                + struct.pack("<Q", 3) + p3
+            ).hexdigest()
+            self.assertEqual(got_id, expected_id)
+
+            # Simulate a 32 MiB userdata file (tiny reserve_mib=1, root_img_bytes=4 MiB)
+            fake_ud = tdp / "userdata.img"
+            ud_bytes = 32 * 1024 * 1024
+            with fake_ud.open("wb") as f:
+                f.truncate(ud_bytes)
+            first_lba = ya.init_shngdata_store(
+                fake_ud, got_sz, got_id, userdata_bytes=ud_bytes, root_img_bytes=4 * 1024 * 1024, reserve_mib=1
+            )
+            pages = got_sz // 4096
+            bitmap = (pages + 8 * 4096 - 1) // (8 * 4096)
+            expected_first = (ud_bytes // 4096) - 256 - (1 + bitmap + pages)
+            self.assertEqual(first_lba, expected_first)
+            with fake_ud.open("rb") as f:
+                f.seek(first_lba * 4096)
+                hdr = f.read(64)
+            self.assertEqual(hdr[:8], b"SHNGDATA")
+            self.assertEqual(struct.unpack_from("<IIQ", hdr, 8), (1, 64, pages))
+            self.assertEqual(hdr[24:56].hex(), got_id)
+            self.assertEqual(struct.unpack_from("<I", hdr, 56)[0], 1)
+            self.assertEqual(struct.unpack_from("<I", hdr, 60)[0], zlib.crc32(hdr[:60]) & 0xFFFFFFFF)
+
+    def test_upstream_audit_ten_fixes_hard_invariants(self) -> None:
+        # Fix 1: NO uefi-watchdog=0 anywhere in deploy or assemble; BootLog decouples watchdog from probe
+        self.assertNotIn("uefi-watchdog=0", (REPO / "scripts/deploy_yudi_kernel.py").read_text(encoding="utf-8"))
+        self.assertNotIn("uefi-watchdog=0", (REPO / "installer/backend/yudi_assemble.py").read_text(encoding="utf-8"))
+        stage_txt = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
+        self.assertIn("[YUDI-WDT]", stage_txt)
+        # Fix 3: regulatory.db + wireless-regdb + bd_m80.elf + paginated BSS RANGE + literal PSK + MAX_BSS 256
+        wf_txt = (REPO / ".github/workflows/build-yudi-installer.yml").read_text(encoding="utf-8")
+        self.assertIn("wireless-regdb", wf_txt)
+        self.assertIn('test -s "$ROOT/lib/firmware/regulatory.db"', wf_txt)
+        self.assertIn('b"qcom,spmi-sdam"', wf_txt)
+        self.assertIn('b"nvmem-reboot-mode"', wf_txt)
+        init_txt = (REPO / "installer/backend/init").read_text(encoding="utf-8")
+        self.assertIn("/mnt/bluetooth", init_txt)
+        self.assertIn("bd_m80.elf", init_txt)
+        self.assertIn("amss20.bin", init_txt)
+        net_txt = (REPO / "installer/backend/yudi-net").read_text(encoding="utf-8")
+        self.assertIn("BSS RANGE=", net_txt)
+        self.assertIn("ensure_mac_address", net_txt)
+        self.assertNotIn("json.dumps(psk)", net_txt)
+        self.assertIn("#define MAX_BSS 256", (REPO / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8"))
+        # Fix 4: bluetooth_a + pure-Python bluetoothd patcher
+        self.assertTrue((REPO / "installer/backend/yudi_bt_patcher.py").is_file())
+        self.assertTrue((REPO / "installer/backend/qca_bt_tools/native_macos27.py").is_file())
+        # Fix 5: OSK sources + erhai eb92e70 isRunning + YudiKeyboardCover keyboard-cover-attached
+        self.assertIn("_UniversalAccessAssistiveControlIsRunning", (REPO / "tools/osk/unixnu-osk.m").read_text(encoding="utf-8"))
+        self.assertIn('"keyboard-cover-attached"', (REPO / "package/YudiKeyboardCover.cpp").read_text(encoding="utf-8"))
+        # Fix 6: BootWatchdogPolicy preserves disabled.plist on macOS
+        bw_txt = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
+        self.assertIn("sheng launch policy (macos merge)", bw_txt)
+        # Fix 7: YudiTurnipA730 nullRange/gmemRange/ArmSmmu4KPrivileged + TurnipMetal v1.0.1
+        t_txt = (REPO / "package/YudiTurnipA730.cpp").read_text(encoding="utf-8")
+        for sym in ("nullRange", "gmemRange", "ArmSmmu4KPrivileged"):
+            self.assertIn(sym, t_txt)
+        self.assertIn("20f51840c8c2849e208c6e60def9065c5ec51d14", (REPO / ".github/workflows/build-yudi-selfhosted.yml").read_text(encoding="utf-8"))
+        # Fix 8: YudiBatteryReserve reset
+        self.assertIn("yudi_battery_reserve_reset", (REPO / "package/YudiBatteryReserve.h").read_text(encoding="utf-8"))
+        # Fix 9: installer kernel CONFIG_NVMEM_SPMI_SDAM & CONFIG_NVMEM_REBOOT_MODE
+        kcfg = (REPO / "installer/kernel/yudi_installer.config").read_text(encoding="utf-8")
+        self.assertIn("CONFIG_NVMEM_SPMI_SDAM=y", kcfg)
+        self.assertIn("CONFIG_NVMEM_REBOOT_MODE=y", kcfg)
+
+    def test_pure_python_16k_macho_codesign_passes_apple_codesign_verify(self) -> None:
+        if sys.platform != "darwin" or not Path("/bin/ls").is_file():
+            self.skipTest("Apple /usr/bin/codesign verification only runs on macOS hosts")
+        import yudi_bt_patcher as bt
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            for src in (Path("/bin/ls"), Path("/usr/sbin/bluetoothd")):
+                if not src.is_file():
+                    continue
+                thin = bt.extract_arm64e_slice(src.read_bytes())
+                signed, cdhash = bt.codesign_adhoc_16k_preserve(thin, page_size=16384)
+                out = tdp / f"{src.name}.16k"
+                out.write_bytes(signed)
+                out.chmod(0o755)
+                v = subprocess.run(["codesign", "--verify", "--strict", "--verbose=4", str(out)], capture_output=True, text=True)
+                self.assertEqual(v.returncode, 0, f"codesign --verify failed for {src.name}: {v.stderr}")
+                d = subprocess.run(["codesign", "--display", "--verbose=4", str(out)], capture_output=True, text=True)
+                self.assertIn(f"CDHash={cdhash.hex()}", d.stderr)
+                self.assertIn("Page size=16384", d.stderr)
+                orig_thin = tdp / f"{src.name}.orig_thin"
+                orig_thin.write_bytes(thin)
+                e1 = subprocess.run(["codesign", "--display", "--entitlements", ":-", str(orig_thin)], capture_output=True)
+                e2 = subprocess.run(["codesign", "--display", "--entitlements", ":-", str(out)], capture_output=True)
+                self.assertEqual(e1.stdout, e2.stdout, f"Entitlements changed for {src.name}")
 
 
 if __name__ == "__main__":

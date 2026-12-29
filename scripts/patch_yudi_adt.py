@@ -46,10 +46,16 @@ MACOS27_TEXT_FIXUPS = (
     b"dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a\x00"
     b"appstoreagent,6d3388,412a009021801f91,c12a009021803391\x00"
     b"dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294\x00"
-    b"MenuBarAgent,cf9698,04b00094,20008052\x00"
-    b"MenuBarAgent,cff278,0c990094,20008052\x00"
-    b"MenuBarAgent,57e134,55b40094,20008052\x00"
-    b"MenuBarAgent,583d94,3d9d0094,20008052\x00"
+    # MenuBarAgent (macOS 27.3 26C5035r, from liuqin board.toml):
+    # Enable Live Activities on non-notched displays while hiding BOTH black notch-pill layers when idle.
+    b"MenuBarAgent,1fba74,48fd0736,1f2003d5\x00"
+    b"MenuBarAgent,138008,5b079f1a,3b008052\x00"
+    b"MenuBarAgent,1b3c50,e9179f1a,29008052\x00"
+    b"MenuBarAgent,138388,3ccd1194,1f2003d5\x00"
+    b"MenuBarAgent,1b8694,218300ad,cb024039\x00"
+    b"MenuBarAgent,1b869c,a80314f8,6b010012\x00"
+    b"MenuBarAgent,1b86a4,2203803d,2c008052\x00"
+    b"MenuBarAgent,1b86e8,2800805248c51539,4cc515394bc91539\x00"
     # macOS 27.3 26C5035r loginwindow (LWRegisterForSleepWakeNotifications):
     # keep retrying WindowServer sleep-wake registration every 0.5 s instead of giving up after 10 s.
     b"loginwindow,7e53c,65050054,1f2003d5\x00"

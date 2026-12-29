@@ -73,6 +73,20 @@ SHENG_BATTERY_YUDI_REPLS = [
         '    bool chargeBypass = false;\n'
         '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
         '    int rootAcSent = -1;\n'
+        '    IONotifier *sleepNotifier = nullptr;\n'
+        '    volatile uint32_t wakePending = 0;\n'
+        '    static IOReturn sleepWake(void *target, void *, natural_t message, IOService *, void *, vm_size_t) {\n'
+        '        ShengBattery *self = static_cast<ShengBattery *>(target);\n'
+        '        if (self && self->inbox && message == kIOMessageSystemHasPoweredOn) {\n'
+        '            __atomic_store_n(&self->wakePending, 1u, __ATOMIC_RELEASE);\n'
+        '            self->inbox->interruptOccurred(nullptr, nullptr, 0);\n'
+        '        }\n'
+        '        return kIOReturnSuccess;\n'
+        '    }\n'
+        '    void ensureSleepInterest() {\n'
+        '        if (!sleepNotifier && IOService::getPMRootDomain())\n'
+        '            sleepNotifier = registerSleepWakeInterest(&ShengBattery::sleepWake, this, nullptr);\n'
+        '    }\n'
         '#endif\n'
         '    void syncChargeLimitControl() {\n'
         '        uint32_t eff = 0u;\n'
@@ -269,6 +283,12 @@ SHENG_BATTERY_YUDI_REPLS = [
         '            self->syncChargeLimitControl();\n'
         '            self->pump();\n'
         '        }\n'
+        '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
+        '        if (__atomic_exchange_n(&self->wakePending, 0u, __ATOMIC_ACQ_REL)) {\n'
+        '            yudi_battery_reserve_reset(&self->reserve);\n'
+        '            if (self->wasUp) { sheng_battmgr_refresh(&self->bm, 1); self->pump(); }\n'
+        '        }\n'
+        '#endif\n'
         '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);',
     ),
     (
@@ -302,10 +322,30 @@ SHENG_BATTERY_YUDI_REPLS = [
         '    bool startBattery() {',
     ),
     (
+        '                self->cableKnown = self->usbDisconnected = false;\n'
+        '                self->bm.sdp_limit_ua = self->sdpLimit;',
+        '                self->cableKnown = self->usbDisconnected = false;\n'
+        '                yudi_battery_reserve_reset(&self->reserve);\n'
+        '                self->bm.sdp_limit_ua = self->sdpLimit;',
+    ),
+    (
+        '                sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);\n'
+        '                self->cableKnown = self->usbDisconnected = false;\n'
+        '            }',
+        '                sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);\n'
+        '                self->cableKnown = self->usbDisconnected = false;\n'
+        '                yudi_battery_reserve_reset(&self->reserve);\n'
+        '            }',
+    ),
+    (
         '                self->pump();\n'
         '                self->refresh->setTimeoutMS(kRefreshMs);',
+        '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
+        '                self->ensureSleepInterest();\n'
+        '#endif\n'
         '                sheng_ct_init(&self->chargeThermal);\n'
         '                self->ctLastMs = 0;\n'
+        '                yudi_battery_reserve_reset(&self->reserve);\n'
         '                self->syncChargeLimitControl();\n'
         '                self->pump();\n'
         '                self->refresh->setTimeoutMS(kRefreshChgMs);',

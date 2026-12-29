@@ -92,10 +92,10 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
 #endif
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
 #if XNU_TARGET_OS_OSX
-    " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,AppleIDSettings,appleaccountd,accountsd,cloudd,SystemSettings,appstored,appstoreagent,appstorecomponentsd,storekitagent,App+Store,storeaccountd,storeassetd,storedownloadd,storeuid,storelegacy,ReceiptInstaller,commerce,amsaccountsd,amsengagementd,installd,system_installd,appinstalld,installcoordinationd,familycircled,passd,financed,TV,Music,AMPLibraryAgent,AMPArtworkAgent,AMPDevicesAgent"
-    " text-fixup0=appstoreagent,6d3388,412a009021801f91,c12a009021803391 text-fixup1=dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294 text-fixup2=MenuBarAgent,cf9698,04b00094,20008052 text-fixup3=MenuBarAgent,cff278,0c990094,20008052 text-fixup4=MenuBarAgent,57e134,55b40094,20008052 text-fixup5=MenuBarAgent,583d94,3d9d0094,20008052"
+    " timebase-hz=24000000 timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget,AppleIDSettings,appleaccountd,accountsd,cloudd,SystemSettings,appstored,appstoreagent,appstorecomponentsd,storekitagent,App+Store,storeaccountd,storeassetd,storedownloadd,storeuid,storelegacy,ReceiptInstaller,commerce,amsaccountsd,amsengagementd,installd,system_installd,appinstalld,installcoordinationd,familycircled,passd,financed,TV,Music,AMPLibraryAgent,AMPArtworkAgent,AMPDevicesAgent"
+    " text-fixup0=appstoreagent,6d3388,412a009021801f91,c12a009021803391 text-fixup1=dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294"
     " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 offline-key-events=1 gop-timed-present=0 touch-split=1 dpu-vblank=0 dpu-ubwc=2 sheng-video=1 vt-paravirt=1 log-video=0 aks-sls=3 aks-data-identity=2 aks-keybag=1 cdsp=1 cam=1 adsp=2 battery=1 audio=5 audio-smmu=1"
-    " gpu-dcvs-span=1 gpu-dcvs-min=1 gpu-dcvs-active-min=3 gpu-dcvs-display-top=0 gpu-dcvs-display-wake=1 gpu-dcvs-boost-ms=250 cpufreq-min=691 cpufreq-d1-lmh-cap=0 cpufreq-frame-pct=45 cpufreq-boost-ms=350 charge-auth=1 usb-sdp-ma=900"
+    " gpu-dcvs-span=1 gpu-dcvs-min=1 gpu-dcvs-active-min=3 gpu-dcvs-display-top=0 gpu-dcvs-display-wake=1 gpu-dcvs-boost-ms=250 cpufreq-min=691 cpufreq-e-min=691 cpufreq-mem-bcm=1 cpufreq-d1-lmh-cap=0 cpufreq-frame-pct=45 cpufreq-boost-ms=350 armcpu-spi-ipi=1 armcpu-self-ipi=1 charge-auth=1 usb-sdp-ma=900"
 #endif
     ;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -391,6 +391,72 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite && !has_macos_defaults)return 0;
  char *policy=kalloc_data(POLICY_BUF_CAP,Z_WAITOK|Z_ZERO);
  if(!policy){sheng_watchdog_policy_status=ENOMEM;return ENOMEM;}
+ const char *directory="/private/var/db/com.apple.xpc.launchd";
+ const char *path="/private/var/db/com.apple.xpc.launchd/disabled.plist";
+ if((error=copyout(directory,scratch,strlen(directory)+1)))goto done;
+ struct mkdir_args md={.path=scratch,.mode=0755};
+ error=POLICY_CALL("launch policy mkdir", mkdir(p,&md,&result));
+ if(error && error!=EEXIST)goto done;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+ {
+  // Preserve owner-toggled entries in persistent disabled.plist (e.g. Remote Login com.openssh.sshd,
+  // Screen Sharing) instead of truncating the file on every boot (matches liuqin/UniXNU-sheng).
+  int created=0,added=0,reenabled=0;
+  error=policy_read_file(p,scratch,path,policy,POLICY_BUF_CAP);
+  if(error==ENOENT) {
+   strlcpy(policy,policy_head,POLICY_BUF_CAP);
+   strlcat(policy,policy_tail,POLICY_BUF_CAP);
+   created=1;
+   error=0;
+  }
+  if(!error && enabled && !job_in_list(enable_jobs,"com.apple.watchdogd",21)) {
+   const int m=launchd_job_list_add(policy,POLICY_BUF_CAP,NULL,"com.apple.watchdogd");
+   if(m<0){error=m==-1?EINVAL:EFBIG;goto done;}
+   added+=m;
+  }
+  if(!error) {
+   for(const char *c=macos_disabled_jobs;*c;) {
+    const char *e=c;while(*e && *e!=',')++e;
+    if(e>c && !job_in_list(enable_jobs,c,(size_t)(e-c))) {
+     char one[128];
+     const size_t n=(size_t)(e-c);
+     if(n<sizeof(one)) {
+      memcpy(one,c,n);one[n]=0;
+      const int m=launchd_job_list_add(policy,POLICY_BUF_CAP,NULL,one);
+      if(m<0){error=m==-1?EINVAL:EFBIG;goto done;}
+      added+=m;
+     }
+    }
+    c=*e?e+1:e;
+   }
+  }
+  if(!error && jobs[0]) {
+   for(const char *c=jobs;*c;) {
+    const char *e=c;while(*e && *e!=',')++e;
+    if(e>c && !job_in_list(enable_jobs,c,(size_t)(e-c))) {
+     char one[128];
+     const size_t n=(size_t)(e-c);
+     if(n<sizeof(one)) {
+      memcpy(one,c,n);one[n]=0;
+      const int m=launchd_job_list_add(policy,POLICY_BUF_CAP,NULL,one);
+      if(m<0){error=m==-1?EINVAL:EFBIG;goto done;}
+      added+=m;
+     }
+    }
+    c=*e?e+1:e;
+   }
+  }
+  if(!error && enable_jobs[0]) {
+   const int m=launchd_job_list_enable(policy,POLICY_BUF_CAP,enable_jobs);
+   if(m<0){error=EFBIG;goto done;}
+   reenabled+=m;
+  }
+  if(!error && (created || added>0 || reenabled>0)) {
+   error=policy_write_file(p,scratch,path,policy,0644);
+  }
+  printf("sheng launch policy (macos merge): created=%d added=%d enabled=%d error=%d\n",created,added,reenabled,error);
+ }
+#else
  policy[0]=0;if(strlcat(policy,policy_head,POLICY_BUF_CAP)>=POLICY_BUF_CAP){error=EINVAL;goto done;}
  if(enabled && strlcat(policy,policy_watchdogd,POLICY_BUF_CAP)>=POLICY_BUF_CAP){error=EINVAL;goto done;}
  if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(policy,POLICY_BUF_CAP,&c)))goto done;}
@@ -398,13 +464,6 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
   const char *icon_agent="com.apple.iconservices.iconservicesagent";
   if((error=append_job(policy,POLICY_BUF_CAP,&icon_agent)))goto done;
  }
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
- for(const char *c=macos_disabled_jobs;*c;) {
-  const char *e=c;while(*e && *e!=',')++e;
-  if(e>c && (job_in_list(jobs,c,(size_t)(e-c)) || job_in_list(enable_jobs,c,(size_t)(e-c)))) {c=*e?e+1:e;continue;}
-  if((error=append_job(policy,POLICY_BUF_CAP,&c)))goto done;
- }
-#endif
  for(const char *c=jobs;*c;) {
   const char *e=c;while(*e && *e!=',')++e;
   if(e>c && job_in_list(enable_jobs,c,(size_t)(e-c))) {c=*e?e+1:e;continue;}
@@ -412,13 +471,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  }
  for(const char *c=enable_jobs;*c;) {if((error=append_job_state(policy,POLICY_BUF_CAP,&c,0)))goto done;}
  if(strlcat(policy,policy_tail,POLICY_BUF_CAP)>=POLICY_BUF_CAP){error=EINVAL;goto done;}
- const char *directory="/private/var/db/com.apple.xpc.launchd";
- const char *path="/private/var/db/com.apple.xpc.launchd/disabled.plist";
- if((error=copyout(directory,scratch,strlen(directory)+1)))goto done;
- struct mkdir_args md={.path=scratch,.mode=0755};
- error=POLICY_CALL("launch policy mkdir", mkdir(p,&md,&result));
- if(error && error!=EEXIST)goto done;
  error=policy_write_file(p,scratch,path,policy,0644);
+#endif
  done:
  kfree_data(policy,POLICY_BUF_CAP);
  // A real empty migration marker selects the qualified modern override loader.

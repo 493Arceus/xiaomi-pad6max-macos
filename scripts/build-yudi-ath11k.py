@@ -196,6 +196,10 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     (out / 'nw_mac80211_yudi.c').write_text(mac)
 
     sta = (shared / 'src/nw_sta.c').read_text()
+    # Raise in-kernel scan BSS cache from 96 -> 256 (aligned with liuqin UI_BSS_MAX=256)
+    # so dense 2.4/5 GHz environments never drop newly-appeared networks or phone hotspots.
+    assert '#define MAX_BSS 96' in sta, 'nw_sta.c missing MAX_BSS 96 anchor'
+    sta = sta.replace('#define MAX_BSS 96', '#define MAX_BSS 256', 1)
     begin = sta.index('static void make_nonce(u8 *out) {')
     end = sta.index('static void derive_ptk(void)', begin)
     sta = (
