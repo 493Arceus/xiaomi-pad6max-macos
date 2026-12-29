@@ -172,7 +172,9 @@ if sup.is_block_device():
                     first_e, num_e = struct.unpack_from("<II", rec, 40)
                     if num_e >= 1:
                         lp_map[pname] = (first_e, num_e)
-                for loop_idx, pname in enumerate(("vendor_a", "vendor_b", "odm_a", "odm_b")):
+                active_s = "b" if "androidboot.slot_suffix=_b" in pathlib.Path("/run/yudi/cmdline").read_text(errors="ignore") else "a"
+                peer_s = "a" if active_s == "b" else "b"
+                for loop_idx, pname in enumerate((f"vendor_{active_s}", f"vendor_{peer_s}", f"odm_{active_s}", f"odm_{peer_s}")):
                     if pname not in lp_map:
                         continue
                     first_e, num_e = lp_map[pname]

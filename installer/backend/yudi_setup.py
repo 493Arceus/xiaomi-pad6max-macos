@@ -93,6 +93,8 @@ class InstallerApp:
         self.cancel_evt = threading.Event()
         self._tx_active = False
         self._tx_phase = "idle"
+        self._tx_ever_wrote = False
+        self._want_wifi_after_cancel = False
         self._gpt_damaged = False
 
         cmd = [UI_BIN, "--lang", "zh"]
@@ -185,23 +187,29 @@ class InstallerApp:
             })
 
     def run_connect_bg(self, ssid: str, password: str, proxy: str) -> None:
+        with self.lock:
+            if self._tx_active or self._gpt_damaged:
+                return
+            proxy = (proxy or "").strip()
+            env = dict(os.environ)
+            if proxy:
+                url = proxy if "://" in proxy else f"http://{proxy}"
+                env["http_proxy"] = url
+                env["https_proxy"] = url
+                os.environ["http_proxy"] = url
+                os.environ["https_proxy"] = url
+            else:
+                for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+                    env.pop(k, None)
+                    os.environ.pop(k, None)
         self.show_wifi(connecting=ssid, error=None)
-        env = dict(os.environ)
-        proxy = (proxy or "").strip()
-        if proxy:
-            url = proxy if "://" in proxy else f"http://{proxy}"
-            env["http_proxy"] = url
-            env["https_proxy"] = url
-            os.environ["http_proxy"] = url
-            os.environ["https_proxy"] = url
-        else:
-            for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
-                env.pop(k, None)
-                os.environ.pop(k, None)
         args = ["/bin/yudi-net", "connect", ssid]
         if password:
             args.append(password)
         p = subprocess.run(args, env=env, capture_output=True, text=True)
+        with self.lock:
+            if self._tx_active or self._gpt_damaged:
+                return
         if p.returncode == 0:
             self.connected_ssid = ssid
             self.show_confirm()
@@ -212,7 +220,6 @@ class InstallerApp:
             self.show_wifi(connecting=None, error=reason)
 
     def run_transaction_bg(self) -> None:
-        self.cancel_evt.clear()
         steps = ["check", "download", "assemble", "boot"]
         step_state = {s: "pending" for s in steps}
 
@@ -239,12 +246,15 @@ class InstallerApp:
             })
 
         cur_step = "check"
+        show_wifi_on_exit = False
         try:
             def wrapped_report(step_id: str, percent: int, done_b: int = 0, total_b: int = 0, rate_bps: int | None = None, eta_s: int | None = None) -> None:
                 nonlocal cur_step
                 cur_step = step_id
                 with self.lock:
                     self._tx_phase = step_id
+                    if step_id in ("assemble", "boot"):
+                        self._tx_ever_wrote = True
                 report(step_id, percent, done_b, total_b, rate_bps, eta_s)
 
             if self.mode == "update":
@@ -271,17 +281,27 @@ class InstallerApp:
                 "no_reboot": True,
             })
         except Exception as e:
-            traceback.print_exc()
-            self.send({
-                "screen": "error",
-                "step": cur_step,
-                "detail": str(e)[:400],
-                "log": str(LOG_PATH),
-            })
+            with self.lock:
+                cancelled_for_wifi = self._want_wifi_after_cancel and self.cancel_evt.is_set()
+            if cancelled_for_wifi:
+                print(f"[tx] cleanly cancelled during {cur_step} to switch Wi-Fi", flush=True)
+                show_wifi_on_exit = True
+            else:
+                traceback.print_exc()
+                self.send({
+                    "screen": "error",
+                    "step": cur_step,
+                    "detail": str(e)[:400],
+                    "log": str(LOG_PATH),
+                })
         finally:
             with self.lock:
                 self._tx_active = False
                 self._tx_phase = "idle"
+                self._tx_ever_wrote = False
+                self._want_wifi_after_cancel = False
+        if show_wifi_on_exit:
+            self.show_wifi()
 
     def loop(self) -> int:
         self.show_welcome()
@@ -297,39 +317,62 @@ class InstallerApp:
             act = msg.get("action")
             safe_msg = {k: ("***" if k in ("psk", "password") and v else v) for k, v in msg.items()}
             print(f"[ui->backend] {safe_msg}", flush=True)
+            with self.lock:
+                if self._gpt_damaged:
+                    print(f"[ui->backend] BLOCKED action {act!r} because GPT rollback failed (boot_slot.Damaged)", flush=True)
+                    continue
             if act in ("start", "mode"):
+                with self.lock:
+                    if self._tx_active:
+                        continue
                 chosen = msg.get("value") or msg.get("mode")
                 self.mode = chosen if chosen in ("update", "install") else ("update" if self.info["installed"] else "install")
                 self.show_wifi(connecting=None, error=None)
                 def _scan_refresh():
                     self.scan_wifi()
-                    if self.cur_screen == "wifi":
+                    with self.lock:
+                        can_show = (self.cur_screen == "wifi" and not self._tx_active and not self._gpt_damaged)
+                    if can_show:
                         self.show_wifi()
                 threading.Thread(target=_scan_refresh, daemon=True).start()
             elif act in ("wifi_scan", "scan"):
+                with self.lock:
+                    if self._tx_active:
+                        continue
                 def _scan_again():
                     self.scan_wifi()
-                    if self.cur_screen == "wifi":
+                    with self.lock:
+                        can_show = (self.cur_screen == "wifi" and not self._tx_active and not self._gpt_damaged)
+                    if can_show:
                         self.show_wifi()
                 threading.Thread(target=_scan_again, daemon=True).start()
             elif act in ("wifi_connect", "connect"):
+                with self.lock:
+                    if self._tx_active:
+                        continue
                 ssid = msg.get("ssid", "")
                 pw = msg.get("psk") if "psk" in msg else msg.get("password", "")
                 proxy = msg.get("proxy", "")
                 threading.Thread(target=self.run_connect_bg, args=(ssid, pw or "", proxy or ""), daemon=True).start()
             elif act == "check_update":
+                with self.lock:
+                    if self._tx_active:
+                        continue
                 self.show_welcome(update_check={"state": "up_to_date", "version": VERSION})
             elif act == "confirm":
                 with self.lock:
-                    if self._tx_active or self._gpt_damaged:
-                        print(f"[ui->backend] ignored duplicate/blocked confirm (active={self._tx_active}, damaged={self._gpt_damaged})", flush=True)
+                    if self._tx_active:
+                        print("[ui->backend] ignored duplicate confirm while transaction active", flush=True)
                         continue
+                    self.cancel_evt.clear()
                     self._tx_active = True
                     self._tx_phase = "check"
+                    self._tx_ever_wrote = False
+                    self._want_wifi_after_cancel = False
                 threading.Thread(target=self.run_transaction_bg, daemon=True).start()
             elif act == "back":
                 with self.lock:
-                    if self._tx_active or self._gpt_damaged:
+                    if self._tx_active:
                         continue
                 if self.cur_screen == "confirm":
                     self.show_wifi()
@@ -337,27 +380,28 @@ class InstallerApp:
                     self.show_welcome()
             elif act == "change_network":
                 with self.lock:
-                    if self._tx_active and self._tx_phase not in ("check", "download"):
-                        print(f"[ui->backend] ignored change_network during {self._tx_phase} phase", flush=True)
+                    if self._tx_active:
+                        if self._tx_ever_wrote or self._tx_phase not in ("check", "download"):
+                            print(f"[ui->backend] ignored change_network during {self._tx_phase} (wrote={self._tx_ever_wrote})", flush=True)
+                            continue
+                        self._want_wifi_after_cancel = True
+                        self.cancel_evt.set()
                         continue
-                self.cancel_evt.set()
                 self.show_wifi()
             elif act == "retry":
                 with self.lock:
-                    if self._tx_active or self._gpt_damaged:
+                    if self._tx_active:
                         continue
                 self.show_welcome()
             elif act == "reboot":
                 with self.lock:
-                    if self._gpt_damaged:
-                        print("[ui->backend] BLOCKED reboot because GPT rollback failed (boot_slot.Damaged)", flush=True)
+                    if self._tx_active:
                         continue
                 subprocess.run(["sync"])
                 subprocess.run(["reboot", "-f"])
             elif act == "poweroff":
                 with self.lock:
-                    if self._gpt_damaged:
-                        print("[ui->backend] BLOCKED poweroff because GPT rollback failed (boot_slot.Damaged)", flush=True)
+                    if self._tx_active:
                         continue
                 subprocess.run(["sync"])
                 subprocess.run(["poweroff", "-f"])

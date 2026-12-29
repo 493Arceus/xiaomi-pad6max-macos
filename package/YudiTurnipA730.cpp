@@ -231,7 +231,7 @@ private:
     };
 
     void syncCompleted() {
-        if (!completedFn_) return;
+        if (!completedFn_ || __atomic_load_n(&stopped_, __ATOMIC_ACQUIRE)) return;
         const uint32_t hwDone = completedFn_(ctx_);
         const uint64_t now = GpuNow();
         GpuHeld held(spin_);
@@ -378,6 +378,10 @@ void turnipRecoverCall(void *, void *) {
     }
     IOLog("[YUDI-TURNIP] starting GPU hang recovery #%u\n", gTurnip.recoveries + 1u);
     gTurnip.device->halt(true);
+    /* Snapshot any jobs that already finished on hardware BEFORE stopping the ring,
+     * then stop() freezes syncCompleted() so smokeTestSpace()'s post-reset fence advance
+     * (hwDone + 1) can NEVER collide with or falsely retire the hung job before rewind(). */
+    gTurnip.rings->look();
     gTurnip.rings->stop();
     const uint32_t hwDone = hwRingCompleted(nullptr);
     IOReturn st = gTurnip.hw.restartGpu ? gTurnip.hw.restartGpu(hwDone) : kIOReturnUnsupported;

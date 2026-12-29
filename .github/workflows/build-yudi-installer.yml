@@ -394,7 +394,7 @@ jobs:
 
           # Hard CI gate: verify bundled prebuilts & installer scripts have zero known bootloop/AMFI defects!
           python3 - "$ROOT" "$PREBUILT_VER" <<'PY'
-          import lzma, pathlib, struct, subprocess, sys, tarfile, tempfile
+          import lzma, pathlib, re, struct, subprocess, sys, tarfile, tempfile
           root = pathlib.Path(sys.argv[1])
           ver = sys.argv[2]
           pb = root / "opt/yudi/prebuilts"
@@ -426,7 +426,7 @@ jobs:
               assert b"High Bank Low" in fv, "UEFI FD missing High Bank Low region"
               for bad_region in (b"HLOS Modem", b"HLOS Middle", b"HLOS Trusted UI"):
                   assert bad_region not in fv, f"FATAL: UEFI FD contains unsafe low-bank override {bad_region!r}"
-              if '"--outside-memory"' in asm_txt:
+              if re.search(r"['\"]--outside-memory['\"]", asm_txt):
                   assert b"darwinboot-memory-outside-kept" in fv, (
                       "FATAL: yudi_assemble.py passes --outside-memory but UEFI FD lacks darwinboot-memory-outside-kept!"
                   )

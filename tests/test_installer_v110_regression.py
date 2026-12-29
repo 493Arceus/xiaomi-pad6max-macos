@@ -504,6 +504,17 @@ class TestInstallerV110Regression(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             rf_bad200.fetch_range(0, 1023)
 
+        # HTTP 206 without Content-Range header must also be rejected
+        rf_nocr = ya.HttpRangeFile(
+            "https://updates.cdn-apple.com/nocr.ipsw",
+            size=4096,
+            opener=lambda req, timeout=30: FakeResp(b"X" * 1024, status=206, headers={}),
+            max_retries=2,
+            retry_sleep_s=0.0,
+        )
+        with self.assertRaises(RuntimeError):
+            rf_nocr.fetch_range(0, 1023)
+
         c404 = {"n": 0}
         def err404_opener(req, timeout=30):
             c404["n"] += 1
@@ -610,12 +621,20 @@ class TestInstallerV110Regression(unittest.TestCase):
 
         setup_txt = (REPO / "installer/backend/yudi_setup.py").read_text(encoding="utf-8")
         self.assertIn("self._tx_active", setup_txt)
+        self.assertIn("self._tx_ever_wrote", setup_txt)
+        self.assertIn("self._want_wifi_after_cancel", setup_txt)
         self.assertIn("boot_slot.Damaged", setup_txt)
         self.assertIn("1024 if gb > 700", setup_txt)
+
+        bs_txt = (REPO / "installer/backend/boot_slot.py").read_text(encoding="utf-8")
+        self.assertIn("os.O_RDONLY if readonly else os.O_RDWR", bs_txt)
+        self.assertIn("readonly=True", asm_txt)
+        self.assertIn("ensure_lba0_invalidated", asm_txt)
 
         pkg_txt = (REPO / "scripts/package_v110_prebuilts.py").read_text(encoding="utf-8")
         self.assertIn('assert b"High Bank Low" in fv', pkg_txt)
         self.assertIn("assert bad_region not in fv", pkg_txt)
+        self.assertIn('"cdsp=1" not in btoks', pkg_txt)
 
         seed_txt = (REPO / "installer/backend/yudi_data_seed.py").read_text(encoding="utf-8")
         self.assertIn("check=not data_err", seed_txt)

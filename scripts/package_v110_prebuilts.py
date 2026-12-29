@@ -115,6 +115,10 @@ def main() -> int:
     assert kb.count(b"YUDI_OSS_PLACEHOLDER_ZAP_011608!") == 1, "Missing ZAP placeholder"
     assert b"gpu-turnip" in kb, "Unprelinked kernel missing gpu-turnip"
     assert b"uefi-watchdog=0" in kb, "Unprelinked kernel missing uefi-watchdog=0"
+    bidx = kb.find(b"owner-staged-apps=1")
+    assert bidx >= 0, "Unprelinked kernel missing PE_builtin_boot_args"
+    btoks = set(kb[bidx : kb.index(b"\x00", bidx)].decode("ascii", "ignore").split())
+    assert "cdsp=1" not in btoks and "cam=1" not in btoks, "PE_builtin_boot_args must not enable cdsp=1/cam=1"
     k_ncmds = struct.unpack_from("<I", kb, 16)[0]
     k_off = 32
     k_data_sz = 0

@@ -156,13 +156,24 @@ int main() {
     uint32_t over = 0;
     assert(rings.submit(GpuRings::Desktop, 7u, nullptr, 0u, &over) == kIOReturnBusy);
 
-    // 8. stop() rejects all future submissions; resumeAfterRestart() restores submission cleanly
+    // 8. stop() rejects all future submissions AND freezes syncCompleted() so post-reset smokeTestSpace()
+    //    advancing hw.hwDone to hungJob.hwFence CANNOT falsely retire the hung job before GpuScheduler::rewind()!
+    uint32_t hungSeq = 0;
+    assert(rings.submit(1u, 11u, &ibs[0], 1u, &hungSeq) == kIOReturnSuccess);
+    const uint32_t hungHw = hw.nextHwFence;
+    const uint32_t preStopCompleted = rings.completed(1u);
+    assert(preStopCompleted < hungSeq);
     rings.stop();
     assert(rings.submit(1u, 11u, nullptr, 0u, &over) == kIOReturnNotReady);
+    // Simulate gpuRestart(hwDone) + smokeTestSpace() advancing hwDone == hungHw before rewind()
+    hw.hwDone = hungHw;
+    assert(rings.completed(1u) == preStopCompleted);
+    // resumeAfterRestart() resets in-flight queue and restores submission cleanly
     rings.resumeAfterRestart();
+    assert(rings.completed(1u) == hungSeq);
     uint32_t sAfter = 0;
     assert(rings.submit(1u, 11u, &ibs[0], 1u, &sAfter) == kIOReturnSuccess);
-    assert(sAfter > 2u);
+    assert(sAfter > hungSeq);
 
     printf("YudiA730Rings host C++ test PASS (submits=%u)\n", rings.submitCount());
     return 0;

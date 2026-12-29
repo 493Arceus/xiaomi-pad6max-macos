@@ -83,16 +83,17 @@ def need(condition: bool, message: str) -> None:
 class Disk:
     """Whole-sector block I/O with O_DIRECT on block devices and page-aligned mmap buffers."""
 
-    def __init__(self, path: str | os.PathLike[str], sector: int, direct: bool | None = None) -> None:
+    def __init__(self, path: str | os.PathLike[str], sector: int, direct: bool | None = None, *, readonly: bool = False) -> None:
         self.path = str(path)
         self.sector = int(sector)
         need(self.sector >= 512 and (self.sector & (self.sector - 1)) == 0, f"invalid sector size {sector}")
         st = os.stat(self.path)
         use_direct = stat.S_ISBLK(st.st_mode) if direct is None else bool(direct)
-        flags = os.O_RDWR
+        flags = os.O_RDONLY if readonly else os.O_RDWR
         if use_direct and hasattr(os, "O_DIRECT"):
             flags |= os.O_DIRECT
         self.direct = bool(use_direct and hasattr(os, "O_DIRECT"))
+        self.readonly = bool(readonly)
         self.fd = os.open(self.path, flags)
 
     def close(self) -> None:

@@ -212,11 +212,14 @@ class HttpRangeFile:
                     headers={"Range": "bytes=0-0", "User-Agent": "yudi-installer/1.1", "Accept-Encoding": "identity"},
                 )
                 with self._opener(req2, timeout=30) as r2:
+                    st2 = getattr(r2, "status", None)
+                    if st2 is None and hasattr(r2, "getcode"):
+                        st2 = r2.getcode()
                     cr = r2.headers.get("Content-Range") or ""
                     m = re.match(r"^bytes\s+0-0/(\d+)$", cr.strip())
-                    if getattr(r2, "status", 206) == 206 and m:
+                    if st2 == 206 and m:
                         return int(m.group(1))
-                    raise OSError(f"Apple CDN probe returned status={getattr(r2, 'status', None)}, Content-Range={cr!r}")
+                    raise OSError(f"Apple CDN probe returned status={st2}, Content-Range={cr!r}")
             except urllib.error.HTTPError as e:
                 last_err = e
                 if 400 <= e.code < 500 and e.code != 429:
@@ -281,8 +284,8 @@ class HttpRangeFile:
                     if status != 206:
                         raise OSError(f"Expected HTTP 206 Partial Content for bytes={cur_start}-{end}, got status={status}")
                     cr = (r.headers.get("Content-Range") or "").strip() if hasattr(r, "headers") else ""
-                    if cr and not cr.startswith(f"bytes {cur_start}-"):
-                        raise OSError(f"Unexpected Content-Range {cr!r} for bytes={cur_start}-{end}")
+                    if not cr.startswith(f"bytes {cur_start}-"):
+                        raise OSError(f"Missing/unexpected Content-Range {cr!r} for bytes={cur_start}-{end}")
                     while len(got) < want:
                         if cancel and cancel.is_set():
                             raise RuntimeError("用户取消了下载")
@@ -414,14 +417,29 @@ def current_slot() -> str:
                 s = tok.split("_", 1)[1].strip()
                 if s in ("a", "b"):
                     return s
-    # Fallback: inspect live GPT ACTIVE bits on boot_a vs boot_b rather than blindly guessing slot "a"
+    # Fallback: read-only inspect live GPT ACTIVE bits on boot_a vs boot_b (trying primary then backup GPT)
     active: list[str] = []
     try:
-        disk_path, sector, _ = boot_slot.resolve_live_boot_partition("a", part_dir=PART_DIR)
-        with closing(boot_slot.Disk(disk_path, sector, direct=False)) as disk:
-            primary = boot_slot.read_copy(disk, 1)
+        disk_path = None
+        sector = 0
+        for probe_slot in ("a", "b"):
+            try:
+                disk_path, sector, _ = boot_slot.resolve_live_boot_partition(probe_slot, part_dir=PART_DIR)
+                break
+            except Exception:
+                continue
+        if disk_path is None:
+            raise RuntimeError("neither boot_a nor boot_b found under by-partlabel")
+        with closing(boot_slot.Disk(disk_path, sector, direct=False, readonly=True)) as disk:
+            try:
+                gpt = boot_slot.read_copy(disk, 1)
+            except Exception:
+                disk_bytes = os.lseek(disk.fd, 0, os.SEEK_END)
+                if disk_bytes < sector * 2:
+                    raise
+                gpt = boot_slot.read_copy(disk, (disk_bytes // sector) - 1)
         for s in ("a", "b"):
-            _, ent = primary.find(f"boot_{s}")
+            _, ent = gpt.find(f"boot_{s}")
             if ent.attributes & boot_slot.ACTIVE:
                 active.append(s)
     except Exception as err:
@@ -646,7 +664,7 @@ def extract_ipsw_member(
             chunk = src.read(2 << 20)
             if not chunk:
                 break
-            dst.write(chunk)
+            write_all(dst, chunk)
             done += len(chunk)
             if report:
                 dt = max(0.5, time.monotonic() - t0)
@@ -958,17 +976,24 @@ def build_root_policies_and_shngroot(
     if scratch_off < 32 << 30:
         raise RuntimeError(f"userdata too small ({ud_bytes} B) for in-place AEA staging")
 
-    # Invalidate any prior SHNGROOT header at LBA 0 FIRST so an interrupted install never
-    # leaves an old valid manifest pointing at partially overwritten volume windows.
-    with ud.open("r+b", buffering=0) as f:
-        f.seek(0)
-        write_all(f, bytes(4096))
-        f.flush()
-        os.fsync(f.fileno())
-
     # Generate fresh local ephemeral owner RSA-3072 key (always unlinked in finally!)
     priv = work / "owner.pem"
     pub = work / "owner-pub.pem"
+    lba0_zeroed = False
+
+    def ensure_lba0_invalidated() -> None:
+        nonlocal lba0_zeroed
+        if lba0_zeroed:
+            return
+        if cancel_evt and cancel_evt.is_set():
+            raise RuntimeError("用户取消了下载")
+        with ud.open("r+b", buffering=0) as f:
+            f.seek(0)
+            write_all(f, bytes(4096))
+            f.flush()
+            os.fsync(f.fileno())
+        lba0_zeroed = True
+
     try:
         subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out", str(priv)], check=True)
         subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)], check=True)
@@ -1003,6 +1028,7 @@ def build_root_policies_and_shngroot(
                 )
                 base_done += aea_sz
                 report("assemble", dec_p)
+                ensure_lba0_invalidated()
                 subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
                 subprocess.run(["/bin/losetup", "-r", "-o", str(scratch_off), "--sizelimit", str(aea_sz), "/dev/loop1", str(ud)], check=True)
                 try:
@@ -1016,6 +1042,7 @@ def build_root_policies_and_shngroot(
                 if dec_sz != plain_sz or dec_sha != expected_sha:
                     raise RuntimeError(f"{name}: decrypted mismatch ({dec_sz} B, {dec_sha})")
             else:
+                ensure_lba0_invalidated()
                 got_sz = stream_ipsw_member_to_dev(
                     zf, member, ud, win_off, report, cancel_evt, base_done, grand_total,
                     pct_start=dl_s, pct_end=dl_e, rf=rf,
