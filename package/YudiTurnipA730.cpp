@@ -633,10 +633,10 @@ extern "C" size_t yudi_turnip_describe(char *out, size_t cap) {
         out[0] = 0;
         return 0u;
     }
+    size_t used = 0u;
     auto append = [&](int n) {
         if (n > 0) used += size_t(n) < cap - used ? size_t(n) : cap - used - 1u;
     };
-    size_t used = 0u;
     append(snprintf(out, cap, "turnip active=1 submits=%u dwakes=%u fault=%u\n",
                     gTurnip.rings ? gTurnip.rings->submitCount() : 0u,
                     __atomic_load_n(&gTurnip.displayWakes, __ATOMIC_RELAXED),
