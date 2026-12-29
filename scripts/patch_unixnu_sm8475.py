@@ -357,6 +357,28 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
             pub_cpp.write_text(ptxt.replace(old_mb, new_mb, 1), encoding="utf-8")
             print(f"Patched {pub_cpp} (gpu-mailbox panel_off 25 ms throttle)")
 
+    # Dual-backend Metal dispatch: when gpu-turnip=1 is active, route AGXAccelerator::newUserClient
+    # to TurnipMetal's TurnipDeviceUserClient / GpuWindowClient instead of NativeAdrenoMetal.
+    for acc_cpp in unixnu.rglob("NativeAdrenoAccelerator.cpp"):
+        atxt = acc_cpp.read_text(encoding="utf-8")
+        if "yudi_turnip_new_user_client" in atxt:
+            continue
+        old_decl = 'extern "C" IOReturn native_adreno_new_user_client(IOService *,task_t,void *,UInt32,OSDictionary *,IOUserClient **,unsigned);'
+        new_decl = (
+            'extern "C" IOReturn native_adreno_new_user_client(IOService *,task_t,void *,UInt32,OSDictionary *,IOUserClient **,unsigned);\n'
+            'extern "C" bool yudi_turnip_active(void) __attribute__((weak_import));\n'
+            'extern "C" IOReturn yudi_turnip_new_user_client(IOService *,task_t,void *,UInt32,OSDictionary *,IOUserClient **) __attribute__((weak_import));'
+        )
+        old_body = '    unsigned limit=0;   /* gpu-metal-opens: connections granted to each process name (0 = unlimited, as on Apple GPUs) */'
+        new_body = (
+            '    if(&yudi_turnip_active && yudi_turnip_active() && &yudi_turnip_new_user_client)\n'
+            '        return yudi_turnip_new_user_client(this,owningTask,securityID,type,properties,handler);\n'
+            '    unsigned limit=0;   /* gpu-metal-opens: connections granted to each process name (0 = unlimited, as on Apple GPUs) */'
+        )
+        if old_decl in atxt and old_body in atxt:
+            acc_cpp.write_text(atxt.replace(old_decl, new_decl, 1).replace(old_body, new_body, 1), encoding="utf-8")
+            print(f"Patched {acc_cpp} (dual-backend TurnipMetal newUserClient dispatch)")
+
 
 def patch_bootstrap_and_sectalign(unixnu: Path) -> None:
     for bp in (

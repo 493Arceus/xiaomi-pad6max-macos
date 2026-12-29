@@ -1,0 +1,240 @@
+name: yudi Self-Hosted M1 Pro TurnipMetal A730 Bundle Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      pagesize:
+        description: Mach-O codesign page size (16384 for 16K hybrid kernel, 4096 for 4K)
+        type: choice
+        options:
+          - "16384"
+          - "4096"
+        default: "16384"
+      extra_tag:
+        description: Optional label suffix for artifact filename
+        type: string
+        default: a730-16k
+      clean_cache:
+        description: Wipe cached Mesa/LLVM build directories before compiling
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: yudi-selfhosted-turnipmetal
+  cancel-in-progress: false
+
+jobs:
+  turnipmetal-a730-build:
+    runs-on: self-hosted
+    timeout-minutes: 120
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      LC_ALL: C
+      LANG: C
+      TZ: UTC
+    steps:
+      - name: Configure proxy, Xcode SDK, and Python Meson venv
+        run: |
+          set -euo pipefail
+          WS="${HOME}/yudi-ci-ws"
+          TOOLS="${HOME}/yudi-tools"
+          mkdir -p "$WS" "$TOOLS/bin"
+          echo "WS_ROOT=$WS" >> "$GITHUB_ENV"
+          echo "TOOLS=$TOOLS" >> "$GITHUB_ENV"
+          export PATH="$TOOLS/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "/usr/local/bin" >> "$GITHUB_PATH"
+
+          # Detect desktop proxy or fast GitHub mirror
+          PROXY_INFO=$(python3 - <<'PY'
+          import re, subprocess
+          out = subprocess.check_output(["scutil", "--proxy"], text=True)
+          kv = dict(re.findall(r"^\s*(\w+)\s*:\s*(.+?)\s*$", out, re.M))
+          http_url = f"http://{kv['HTTPProxy']}:{kv['HTTPPort']}" if kv.get("HTTPEnable") == "1" and kv.get("HTTPProxy") else ""
+          https_url = f"http://{kv['HTTPSProxy']}:{kv['HTTPSPort']}" if kv.get("HTTPSEnable") == "1" and kv.get("HTTPSProxy") else ""
+          chosen = https_url or http_url
+          print(f"HTTP={http_url or chosen}")
+          print(f"HTTPS={https_url or chosen}")
+          PY
+          )
+          HTTP_P=$(echo "$PROXY_INFO" | awk -F= '/^HTTP=/{print $2}')
+          HTTPS_P=$(echo "$PROXY_INFO" | awk -F= '/^HTTPS=/{print $2}')
+          if [ -n "$HTTPS_P" ] && curl -sf --max-time 8 -x "$HTTPS_P" https://api.github.com/zen >/dev/null 2>&1; then
+            echo "Proxy OK: $HTTPS_P"
+            echo "http_proxy=$HTTP_P" >> "$GITHUB_ENV"
+            echo "https_proxy=$HTTPS_P" >> "$GITHUB_ENV"
+            echo "HTTP_PROXY=$HTTP_P" >> "$GITHUB_ENV"
+            echo "HTTPS_PROXY=$HTTPS_P" >> "$GITHUB_ENV"
+          else
+            TEST_ASSET="https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip"
+            if ! curl -fsSL --connect-timeout 6 --max-time 10 "$TEST_ASSET" -o /tmp/test-tm.zip 2>/dev/null; then
+              for m in "https://gh-proxy.org/" "https://ghfast.top/" "https://hk.gh-proxy.com/"; do
+                if curl -fsSL --connect-timeout 6 --max-time 12 "${m}${TEST_ASSET}" -o /tmp/test-tm.zip 2>/dev/null && [ -s /tmp/test-tm.zip ]; then
+                  echo "GH_MIRROR=$m" >> "$GITHUB_ENV"
+                  break
+                fi
+              done
+            fi
+            rm -f /tmp/test-tm.zip
+          fi
+
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            else
+              XCODE_DEV=$(xcode-select -p)
+            fi
+          fi
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          export DEVELOPER_DIR="$XCODE_DEV"
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+
+          # Ensure isolated Python venv with meson, mako, pyyaml, packaging (zero sudo!)
+          VENV="$TOOLS/turnip-venv"
+          if [ ! -x "$VENV/bin/meson" ]; then
+            python3 -m venv "$VENV"
+            "$VENV/bin/pip" install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple || "$VENV/bin/pip" install --upgrade pip
+            "$VENV/bin/pip" install meson mako pyyaml packaging -i https://pypi.tuna.tsinghua.edu.cn/simple \
+              || "$VENV/bin/pip" install meson mako pyyaml packaging
+          fi
+          echo "$VENV/bin" >> "$GITHUB_PATH"
+          "$VENV/bin/meson" --version
+          cmake --version | head -n 1
+          ninja --version
+
+      - name: Sync yudi-port-lab and pinned TurnipMetal v1.0.0
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT"
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}.git"
+          TARGET_SHA="${GITHUB_SHA}"
+
+          git_retry() {
+            local attempt
+            local mirrors=(
+              "https://ghfast.top/https://github.com/"
+              "https://kkgithub.com/"
+              "https://hk.gh-proxy.com/https://github.com/"
+              "https://github.com/"
+            )
+            for attempt in 0 1 2 3; do
+              if [ "$attempt" -gt 0 ]; then
+                local gp="${mirrors[$attempt]}"
+                for k in $(git config --global --get-regexp '^url\..*\.insteadof$' 2>/dev/null | awk '{print $1}' | sort -u); do
+                  git config --global --unset-all "$k" 2>/dev/null || true
+                done
+                if [ "$gp" != "https://github.com/" ]; then
+                  git config --global "url.${gp}.insteadOf" "https://github.com/"
+                fi
+                sleep 3
+              fi
+              if "$@"; then return 0; fi
+            done
+            return 1
+          }
+
+          if [ ! -d yudi-port-lab/.git ]; then
+            git_retry git clone "$REPO_URL" yudi-port-lab
+          fi
+          git_retry git -C yudi-port-lab fetch --prune origin
+          git -C yudi-port-lab checkout --force "$TARGET_SHA"
+          git -C yudi-port-lab clean -fdx
+
+          TURNIP_SHA="9800a18bd7751120d14d04333ea1735c7b4d87b3"
+          if [ ! -d TurnipMetal-build-src/.git ]; then
+            rm -rf TurnipMetal-build-src
+            git_retry git clone https://github.com/yzddmr6/TurnipMetal.git TurnipMetal-build-src
+          elif ! git -C TurnipMetal-build-src cat-file -e "${TURNIP_SHA}^{commit}" 2>/dev/null; then
+            git_retry git -C TurnipMetal-build-src fetch --prune origin
+          fi
+          git -C TurnipMetal-build-src checkout --force "$TURNIP_SHA"
+          git -C TurnipMetal-build-src clean -fdx
+
+          if [ "${{ inputs.clean_cache }}" = "true" ]; then
+            echo "Cleaning cached Mesa/LLVM build directories (preserving downloaded archives)..."
+            rm -rf "$WS_ROOT/TurnipMetal-cache/backend/build-"* "$WS_ROOT/TurnipMetal-cache/compiler/llvm-"* "$WS_ROOT/TurnipMetal-cache/driver" "$WS_ROOT/TurnipMetal-cache/programs-obj"
+          fi
+
+      - name: Build TurnipMetal.bundle (Adreno 730 <A7XX>, 16K-signed) and test programs
+        run: |
+          set -euo pipefail
+          JOBS=$(sysctl -n hw.ncpu)
+          OUT="$WS_ROOT/turnipmetal-out"
+          rm -rf "$OUT"
+          "$TOOLS/turnip-venv/bin/python3" "$WS_ROOT/yudi-port-lab/scripts/build_turnipmetal_macos.py" \
+            --turnip-dir "$WS_ROOT/TurnipMetal-build-src" \
+            --cache-dir "$WS_ROOT/TurnipMetal-cache" \
+            --output "$OUT" \
+            --pagesize "${{ inputs.pagesize }}" \
+            --jobs "$JOBS"
+          ls -lh "$OUT/TurnipMetal.bundle/Contents/MacOS/TurnipMetal" \
+                 "$OUT/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib" \
+                 "$OUT/programs/"
+          cat "$OUT/trust.json"
+
+      - name: Package and upload TurnipMetal A730 bundle to ci-artifacts
+        run: |
+          set -euo pipefail
+          cd "$WS_ROOT"
+          SHORT_SHA=$(git -C yudi-port-lab rev-parse --short HEAD)
+          TAG_SFX="${{ inputs.extra_tag }}"
+          TARBALL="yudi-turnipmetal-${GITHUB_RUN_ID}-${SHORT_SHA}-${TAG_SFX}.tar.zst"
+          tar -cf - -C "$WS_ROOT/turnipmetal-out" . | zstd -T0 -3 -o "$TARBALL"
+          ls -lh "$TARBALL"
+
+          python3 - "$TARBALL" <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+
+          tarball = sys.argv[1]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          tag = "ci-artifacts"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "yudi-selfhosted-turnipmetal",
+          }
+
+          def api(method, url, data=None, content_type="application/json"):
+              hdrs = dict(headers)
+              if data is not None:
+                  hdrs["Content-Type"] = content_type
+              req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+              with urllib.request.urlopen(req, timeout=300) as resp:
+                  return json.loads(resp.read().decode())
+
+          try:
+              rel = api("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+              payload = json.dumps({
+                  "tag_name": tag,
+                  "name": "Yudi Self-Hosted CI Artifacts",
+                  "body": "Automated rolling open-source CI artifacts.",
+                  "prerelease": True,
+              }).encode()
+              rel = api("POST", f"https://api.github.com/repos/{repo}/releases", payload)
+
+          for asset in rel.get("assets", []):
+              if asset["name"] == os.path.basename(tarball):
+                  req = urllib.request.Request(asset["url"], headers=headers, method="DELETE")
+                  urllib.request.urlopen(req, timeout=60).read()
+
+          upload_url = rel["upload_url"].split("{")[0] + f"?name={os.path.basename(tarball)}"
+          with open(tarball, "rb") as f:
+              blob = f.read()
+          res = api("POST", upload_url, blob, content_type="application/zstd")
+          print(f"UPLOADED: {res['browser_download_url']} ({len(blob)} bytes)")
+          PY

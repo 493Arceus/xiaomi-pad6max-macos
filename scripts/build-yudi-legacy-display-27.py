@@ -690,6 +690,76 @@ for old_s, new_s, lbl in (
         require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')
         nld_txt = nld_txt.replace(old_s, new_s, 1)
 
+# TurnipMetal display synchronization hooks (non-blocking waitSurface + IRQ-driven display wake when gpu-turnip=1)
+turnip_decl_old = 'extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));'
+turnip_decl_new = (
+    'extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));\n'
+    'extern "C" bool yudi_turnip_active(void) __attribute__((weak_import));\n'
+    'extern "C" bool yudi_turnip_surface_ready(const void *surface) __attribute__((weak_import));\n'
+    'extern "C" void yudi_turnip_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));\n'
+    'extern "C" void yudi_turnip_arm_display_wake(void) __attribute__((weak_import));\n'
+    'extern "C" void yudi_turnip_disarm_display_wake(void) __attribute__((weak_import));'
+)
+turnip_disarm_old = '            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();'
+turnip_disarm_new = (
+    '            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();\n'
+    '            if(&yudi_turnip_disarm_display_wake)yudi_turnip_disarm_display_wake();'
+)
+turnip_reg_old = '                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);'
+turnip_reg_new = (
+    '                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);\n'
+    '                    if(&yudi_turnip_register_display_wake)yudi_turnip_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);'
+)
+turnip_unreg_old = '        if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);'
+turnip_unreg_new = (
+    '        if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);\n'
+    '        if(&yudi_turnip_register_display_wake)yudi_turnip_register_display_wake(nullptr,nullptr);'
+)
+turnip_wrote_old = '        // Preserve the CPU-only backend when no GPU fence interface is linked.'
+turnip_wrote_new = (
+    '        if(&yudi_turnip_active && yudi_turnip_active()) {\n'
+    '            OSObject *tSurf=nullptr;\n'
+    '            if(slot && slot->surface)tSurf=slot->surface;\n'
+    '            else if(request)memcpy(&tSurf,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(tSurf));\n'
+    '            if(!tSurf || !&yudi_turnip_surface_ready || yudi_turnip_surface_ready(tSurf)) {\n'
+    '                disarmFenceWatch();\n'
+    '                if(fenceTimer)fenceTimer->cancelTimeout();\n'
+    '                traceGpuComplete=true;\n'
+    '                lastFenceWaitUs=0;\n'
+    '                if(fenceSince) {\n'
+    '                    uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);\n'
+    '                    const uint32_t us=uint32_t(ns/1000);\n'
+    '                    lastFenceWaitUs=us;\n'
+    '                    native_legacy_direct[10]=native_legacy_direct[10]+us;\n'
+    '                    if(us>native_legacy_direct[11])native_legacy_direct[11]=us;\n'
+    '                    if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;\n'
+    '                }\n'
+    '                *outE1={};outE1->fenceWaitUs=lastFenceWaitUs;\n'
+    '                fenceFor=nullptr;return true;\n'
+    '            }\n'
+    '            if(!fenceSince){fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}\n'
+    '            if(gopFenceIrq && fenceWakeSource && &yudi_turnip_arm_display_wake) {\n'
+    '                fenceWatchArmed=true;\n'
+    '                yudi_turnip_arm_display_wake();\n'
+    '                fenceTimer->setTimeoutUS(8000);\n'
+    '            } else {\n'
+    '                fenceTimer->setTimeoutUS(200);\n'
+    '            }\n'
+    '            return false;\n'
+    '        }\n'
+    '        // Preserve the CPU-only backend when no GPU fence interface is linked.'
+)
+for old_s, new_s, lbl in (
+    (turnip_decl_old, turnip_decl_new, 'TurnipMetal display weak decls'),
+    (turnip_disarm_old, turnip_disarm_new, 'TurnipMetal disarmFenceWatch'),
+    (turnip_reg_old, turnip_reg_new, 'TurnipMetal register_display_wake'),
+    (turnip_unreg_old, turnip_unreg_new, 'TurnipMetal unregister_display_wake'),
+    (turnip_wrote_old, turnip_wrote_new, 'TurnipMetal gpuWrote sync'),
+):
+    if new_s not in nld_txt:
+        require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')
+        nld_txt = nld_txt.replace(old_s, new_s, 1)
+
 nld_src.write_text(nld_txt)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
 
@@ -1055,14 +1125,71 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      ETH_OUT / 'ShengEthernet.o', eth_late])
 print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} ({len(eth_slots)}), {interface_vt} ({len(interface_slots)})')
 
-# 3c. SM8475 (yudi) Adreno 730 GPU power/GMU/Metal probe + GPU memory pool
+# 3c. SM8475 (yudi) Adreno 730 GPU power/GMU/Metal probe + GPU memory pool + TurnipMetal kernel core
 GPU_OUT = OUT / 'yudi-gpu'
 GPU_OUT.mkdir(parents=True, exist_ok=True)
 compile_cpp(KITS / 'GpuMemoryPool.cpp', GPU_OUT / 'GpuMemoryPool.o', ())
 gpu_inc = tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4', 'kits/Sm8550Platform')
                 for x in ('-I', str(ROOT / d)))
-compile_cpp(KITS / 'GpuPowerProbe.cpp', GPU_OUT / 'GpuPowerProbe.o', gpu_inc)
-print('GPU: compiled GpuMemoryPool.o + GpuPowerProbe.o (SM8475 Adreno 730v3)')
+compile_cpp(KITS / 'GpuPowerProbe.cpp', GPU_OUT / 'GpuPowerProbe.o', (*gpu_inc, '-I', str(KITS)))
+
+# TurnipMetal portable kernel core + YudiTurnipA730 hardware adapter + 26C5035r IOSurface.kext symbol bindings
+turnip_objs = []
+TURNIP_DIR = DEVICE / 'drivers/TurnipMetal'
+require((TURNIP_DIR / 'kernel/GpuDevice.cpp').is_file(), f'Missing staged TurnipMetal kernel at {TURNIP_DIR}')
+TURNIP_OUT = GPU_OUT / 'turnip'
+TURNIP_OUT.mkdir(parents=True, exist_ok=True)
+tm_inc = (
+    '-I', str(TURNIP_DIR),
+    '-I', str(TURNIP_DIR / 'kernel'),
+    '-I', str(TURNIP_DIR / 'kernel/ArmSmmu4K'),
+    '-I', str(KITS),
+    *gpu_inc,
+    '-DXNU_TARGET_OS_OSX=1',
+    '-mgeneral-regs-only',
+    '-Wno-unused-function',
+    '-Wno-missing-field-initializers',
+    '-Wno-sign-compare',
+)
+compile_c(TURNIP_DIR / 'kernel/ArmSmmu4K/ArmSmmu4KPaged.c', TURNIP_OUT / 'ArmSmmu4KPaged.o',
+          extra=('-I', str(TURNIP_DIR / 'kernel/ArmSmmu4K'), '-I', str(ROOT / 'kits/ArmSmmu4K')))
+turnip_objs.append(TURNIP_OUT / 'ArmSmmu4KPaged.o')
+for stem in (
+    'GpuCache', 'GpuDevice', 'GpuMemory', 'GpuResidency', 'GpuScheduler',
+    'GpuSpace', 'GpuSurfaceCache', 'GpuUserClient', 'GpuWindows',
+):
+    obj_tm = TURNIP_OUT / f'{stem}.o'
+    compile_cpp(TURNIP_DIR / 'kernel' / f'{stem}.cpp', obj_tm, tm_inc)
+    turnip_objs.append(obj_tm)
+compile_cpp(KITS / 'YudiTurnipA730.cpp', TURNIP_OUT / 'YudiTurnipA730.o', tm_inc)
+turnip_objs.append(TURNIP_OUT / 'YudiTurnipA730.o')
+
+# Exact verified 26C5035r IOSurface.kext unslid VAs (cross-checked against legacy-display-26C5035r.json
+# and kernelcache.decompressed bti c prologues) so TurnipMetal links cleanly into core XNU pre-prelink.
+TURNIP_IOSURFACE_VAS = {
+    '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aef3e80,
+    '__ZN13IOSurfaceRoot28copyPortNameForSurfaceInTaskEP4taskP9IOSurfacePj': 0xfffffe000aef40b4,
+    '__ZNK9IOSurface19getMemoryDescriptorEv': 0xfffffe000aee2648,
+    '__ZNK9IOSurface14getAllocOffsetEv': 0xfffffe000aee27bc,
+    '__ZNK9IOSurface12getAllocSizeEv': 0xfffffe000aedf3d8,
+    '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aedff28,
+    '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aeee280,
+    '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aeee298,
+    '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aeee2cc,
+    '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aed67c8,
+}
+tm_bind_text, tm_bind_addrs = '.text\n.p2align 2\n', ''
+for sym, raw_va in sorted(TURNIP_IOSURFACE_VAS.items()):
+    va = raw_va + slide
+    tm_bind_addrs += f'.globl {sym}.original\n.set {sym}.original, {va:#x}\n'
+    tm_bind_text += f'.globl {sym}\n{sym}:\n bti c\n b {sym}.original\n'
+(TURNIP_OUT / 'turnip-iosurface-bindings.S').write_text(tm_bind_text)
+(TURNIP_OUT / 'turnip-iosurface-addresses.S').write_text(tm_bind_addrs)
+for stem in ('turnip-iosurface-bindings', 'turnip-iosurface-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
+         TURNIP_OUT / (stem + '.S'), '-o', TURNIP_OUT / (stem + '.o')])
+    turnip_objs.append(TURNIP_OUT / (stem + '.o'))
+print(f'GPU: compiled GpuMemoryPool.o + GpuPowerProbe.o + TurnipMetal A730 kernel ({len(turnip_objs)} objs, 10 IOSurface bindings)')
 
 # 3d. SM8475 (yudi) HID + Novatek NT36532 SPI Touchscreen + PMK8350/PM8350 Buttons
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or (ROOT / 'kits/sheng').resolve().parent)
@@ -1733,7 +1860,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o', AES_OUT / 'FairPlayIdentity.o',
      eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o',
-     GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o',
+     GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o', *turnip_objs,
      hid_late, kbd_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
      HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'ButtonProbe.o', SLEEP_OUT / 'ShengSleep.o', HID_OUT / 'NvtFirmware.o',
      KBD_OUT / 'Wn8030.o', KBD_OUT / 'YudiTrackpadMtFrame.o', KBD_OUT / 'KeyboardProbe.o',
