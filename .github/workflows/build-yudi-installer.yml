@@ -406,12 +406,12 @@ jobs:
           assert "--vroot-key" in asm_txt, "VROOTKEY injection missing in yudi_assemble.py"
           assert "verify_kernel_vroot_binding" in asm_txt, "VROOTKEY binding gate missing in yudi_assemble.py"
           assert "init_shngdata_store" in asm_txt, "SHNGDATA init missing in yudi_assemble.py"
-          assert "uefi-watchdog=0" not in asm_txt, "FATAL: uefi-watchdog=0 must NEVER be in yudi_assemble.py!"
+          assert "uefi-watchdog=0" in asm_txt, "FATAL: SM8475 yudi has no Gunyah EL2 WDT; uefi-watchdog=0 must be set in yudi_assemble.py!"
           assert (root / "lib/firmware/regulatory.db").stat().st_size > 1000, "regulatory.db missing or empty"
           assert (root / "lib/firmware/regulatory.db.p7s").stat().st_size > 100, "regulatory.db.p7s missing or empty"
           with tempfile.TemporaryDirectory() as td:
               tdp = pathlib.Path(td)
-              # 1. Verify boot UEFI FD has low-bank HLOS Trusted UI recovery
+              # 1. Verify boot UEFI FD uses clean Multi-RAM high-bank discovery with ZERO unsafe low-bank HLOS overrides
               bdir = tdp / "boot"; bdir.mkdir()
               with tarfile.open(pb / f"yudi-prebuilt-boot-{ver}.tar.gz", "r:gz") as tf:
                   tf.extractall(bdir)
@@ -421,7 +421,9 @@ jobs:
               assert pos > 0, "UEFI FD missing LZMA section"
               doff = struct.unpack_from("<H", fd, pos + 16)[0]
               fv = lzma.decompress(fd[(pos - 4) + doff :], format=lzma.FORMAT_ALONE)
-              assert b"HLOS Trusted UI" in fv, "UEFI FD is outdated (missing low-bank HLOS Trusted UI recovery)"
+              assert b"High Bank Low" in fv, "UEFI FD missing High Bank Low region"
+              for bad_region in (b"HLOS Modem", b"HLOS Middle", b"HLOS Trusted UI"):
+                  assert bad_region not in fv, f"FATAL: UEFI FD contains unsafe low-bank override {bad_region!r}"
               # 2. Verify unprelinked kernel has unique VROOTKEY + NVT + ZAP placeholders
               kdir = tdp / "kernel"; kdir.mkdir()
               subprocess.run(["sh", "-c", f"zstd -dc '{pb}/yudi-prebuilt-kernel-{ver}.tar.zst' | tar -xf - -C '{kdir}'"], check=True)
@@ -430,6 +432,7 @@ jobs:
               assert kb.count(b"YUDI_OSS_PLACEHOLDER_NVT_245760!") == 1, "Missing NVT placeholder"
               assert kb.count(b"YUDI_OSS_PLACEHOLDER_ZAP_011608!") == 1, "Missing ZAP placeholder"
               assert b"gpu-turnip" in kb, "Kernel missing TurnipMetal A730 support"
+              assert b"uefi-watchdog=0" in kb, "Kernel PE_builtin_boot_args missing uefi-watchdog=0"
               # 3. Verify EVERY Mach-O in userland is 16K-signed (zero 4K binaries!)
               udir = tdp / "userland"; udir.mkdir()
               with tarfile.open(pb / f"yudi-prebuilt-userland-{ver}.tar.gz", "r:gz") as tf:

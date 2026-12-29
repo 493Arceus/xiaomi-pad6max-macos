@@ -21,10 +21,13 @@ import struct
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.request
 import uuid
 import zipfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, "/opt/yudi")
@@ -66,7 +69,7 @@ V110_KERNEL_ARGS = (
     "kt_fixed_zones=120 use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 "
     "offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 "
     "offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 "
-    "offline-legacy-transfer=1 offline-legacy-phase=4 aks=1 offline-hid-input=1 "
+    "offline-legacy-transfer=1 offline-legacy-phase=4 aks=1 uefi-watchdog=0 offline-hid-input=1 "
     "offline-hid-home=1 touch=4 touch-hid=1 touch-poll=1 keyboard=1 keyboard-rails=1 keyboard-hall=1 "
     "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 cpufreq=4 "
     "vsync=120 vsync-fixed=1 gpu-dcvs=1 gpu-import-rw-coherent=1 "
@@ -83,17 +86,76 @@ SHNGDATA_GUARD_BLOCKS = 1024
 BOOT_PARTITION_MAX_BYTES = 201_326_592  # 192 MiB on Xiaomi Pad 6 Max 14 (yudi) boot_a/boot_b
 
 
-class HttpRangeFile:
-    """Minimal seekable HTTP Range reader for zipfile over Apple CDN HTTPS."""
+class MonotonicReporter:
+    """Wraps a UI progress callback so percent never regresses backward."""
 
-    def __init__(self, url: str) -> None:
+    def __init__(self, report_fn) -> None:
+        self._report = report_fn
+        self._lock = threading.Lock()
+        self.max_pct = 0
+
+    def __call__(
+        self,
+        step_id: str,
+        percent: int,
+        done_b: int = 0,
+        total_b: int = 0,
+        rate_bps: int | None = None,
+        eta_s: int | None = None,
+    ) -> None:
+        if self._report is None:
+            return
+        with self._lock:
+            clamped = max(0, min(100, int(percent)))
+            if clamped < self.max_pct:
+                clamped = self.max_pct
+            else:
+                self.max_pct = clamped
+            self._report(step_id, clamped, done_b, total_b, rate_bps, eta_s)
+
+
+class HttpRangeFile:
+    """Buffered seekable HTTP Range reader with stalled-CDN-edge abort & retry over Apple CDN HTTPS."""
+
+    READAHEAD_BYTES = 8 << 20      # 8 MiB read-ahead collapses 8,000+ ZIP_DEFLATED 4 KB reads into ~7 requests
+    READ_CHUNK_BYTES = 256 << 10   # 256 KiB inner read for responsive stall detection & progress updates
+    STALL_CHECK_S = 12.0           # Abort throttled CDN edges (e.g. 19 KB/s) after 12 s
+    MIN_RATE_BPS = 150 * 1024      # 150 KiB/s minimum sustained throughput before rotating socket
+    MAX_RETRIES = 8
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        size: int | None = None,
+        opener=None,
+        readahead_bytes: int | None = None,
+        stall_check_s: float | None = None,
+        min_rate_bps: int | None = None,
+        max_retries: int | None = None,
+        retry_sleep_s: float | None = None,
+        cancel_evt=None,
+    ) -> None:
         if not url.startswith("https://updates.cdn-apple.com/"):
             raise ValueError(f"not an official Apple HTTPS URL: {url}")
         self.url = url
-        req = urllib.request.Request(self.url, method="HEAD", headers={"User-Agent": "yudi-installer/1.0"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            self.size = int(r.headers["Content-Length"])
+        self._opener = opener or urllib.request.urlopen
+        self.readahead_bytes = self.READAHEAD_BYTES if readahead_bytes is None else int(readahead_bytes)
+        self.stall_check_s = self.STALL_CHECK_S if stall_check_s is None else float(stall_check_s)
+        self.min_rate_bps = self.MIN_RATE_BPS if min_rate_bps is None else int(min_rate_bps)
+        self.max_retries = self.MAX_RETRIES if max_retries is None else int(max_retries)
+        self._retry_sleep_s = retry_sleep_s
+        self.cancel_evt = cancel_evt
+        if size is None:
+            req = urllib.request.Request(self.url, method="HEAD", headers={"User-Agent": "yudi-installer/1.1"})
+            with self._opener(req, timeout=30) as r:
+                self.size = int(r.headers["Content-Length"])
+        else:
+            self.size = int(size)
         self.pos = 0
+        self._buf = b""
+        self._buf_start = 0
+        self._buf_end = 0
 
     def seekable(self) -> bool:
         return True
@@ -113,26 +175,94 @@ class HttpRangeFile:
     def tell(self) -> int:
         return self.pos
 
+    def fetch_range(self, start: int, end: int, *, cancel_evt=None, on_bytes=None) -> bytes:
+        """Fetch exact inclusive byte range [start, end] with stall detection and automatic reconnect."""
+        want = end - start + 1
+        if want <= 0:
+            return b""
+        cancel = cancel_evt or self.cancel_evt
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries):
+            if cancel and cancel.is_set():
+                raise RuntimeError("用户取消了下载")
+            got = bytearray()
+            t0 = time.monotonic()
+            try:
+                headers = {
+                    "Range": f"bytes={start}-{end}",
+                    "User-Agent": "yudi-installer/1.1",
+                    "Accept-Encoding": "identity",
+                }
+                if attempt > 0:
+                    headers["Connection"] = "close"
+                req = urllib.request.Request(self.url, headers=headers)
+                with self._opener(req, timeout=30) as r:
+                    while len(got) < want:
+                        if cancel and cancel.is_set():
+                            raise RuntimeError("用户取消了下载")
+                        piece = r.read(min(self.READ_CHUNK_BYTES, want - len(got)))
+                        if not piece:
+                            break
+                        got.extend(piece)
+                        if on_bytes:
+                            on_bytes(len(piece))
+                        elapsed = time.monotonic() - t0
+                        if (
+                            want >= (1 << 20)
+                            and elapsed >= self.stall_check_s
+                            and (len(got) / elapsed) < self.min_rate_bps
+                        ):
+                            raise TimeoutError(
+                                f"Apple CDN edge stalled ({len(got) / elapsed / 1024:.1f} KiB/s < "
+                                f"{self.min_rate_bps / 1024:.0f} KiB/s after {elapsed:.1f}s)"
+                            )
+                if len(got) != want:
+                    raise OSError(f"Short HTTP Range read: got {len(got)} != {want} bytes at {start}")
+                return bytes(got)
+            except Exception as e:
+                last_err = e
+                if cancel and cancel.is_set():
+                    raise
+                if attempt + 1 < self.max_retries:
+                    delay = self._retry_sleep_s if self._retry_sleep_s is not None else min(8.0, 1.5 * (attempt + 1))
+                    if delay > 0:
+                        time.sleep(delay)
+        raise RuntimeError(f"Apple CDN Range read failed at {start}..{end}: {last_err}") from last_err
+
     def read(self, n: int = -1) -> bytes:
         if self.pos >= self.size:
             return b""
-        end = self.size - 1 if n < 0 else min(self.size - 1, self.pos + n - 1)
-        last_err = None
-        for attempt in range(4):
-            try:
-                req = urllib.request.Request(
-                    self.url,
-                    headers={"Range": f"bytes={self.pos}-{end}", "User-Agent": "yudi-installer/1.0"},
-                )
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    data = r.read()
-                self.pos += len(data)
-                return data
-            except Exception as e:
-                last_err = e
-                if attempt < 3:
-                    time.sleep(2 * (attempt + 1))
-        raise RuntimeError(f"Apple CDN Range read failed at {self.pos}: {last_err}") from last_err
+        if n < 0:
+            want = self.size - self.pos
+        elif n == 0:
+            return b""
+        else:
+            want = min(n, self.size - self.pos)
+
+        # Serve directly from read-ahead buffer whenever pos falls inside cached span
+        if self._buf_start <= self.pos < self._buf_end:
+            rel = self.pos - self._buf_start
+            avail = self._buf_end - self.pos
+            if want <= avail:
+                out = self._buf[rel : rel + want]
+                self.pos += want
+                return out
+
+        # For sequential small reads (e.g. ZipExtFile reading 4 KiB..64 KiB on ZIP_DEFLATED App DMG),
+        # fill an 8 MiB read-ahead window in one Range request.
+        if want < self.readahead_bytes:
+            fetch_len = min(self.size - self.pos, self.readahead_bytes)
+            data = self.fetch_range(self.pos, self.pos + fetch_len - 1)
+            self._buf = data
+            self._buf_start = self.pos
+            self._buf_end = self.pos + len(data)
+            out = data[:want]
+            self.pos += len(out)
+            return out
+
+        data = self.fetch_range(self.pos, self.pos + want - 1)
+        self.pos += len(data)
+        return data
 
 
 def parse_im4p_payload(raw: bytes) -> bytes:
@@ -385,11 +515,22 @@ def fetch_github_prebuilts(work: Path, need_userland: bool = True, report=None, 
     }
 
 
-def extract_ipsw_member(zf: zipfile.ZipFile, member: str, dest: Path, report=None, cancel_evt=None, base_done=0, grand_total=1) -> Path:
+def extract_ipsw_member(
+    zf: zipfile.ZipFile,
+    member: str,
+    dest: Path,
+    report=None,
+    cancel_evt=None,
+    base_done: int = 0,
+    grand_total: int = 1,
+    pct_start: int = 10,
+    pct_end: int = 14,
+) -> Path:
     info = zf.getinfo(member)
     dest.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     done = 0
+    span = max(0, pct_end - pct_start)
     with zf.open(info) as src, dest.open("wb") as dst:
         while True:
             if cancel_evt and cancel_evt.is_set():
@@ -402,17 +543,104 @@ def extract_ipsw_member(zf: zipfile.ZipFile, member: str, dest: Path, report=Non
             if report:
                 dt = max(0.5, time.monotonic() - t0)
                 rate = int(done / dt)
-                pct = 10 + int(55 * (base_done + done) / max(1, grand_total))
+                frac = min(1.0, done / max(1, info.file_size))
+                pct = pct_start + int(span * frac)
                 rem = max(0, grand_total - (base_done + done))
                 eta = int(rem / rate) if rate > 0 else None
                 report("download", pct, base_done + done, grand_total, rate, eta)
     return dest
 
 
-def stream_ipsw_member_to_dev(zf: zipfile.ZipFile, member: str, dev: Path, offset: int, report=None, cancel_evt=None, base_done=0, grand_total=1) -> int:
-    """Stream a large IPSW member straight to a block device offset (avoids tmpfs RAM exhaustion)."""
+def stream_ipsw_member_to_dev(
+    zf: zipfile.ZipFile,
+    member: str,
+    dev: Path,
+    offset: int,
+    report=None,
+    cancel_evt=None,
+    base_done: int = 0,
+    grand_total: int = 1,
+    pct_start: int = 14,
+    pct_end: int = 75,
+    rf: HttpRangeFile | None = None,
+    workers: int = 4,
+    piece_bytes: int = 8 << 20,
+) -> int:
+    """Stream a large IPSW member straight to a block device offset (avoids tmpfs RAM exhaustion).
+
+    For ZIP_STORED members backed by HttpRangeFile (OS, SystemOS), uses a 4-worker parallel 8 MiB
+    sliding-window prefetcher (modeled after liuqin apple.py Remote) for maximum Apple CDN throughput
+    and automatic stalled-edge recovery. For ZIP_DEFLATED members (App), streams through HttpRangeFile's
+    8 MiB read-ahead buffer so ZipExtFile never issues thousands of tiny Range requests.
+    """
     info = zf.getinfo(member)
+    total_sz = info.file_size
     t0 = time.monotonic()
+    span = max(0, pct_end - pct_start)
+
+    if rf is not None and info.compress_type == zipfile.ZIP_STORED and total_sz > 0:
+        # Resolve exact local data offset inside the remote ZIP archive
+        lfh = rf.fetch_range(info.header_offset, info.header_offset + 29, cancel_evt=cancel_evt)
+        if lfh[:4] != b"PK\x03\x04":
+            raise RuntimeError(f"Bad ZIP local file header for {member}")
+        fname_len, extra_len = struct.unpack_from("<HH", lfh, 26)
+        data_start = info.header_offset + 30 + fname_len + extra_len
+
+        rx_lock = threading.Lock()
+        rx_bytes = 0
+        last_ui = 0.0
+
+        def on_rx(n: int) -> None:
+            nonlocal rx_bytes, last_ui
+            if not report:
+                return
+            now = time.monotonic()
+            with rx_lock:
+                rx_bytes += n
+                if now - last_ui < 0.35 and rx_bytes < total_sz:
+                    return
+                last_ui = now
+                cur = min(rx_bytes, total_sz)
+            dt = max(0.5, now - t0)
+            rate = int(cur / dt)
+            pct = pct_start + int(span * (cur / max(1, total_sz)))
+            rem = max(0, grand_total - (base_done + cur))
+            eta = int(rem / rate) if rate > 0 else None
+            report("download", pct, base_done + cur, grand_total, rate, eta)
+
+        ahead = max(workers + 2, 6)
+        done = 0
+        asked = 0
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=workers) as pool, dev.open("r+b", buffering=0) as dst:
+            dst.seek(offset)
+            try:
+                while done < total_sz:
+                    if cancel_evt and cancel_evt.is_set():
+                        raise RuntimeError("用户取消了下载")
+                    while len(pending) < ahead and asked < total_sz:
+                        sz = min(piece_bytes, total_sz - asked)
+                        s = data_start + asked
+                        e = s + sz - 1
+                        pending.append(pool.submit(rf.fetch_range, s, e, cancel_evt=cancel_evt, on_bytes=on_rx))
+                        asked += sz
+                    chunk = pending.popleft().result()
+                    dst.write(chunk)
+                    done += len(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+            except BaseException:
+                for fut in pending:
+                    fut.cancel()
+                raise
+        if report:
+            dt = max(0.5, time.monotonic() - t0)
+            rate = int(done / dt)
+            rem = max(0, grand_total - (base_done + done))
+            report("download", pct_end, base_done + done, grand_total, rate, int(rem / rate) if rate > 0 else None)
+        return done
+
+    # Fallback path (ZIP_DEFLATED App DMG or local ZipFile): uses buffered HttpRangeFile read-ahead
     done = 0
     with zf.open(info) as src, dev.open("r+b", buffering=0) as dst:
         dst.seek(offset)
@@ -427,7 +655,7 @@ def stream_ipsw_member_to_dev(zf: zipfile.ZipFile, member: str, dev: Path, offse
             if report:
                 dt = max(0.5, time.monotonic() - t0)
                 rate = int(done / dt)
-                pct = 10 + int(55 * (base_done + done) / max(1, grand_total))
+                pct = pct_start + int(span * min(1.0, done / max(1, total_sz)))
                 rem = max(0, grand_total - (base_done + done))
                 eta = int(rem / rate) if rate > 0 else None
                 report("download", pct, base_done + done, grand_total, rate, eta)
@@ -602,7 +830,13 @@ def extract_macho_pagesize(body: bytes) -> int | None:
     return 0
 
 
-def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, cancel_evt) -> tuple[Path, Path, Path]:
+def build_root_policies_and_shngroot(
+    zf: zipfile.ZipFile,
+    work: Path,
+    report,
+    cancel_evt,
+    rf: HttpRangeFile | None = None,
+) -> tuple[Path, Path, Path]:
     """Download/decrypt OS, SystemOS, App directly onto userdata, vroot-hash & sign with fresh RSA-3072 key.
 
     Returns `(root_policies_bin, trusted_key_bin, owner_pub_pem)`.
@@ -635,11 +869,23 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
     window_entries: list[tuple[str, int, int, bytes]] = []
     object_entries: list[tuple[str, int, int, bytes]] = []
 
+    # Strictly monotonic per-volume percent bands:
+    # OS download 14..50, decrypt+hash 50..60; SystemOS download 60..70, decrypt+hash 70..74; App 74..77.
+    vol_pct_bands = {
+        "OS": (14, 50, 56, 60),
+        "SystemOS": (60, 70, 72, 74),
+        "App": (74, 76, 76, 77),
+    }
+
     for name, member, is_aea, vol_uuid, plain_sz, win_off, tbl_off, tbl_sz, expected_sha in SHNG_VOLUMES:
+        dl_s, dl_e, dec_p, hash_p = vol_pct_bands.get(name, (14, 70, 72, 76))
         if is_aea:
-            aea_sz = stream_ipsw_member_to_dev(zf, member, ud, scratch_off, report, cancel_evt, base_done, grand_total)
+            aea_sz = stream_ipsw_member_to_dev(
+                zf, member, ud, scratch_off, report, cancel_evt, base_done, grand_total,
+                pct_start=dl_s, pct_end=dl_e, rf=rf,
+            )
             base_done += aea_sz
-            report("assemble", 70)
+            report("assemble", dec_p)
             subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
             subprocess.run(["/bin/losetup", "-r", "-o", str(scratch_off), "--sizelimit", str(aea_sz), "/dev/loop1", str(ud)], check=True)
             try:
@@ -653,12 +899,16 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
             if dec_sz != plain_sz or dec_sha != expected_sha:
                 raise RuntimeError(f"{name}: decrypted mismatch ({dec_sz} B, {dec_sha})")
         else:
-            got_sz = stream_ipsw_member_to_dev(zf, member, ud, win_off, report, cancel_evt, base_done, grand_total)
+            got_sz = stream_ipsw_member_to_dev(
+                zf, member, ud, win_off, report, cancel_evt, base_done, grand_total,
+                pct_start=dl_s, pct_end=dl_e, rf=rf,
+            )
             base_done += got_sz
             if got_sz != plain_sz:
                 raise RuntimeError(f"{name}: size mismatch ({got_sz} != {plain_sz})")
 
         # Hash window directly off UFS via /dev/loop1 with native ARM64 C vroot_fast!
+        report("assemble", hash_p)
         subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
         subprocess.run(["/bin/losetup", "-r", "-o", str(win_off), "--sizelimit", str(plain_sz), "/dev/loop1", str(ud)], check=True)
         try:
@@ -790,6 +1040,7 @@ def run_update(report, cancel_evt) -> bool:
     Returns `unmarked` (True if GPT slot-successful could not be marked, False on full success).
     """
     import merge_addon_trustcache as mtc
+    report = MonotonicReporter(report)
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(WORK / "boot-out", ignore_errors=True)
@@ -806,9 +1057,12 @@ def run_update(report, cancel_evt) -> bool:
     pre = fetch_github_prebuilts(WORK, need_userland=True, report=report, cancel_evt=cancel_evt)
     kc_total = 32_709_948
     report("download", 12, 0, kc_total, None, 10)
-    rf = HttpRangeFile(IPSW_URL)
+    rf = HttpRangeFile(IPSW_URL, cancel_evt=cancel_evt)
     with zipfile.ZipFile(rf) as zf:
-        kc_im4p = extract_ipsw_member(zf, IPSW_SMALL["kernelcache"][0], WORK / "kernelcache.release.mac17j", report, cancel_evt, 0, kc_total)
+        kc_im4p = extract_ipsw_member(
+            zf, IPSW_SMALL["kernelcache"][0], WORK / "kernelcache.release.mac17j",
+            report, cancel_evt, 0, kc_total, pct_start=12, pct_end=68,
+        )
         if hashlib.sha256(kc_im4p.read_bytes()).hexdigest() != IPSW_SMALL["kernelcache"][1]:
             raise RuntimeError("Apple kernelcache SHA-256 mismatch!")
 
@@ -1007,6 +1261,14 @@ def init_shngdata_store(
                 pos += written
 
         at = first * block
+        # 0. Invalidate any stale legacy 200 GiB SHNGDATA header if different from our new first_lba
+        legacy_pages = (200 << 30) // block
+        legacy_bm = (legacy_pages + 8 * block - 1) // (8 * block)
+        legacy_first = (ud_bytes // block) - reserve_blocks - (1 + legacy_bm + legacy_pages)
+        if legacy_first != first and legacy_first >= min_first:
+            if os.pread(fd, 8, legacy_first * block) == b"SHNGDATA":
+                pwrite_all(bytes(block), legacy_first * block)
+                os.fsync(fd)
         # 1. Invalidate any prior header first and flush
         pwrite_all(bytes(block), at)
         os.fsync(fd)
@@ -1070,9 +1332,6 @@ def collect_userland_addon_entries(u_dir: Path, include_modem_bt: bool = True) -
             "bin/unixnu-osk",
             "bin/yudi-npu-cli",
             "bin/unixnu-absentd",
-            "bin/metal-bench",
-            "bin/metal-conformance",
-            "bin/metal-rays",
         ):
             if rstr not in STRIPPED_LEGACY_PLISTS:
                 addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
@@ -1105,6 +1364,7 @@ def run_install(report, cancel_evt) -> bool:
     Returns `unmarked` (True if GPT slot-successful could not be marked, False on full success).
     """
     import merge_addon_trustcache as mtc
+    report = MonotonicReporter(report)
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(WORK / "boot-out", ignore_errors=True)
@@ -1113,15 +1373,20 @@ def run_install(report, cancel_evt) -> bool:
 
     report("download", 10, 0, 13_950_000_000, None, 900)
     pre = fetch_github_prebuilts(WORK, need_userland=True, report=report, cancel_evt=cancel_evt)
-    rf = HttpRangeFile(IPSW_URL)
+    rf = HttpRangeFile(IPSW_URL, cancel_evt=cancel_evt)
     with zipfile.ZipFile(rf) as zf:
         small = {}
-        for key, (member, sha) in IPSW_SMALL.items():
-            p = extract_ipsw_member(zf, member, WORK / Path(member).name, report, cancel_evt, 15 << 20, 13_950_000_000)
+        for idx, (key, (member, sha)) in enumerate(IPSW_SMALL.items()):
+            p = extract_ipsw_member(
+                zf, member, WORK / Path(member).name, report, cancel_evt,
+                15 << 20, 13_950_000_000, pct_start=10 + idx, pct_end=11 + idx,
+            )
             if hashlib.sha256(p.read_bytes()).hexdigest() != sha:
                 raise RuntimeError(f"Apple IPSW {member} SHA-256 mismatch!")
             small[key] = p
-        root_policies, trusted_key_bin, owner_pub_pem = build_root_policies_and_shngroot(zf, WORK, report, cancel_evt)
+        root_policies, trusted_key_bin, owner_pub_pem = build_root_policies_and_shngroot(
+            zf, WORK, report, cancel_evt, rf=rf,
+        )
 
     report("assemble", 78)
     kernel_macho = prelink_kernel_on_tablet(

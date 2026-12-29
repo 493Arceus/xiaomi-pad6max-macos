@@ -158,7 +158,7 @@ class TestInstallerV110Regression(unittest.TestCase):
             full = f"{ya.V110_KERNEL_ARGS} {mode_arg}"
             self.assertLess(len(full.encode("utf-8")), 900, f"V110_KERNEL_ARGS too close to 1000B limit: {len(full)} B")
             toks = set(full.split())
-            self.assertNotIn("uefi-watchdog=0", toks, "FATAL: uefi-watchdog=0 causes ~30s Gunyah EL2 WDT hard reset!")
+            self.assertIn("uefi-watchdog=0", toks, "SM8475 yudi has no Gunyah EL2 WDT; uefi-watchdog=0 must be set!")
             self.assertIn("gpu-turnip=1", toks)
             self.assertIn("gpu-metal=1", toks)
             self.assertIn("use_contiguous_hint=0", toks)
@@ -281,13 +281,18 @@ class TestInstallerV110Regression(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<I", hdr, 60)[0], zlib.crc32(hdr[:60]) & 0xFFFFFFFF)
 
     def test_upstream_audit_ten_fixes_hard_invariants(self) -> None:
-        # Fix 1: NO uefi-watchdog=0 anywhere in deploy or assemble; BootLog decouples watchdog from probe
-        self.assertNotIn("uefi-watchdog=0", (REPO / "scripts/deploy_yudi_kernel.py").read_text(encoding="utf-8"))
-        self.assertNotIn("uefi-watchdog=0", (REPO / "installer/backend/yudi_assemble.py").read_text(encoding="utf-8"))
+        # Fix 1: SM8475 yudi has no Gunyah EL2 WDT -> uefi-watchdog=0 in builtin, deploy & assemble, and BootLog gates on boot_reset_probe
+        self.assertIn("uefi-watchdog=0", (REPO / "scripts/deploy_yudi_kernel.py").read_text(encoding="utf-8"))
+        self.assertIn("uefi-watchdog=0", (REPO / "installer/backend/yudi_assemble.py").read_text(encoding="utf-8"))
+        self.assertIn("uefi-watchdog=0", (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8"))
         stage_txt = (REPO / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
         self.assertIn("[YUDI-WDT]", stage_txt)
-        # Fix 3: regulatory.db + wireless-regdb + bd_m80.elf + paginated BSS RANGE + literal PSK + MAX_BSS 256
+        self.assertIn("if ((autoreset || inherited) && &boot_reset_probe", stage_txt)
+        # Fix 2: UEFI CI gate requires clean Multi-RAM High Bank Low and strictly forbids low-bank HLOS overrides
         wf_txt = (REPO / ".github/workflows/build-yudi-installer.yml").read_text(encoding="utf-8")
+        self.assertIn('assert b"High Bank Low" in fv', wf_txt)
+        self.assertIn('assert bad_region not in fv', wf_txt)
+        # Fix 3: regulatory.db + wireless-regdb + bd_m80.elf + paginated BSS RANGE + literal PSK + MAX_BSS 256
         self.assertIn("wireless-regdb", wf_txt)
         self.assertIn('test -s "$ROOT/lib/firmware/regulatory.db"', wf_txt)
         self.assertIn('b"qcom,spmi-sdam"', wf_txt)
@@ -350,6 +355,134 @@ class TestInstallerV110Regression(unittest.TestCase):
                 e1 = subprocess.run(["codesign", "--display", "--entitlements", ":-", str(orig_thin)], capture_output=True)
                 e2 = subprocess.run(["codesign", "--display", "--entitlements", ":-", str(out)], capture_output=True)
                 self.assertEqual(e1.stdout, e2.stdout, f"Entitlements changed for {src.name}")
+
+    def test_patch_yudi_adt_outside_memory_safe_2gib_dram_and_no_floor(self) -> None:
+        import patch_yudi_adt as pa
+        chosen = pa.AdtNode(
+            properties=[
+                ("name", 0, b"chosen\x00"),
+                ("dram-base", 0, struct.pack("<Q", 0x800000000)),
+                ("dram-size", 0, struct.pack("<Q", 0x280000000)),
+                ("darwinboot-memory-size", 0, struct.pack("<Q", 0x280000000)),
+                ("darwinboot-memory-floor", 0, struct.pack("<Q", 0x800000000)),
+            ]
+        )
+        root = pa.AdtNode(properties=[("name", 0, b"device-tree\x00")], children=[chosen])
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            inp, outp = tdp / "in.adt", tdp / "out.adt"
+            inp.write_bytes(pa.serialize_adt(root))
+            subprocess.run(
+                [sys.executable, str(REPO / "scripts/patch_yudi_adt.py"), str(inp), "-o", str(outp), "--outside-memory"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+            patched = pa.parse_adt(outp.read_bytes())
+            ch = patched.find("/chosen")
+            self.assertIsNotNone(ch)
+            props = {k: v for k, _, v in ch.properties}
+            self.assertEqual(struct.unpack("<Q", props["dram-base"])[0], 0x80000000)
+            self.assertEqual(struct.unpack("<Q", props["dram-size"])[0], 0x80000000)
+            self.assertEqual(struct.unpack("<Q", props["darwinboot-memory-size"])[0], 0x180000000)
+            self.assertNotIn("darwinboot-memory-floor", props)
+            self.assertEqual(len(props["darwinboot-memory-outside"]), 64 * 16)
+            self.assertGreaterEqual(len(props["darwinboot-memory-outside-kept"]), 8 * 16)
+
+    def test_http_range_file_readahead_and_stalled_edge_retry(self) -> None:
+        payload = bytes((i * 37) & 0xFF for i in range(512 * 1024))
+        calls: list[str] = []
+
+        class FakeResp:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self._off = 0
+                self.headers = {"Content-Length": str(len(payload))}
+
+            def read(self, n: int = -1) -> bytes:
+                if n < 0:
+                    out = self._data[self._off :]
+                    self._off = len(self._data)
+                    return out
+                out = self._data[self._off : self._off + n]
+                self._off += len(out)
+                return out
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_opener(req, timeout=30):
+            rng = req.get_header("Range")
+            calls.append(rng or "HEAD")
+            if not rng:
+                return FakeResp(b"")
+            s, e = (int(x) for x in rng.split("=")[1].split("-"))
+            return FakeResp(payload[s : e + 1])
+
+        rf = ya.HttpRangeFile(
+            "https://updates.cdn-apple.com/test.ipsw",
+            opener=fake_opener,
+            readahead_bytes=256 * 1024,
+            retry_sleep_s=0.0,
+        )
+        # 64 sequential 4 KiB reads (= 256 KiB) must trigger ONLY 1 Range request (not 64)!
+        got = b"".join(rf.read(4096) for _ in range(64))
+        self.assertEqual(got, payload[: 256 * 1024])
+        range_calls = [c for c in calls if c != "HEAD"]
+        self.assertEqual(len(range_calls), 1, f"Expected 1 read-ahead Range request, got {range_calls}")
+
+        # Verify stalled-edge abort & retry switches to a fresh connection and completes cleanly
+        big = b"Z" * (2 << 20)
+        attempts = {"n": 0}
+
+        class SlowThenFastResp(FakeResp):
+            def __init__(self, data: bytes, slow: bool) -> None:
+                super().__init__(data)
+                self._slow = slow
+
+            def read(self, n: int = -1) -> bytes:
+                if self._slow:
+                    import time
+                    time.sleep(0.06)
+                    return super().read(min(1024, n if n > 0 else 1024))
+                return super().read(n)
+
+        def flaky_opener(req, timeout=30):
+            attempts["n"] += 1
+            return SlowThenFastResp(big, slow=(attempts["n"] == 1))
+
+        rf2 = ya.HttpRangeFile(
+            "https://updates.cdn-apple.com/test2.ipsw",
+            size=len(big),
+            opener=flaky_opener,
+            stall_check_s=0.05,
+            min_rate_bps=500 * 1024,
+            retry_sleep_s=0.0,
+        )
+        self.assertEqual(rf2.fetch_range(0, len(big) - 1), big)
+        self.assertEqual(attempts["n"], 2, "Stalled CDN edge should abort after stall_check_s and succeed on retry")
+
+    def test_collect_userland_excludes_benchmarks_and_monotonic_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            u = Path(td)
+            (u / "bin").mkdir()
+            for name in ("unixnu-osk", "yudi-npu-cli", "metal-bench", "metal-conformance", "metal-rays"):
+                (u / "bin" / name).write_bytes(b"#!/bin/sh\n")
+            entries, _ = ya.collect_userland_addon_entries(u, include_modem_bt=False)
+            names = {e[0] for e in entries}
+            self.assertIn("bin/unixnu-osk", names)
+            self.assertIn("bin/yudi-npu-cli", names)
+            for excluded in ("bin/metal-bench", "bin/metal-conformance", "bin/metal-rays"):
+                self.assertNotIn(excluded, names)
+
+        seen: list[int] = []
+        rep = ya.MonotonicReporter(lambda step, pct, *a: seen.append(pct))
+        for raw in (10, 50, 70, 55, 62, 74, 70, 92, 100):
+            rep("download", raw)
+        self.assertEqual(seen, [10, 50, 70, 70, 70, 74, 74, 92, 100])
+        self.assertEqual(seen, sorted(seen))
 
 
 if __name__ == "__main__":

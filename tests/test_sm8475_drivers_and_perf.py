@@ -1141,9 +1141,9 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         ):
             self.assertIn(sym, stg)
         dep = (REPO / "scripts/deploy_yudi_kernel.py").read_text(encoding="utf-8")
-        self.assertNotIn("uefi-watchdog=0", dep)
+        self.assertIn("uefi-watchdog=0", dep)
         bw = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
-        self.assertIn("uefi-watchdog=1", bw)
+        self.assertIn("uefi-watchdog=0", bw)
 
 
 if __name__ == "__main__":

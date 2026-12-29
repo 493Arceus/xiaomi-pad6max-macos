@@ -712,15 +712,16 @@ BOOT_LOG_BOOTLOADER_MARK_REPLS: list[tuple[str, str]] = [
         "    if (&boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);\n"
         "    if (&boot_reset_watchdog) boot_reset_watchdog(autoreset ? autoreset + 30 : 0, boot_log_reset_watchdog, sizeof boot_log_reset_watchdog);\n"
         "  }",
-        "  /* Always take over an inherited Gunyah EL2 watchdog (uefi-watchdog=1) via SMC without\n"
-        "   * gating on SPMI boot_reset_probe(), while keeping SDAM bootloader marking autoreset-only. */\n"
-        "  if (autoreset && &boot_reset_probe &&\n"
+        "  /* Only take over an inherited Gunyah EL2 watchdog when boot_reset_probe() succeeds\n"
+        "   * AND uefi-watchdog=1 is explicitly requested (SM8475 yudi QHEE has no Gunyah WDT);\n"
+        "   * keep SDAM bootloader marking autoreset-only so normal reboots never bounce to Fastboot. */\n"
+        "  if ((autoreset || inherited) && &boot_reset_probe &&\n"
         "      boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text) == 0) {\n"
         "    if (autoreset && &boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);\n"
-        "  }\n"
-        "  if ((autoreset || inherited) && &boot_reset_watchdog) {\n"
-        "    boot_reset_watchdog(autoreset ? autoreset + 30 : 0, boot_log_reset_watchdog, sizeof boot_log_reset_watchdog);\n"
-        "    IOLog(\"[YUDI-WDT] arm autoreset=%u inherited=%u -> %s\\n\", autoreset, inherited, boot_log_reset_watchdog);\n"
+        "    if (&boot_reset_watchdog) {\n"
+        "      boot_reset_watchdog(autoreset ? autoreset + 30 : 0, boot_log_reset_watchdog, sizeof boot_log_reset_watchdog);\n"
+        "      IOLog(\"[YUDI-WDT] arm autoreset=%u inherited=%u -> %s\\n\", autoreset, inherited, boot_log_reset_watchdog);\n"
+        "    }\n"
         "  }",
     ),
 ]

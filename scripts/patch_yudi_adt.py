@@ -28,8 +28,8 @@ NOTCH_PROPERTIES = (
 #   - 0xF8000000 + 0x08000000: Audio DSP fixed low DMA (0xF9000000/0xFB000000) + SM8475 0xF8000000 SError guard
 SM8475_OUTSIDE_SLOTS = 64
 SM8475_DRAM_BASE = 0x80000000
-SM8475_DRAM_SIZE = 0xF80000000
-SM8475_MEMORY_FLOOR = 0x800000000
+SM8475_DRAM_SIZE = 0x80000000
+SM8475_DARWINBOOT_MEMORY_SIZE = 0x180000000
 SM8475_OUTSIDE_KEPT: Tuple[Tuple[int, int], ...] = (
     (0x80000000, 0x0BC00000),
     (0x8BC00000, 0x13200000),  # stock.dtb mpss_region@8bc00000 (no-map XPU-protected)
@@ -286,13 +286,14 @@ def main() -> int:
             root.children.append(chosen)
         chosen.set_property("dram-base", struct.pack("<Q", SM8475_DRAM_BASE))
         chosen.set_property("dram-size", struct.pack("<Q", SM8475_DRAM_SIZE))
-        chosen.set_property("darwinboot-memory-floor", struct.pack("<Q", SM8475_MEMORY_FLOOR))
+        chosen.set_property("darwinboot-memory-size", struct.pack("<Q", SM8475_DARWINBOOT_MEMORY_SIZE))
+        chosen.delete_property("darwinboot-memory-floor")
         chosen.set_property("darwinboot-memory-outside", bytes(SM8475_OUTSIDE_SLOTS * 16))
         kept_blob = b"".join(struct.pack("<QQ", base, size) for base, size in SM8475_OUTSIDE_KEPT)
         chosen.set_property("darwinboot-memory-outside-kept", kept_blob)
         print(
             f"Set /chosen dram-base={SM8475_DRAM_BASE:#x}, dram-size={SM8475_DRAM_SIZE:#x}, "
-            f"darwinboot-memory-floor={SM8475_MEMORY_FLOOR:#x}, "
+            f"darwinboot-memory-size={SM8475_DARWINBOOT_MEMORY_SIZE:#x} (8GB-safe floor, auto-expanded on 12/16GB), "
             f"darwinboot-memory-outside ({SM8475_OUTSIDE_SLOTS} slots) and "
             f"darwinboot-memory-outside-kept ({len(SM8475_OUTSIDE_KEPT)} bands)"
         )
