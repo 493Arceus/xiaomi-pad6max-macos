@@ -197,9 +197,36 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
 
     sta = (shared / 'src/nw_sta.c').read_text()
     # Raise in-kernel scan BSS cache (64/96 -> 256, aligned with liuqin UI_BSS_MAX=256)
-    # so dense 2.4/5 GHz environments never drop newly-appeared networks or phone hotspots.
+    # so dense 2.4/5 GHz environments never drop newly-appeared networks or phone hotspots,
+    # and allocate g_bss on the heap instead of static .bss (256*456B = 114 KiB in .bss
+    # pushes unprelinked __DATA past 0x280000 and spills into LETHAL __NATIVE_DATA!).
     sta, max_bss_subs = re.subn(r'#define\s+MAX_BSS\s+\d+', '#define MAX_BSS 256', sta, count=1)
     assert max_bss_subs == 1, 'nw_sta.c missing MAX_BSS anchor'
+    bss_decl_old = 'static struct bss g_bss[MAX_BSS]; static int g_nbss;'
+    bss_decl_new = (
+        '/* Allocated once on heap (never in static .bss, which would overflow prelinked __DATA into __NATIVE_DATA!). */\n'
+        'static struct bss *g_bss; static int g_nbss;\n'
+        'static struct bss *yudi_bss_table_ensure(void) {\n'
+        '  struct bss *t = g_bss;\n'
+        '  if (!t && lx_plat && lx_plat->alloc) {\n'
+        '    t = lx_plat->alloc(MAX_BSS * sizeof(*t));\n'
+        '    if (t) { memset(t, 0, MAX_BSS * sizeof(*t)); g_bss = t; }\n'
+        '  }\n'
+        '  return t;\n'
+        '}'
+    )
+    assert bss_decl_old in sta, 'nw_sta.c missing g_bss static declaration'
+    sta = sta.replace(bss_decl_old, bss_decl_new, 1)
+    note_bss_old = '  b.seen = lx_now_ms(); b.ie_len = len; memcpy(b.ie, ie, len);\n  lock();'
+    note_bss_new = (
+        '  b.seen = lx_now_ms(); b.ie_len = len; memcpy(b.ie, ie, len);\n'
+        '  if (!yudi_bss_table_ensure()) return;\n'
+        '  lock();'
+    )
+    assert note_bss_old in sta, 'nw_sta.c missing note_bss lock anchor'
+    sta = sta.replace(note_bss_old, note_bss_new, 1)
+    sta = sta.replace('for (int i = 0; i < g_nbss; i++) {', 'for (int i = 0; g_bss && i < g_nbss; i++) {')
+    sta = sta.replace('if (i >= 0 && i < g_nbss) { struct bss *b = &g_bss[i];', 'if (g_bss && i >= 0 && i < g_nbss) { struct bss *b = &g_bss[i];', 1)
     begin = sta.index('static void make_nonce(u8 *out) {')
     end = sta.index('static void derive_ptk(void)', begin)
     sta = (

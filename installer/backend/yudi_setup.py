@@ -274,7 +274,8 @@ class InstallerApp:
             except Exception:
                 continue
             act = msg.get("action")
-            print(f"[ui->backend] {msg}", flush=True)
+            safe_msg = {k: ("***" if k in ("psk", "password") and v else v) for k, v in msg.items()}
+            print(f"[ui->backend] {safe_msg}", flush=True)
             if act in ("start", "mode"):
                 chosen = msg.get("value") or msg.get("mode")
                 self.mode = chosen if chosen in ("update", "install") else ("update" if self.info["installed"] else "install")

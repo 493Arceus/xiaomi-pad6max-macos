@@ -433,6 +433,16 @@ jobs:
               assert kb.count(b"YUDI_OSS_PLACEHOLDER_ZAP_011608!") == 1, "Missing ZAP placeholder"
               assert b"gpu-turnip" in kb, "Kernel missing TurnipMetal A730 support"
               assert b"uefi-watchdog=0" in kb, "Kernel PE_builtin_boot_args missing uefi-watchdog=0"
+              # Verify unprelinked __DATA fits inside XnuPrelink root __DATA hole (<= 0x280000, ZERO __NATIVE_DATA spillover!)
+              k_ncmds = struct.unpack_from("<I", kb, 16)[0]
+              k_off = 32
+              k_data_sz = 0
+              for _ in range(k_ncmds):
+                  k_cmd, k_csz = struct.unpack_from("<II", kb, k_off)
+                  if k_cmd == 0x19 and kb[k_off + 8 : k_off + 24].split(b"\x00", 1)[0] == b"__DATA":
+                      k_data_sz = struct.unpack_from("<Q", kb, k_off + 32)[0]
+                  k_off += k_csz
+              assert 0 < k_data_sz <= 0x280000, f"LETHAL: unprelinked __DATA vmsize={k_data_sz:#x} > 0x280000 (spills into __NATIVE_DATA!)"
               # 3. Verify EVERY Mach-O in userland is 16K-signed (zero 4K binaries!)
               udir = tdp / "userland"; udir.mkdir()
               with tarfile.open(pb / f"yudi-prebuilt-userland-{ver}.tar.gz", "r:gz") as tf:

@@ -305,7 +305,12 @@ class TestInstallerV110Regression(unittest.TestCase):
         self.assertIn("BSS RANGE=", net_txt)
         self.assertIn("ensure_mac_address", net_txt)
         self.assertNotIn("json.dumps(psk)", net_txt)
-        self.assertIn("#define MAX_BSS 256", (REPO / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8"))
+        ath_src = (REPO / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8")
+        self.assertIn("#define MAX_BSS 256", ath_src)
+        self.assertIn("static struct bss *g_bss;", ath_src)
+        self.assertIn("yudi_bss_table_ensure", ath_src)
+        self.assertIn("b\"__NATIVE_DATA\\x00\"", (REPO / "installer/backend/yudi_assemble.py").read_text(encoding="utf-8"))
+        self.assertIn("0x280000", wf_txt)
         # Fix 4: bluetooth_a + pure-Python bluetoothd patcher
         self.assertTrue((REPO / "installer/backend/yudi_bt_patcher.py").is_file())
         self.assertTrue((REPO / "installer/backend/qca_bt_tools/native_macos27.py").is_file())

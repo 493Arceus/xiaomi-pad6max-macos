@@ -992,6 +992,10 @@ def prelink_kernel_on_tablet(
         cmd += ["--vroot-key", str(vroot_key)]
     subprocess.run(cmd, check=True)
     kc_raw.unlink(missing_ok=True)
+    if b"__NATIVE_DATA\x00" in out_macho.read_bytes():
+        raise RuntimeError(
+            "ABORT: prelinked kernel.macho spilled native __DATA into LETHAL __NATIVE_DATA segment!"
+        )
     return out_macho
 
 
