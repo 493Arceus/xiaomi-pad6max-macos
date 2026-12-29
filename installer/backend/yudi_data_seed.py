@@ -291,6 +291,59 @@ def _add_clean_user_and_settings(os_root: Path, data_root: Path, username: str =
             os.chmod(home / priv, 0o700)
 
 
+def _copy_tree_root(src_dir: Path, dst_dir: Path) -> int:
+    """Copy a directory tree (e.g. .app or .driver bundle) owned by root:wheel (0:0)."""
+    count = 0
+    for cur_str, dirs, files in os.walk(src_dir, followlinks=False):
+        cur = Path(cur_str)
+        rel = cur.relative_to(src_dir)
+        tdir = dst_dir / rel
+        tdir.mkdir(parents=True, exist_ok=True)
+        os.chown(tdir, 0, 0)
+        os.chmod(tdir, 0o755)
+        for fn in files:
+            s = cur / fn
+            d = tdir / fn
+            st = os.lstat(s)
+            if stat.S_ISLNK(st.st_mode):
+                if d.exists() or d.is_symlink():
+                    d.unlink()
+                os.symlink(os.readlink(s), d)
+                os.lchown(d, 0, 0)
+            else:
+                shutil.copyfile(s, d)
+                os.chown(d, 0, 0)
+                os.chmod(d, stat.S_IMODE(st.st_mode) | (0o755 if (st.st_mode & 0o111) else 0o644))
+            count += 1
+    return count
+
+
+def _install_open_source_extras(data_root: Path, userland_dir: Path | None) -> int:
+    """Install pure open-source 16K yudi apps/drivers/daemons directly into the clean Data seed."""
+    if not userland_dir or not userland_dir.is_dir():
+        return 0
+    installed = 0
+    yudi_stats = userland_dir / "YudiStats.app"
+    if yudi_stats.is_dir():
+        installed += _copy_tree_root(yudi_stats, data_root / "Applications/YudiStats.app")
+    sheng_audio = userland_dir / "audio-hal/ShengAudio.driver"
+    if sheng_audio.is_dir():
+        installed += _copy_tree_root(sheng_audio, data_root / "Library/Audio/Plug-Ins/HAL/ShengAudio.driver")
+    sleepd = userland_dir / "yudi-sleepd"
+    sleepd_plist = userland_dir / "com.yudi.sleepd.plist"
+    if sleepd.is_file():
+        _write_root(data_root / "usr/local/bin/yudi-sleepd", sleepd.read_bytes(), 0o755)
+        installed += 1
+    if sleepd_plist.is_file():
+        _write_root(data_root / "Library/LaunchDaemons/com.yudi.sleepd.plist", sleepd_plist.read_bytes(), 0o644)
+        installed += 1
+    powerbtn = userland_dir / "yudi-tools/yudi-powerbtn"
+    if powerbtn.is_file():
+        _write_root(data_root / "usr/local/bin/yudi-powerbtn", powerbtn.read_bytes(), 0o755)
+        installed += 1
+    return installed
+
+
 def build_data_seed_from_os_window(
     userdata_dev: Path,
     os_win_off: int,
@@ -299,6 +352,7 @@ def build_data_seed_from_os_window(
     out_dbr: Path,
     work_dir: Path,
     volume_uuid: str = OWNER_DATA_UUID,
+    userland_dir: Path | None = None,
 ) -> Path:
     """Create a real ~20 MiB DBRDISK1 APFS Data seed from userdata's decrypted OS window."""
     subprocess.run(["modprobe", "apfs"], check=True)
@@ -327,8 +381,9 @@ def build_data_seed_from_os_window(
             try:
                 kept, linked = _populate_template(os_mp, data_mp)
                 _add_clean_user_and_settings(os_mp, data_mp)
+                extras = _install_open_source_extras(data_mp, userland_dir)
                 subprocess.run(["sync"], check=False)
-                print(f"APFS Data seed populated ({gib} GiB container): {kept} kept files, {linked} template symlinks", flush=True)
+                print(f"APFS Data seed populated ({gib} GiB container): {kept} kept files, {linked} template symlinks, {extras} open-source extras", flush=True)
             finally:
                 subprocess.run(["umount", str(data_mp)], check=True)
         finally:

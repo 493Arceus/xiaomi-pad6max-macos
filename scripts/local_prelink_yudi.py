@@ -17,9 +17,12 @@ import sys
 from pathlib import Path
 
 try:
-    import tomllib
+    import tomllib  # type: ignore
 except ModuleNotFoundError:
-    import tomli as tomllib  # type: ignore
+    try:
+        import tomli as tomllib  # type: ignore
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore
 
 NVT_MAGIC = b"YUDI_OSS_PLACEHOLDER_NVT_245760!"
 NVT_LEN = 245760
@@ -59,6 +62,31 @@ def inject_blob(buf: bytearray, magic: bytes, expected_len: int, fw_path: Path, 
     print(f"Injected {fw_path.name} ({expected_len} B, sha256={actual_sha[:16]}...) at file offset 0x{first:x}")
 
 
+def inject_vroot_key(buf: bytearray, key_path: Path) -> bytes:
+    """Replace the compiled-in 395-byte VROOTKEY trust anchor inside unprelinked XNU."""
+    anchor = key_path.read_bytes()
+    if (
+        len(anchor) != 395
+        or anchor[:8] != b"VROOTKEY"
+        or not (anchor[8] & 0x80)
+        or not (anchor[391] & 1)
+        or anchor[392:395] != b"\x01\x00\x01"
+    ):
+        raise SystemExit(f"Invalid 395-byte VROOTKEY trust anchor: {key_path} ({len(anchor)} B)")
+    first = buf.find(b"VROOTKEY")
+    if first < 0:
+        raise SystemExit("VROOTKEY trust anchor not found in unprelinked kernel")
+    if buf.find(b"VROOTKEY", first + 1) >= 0:
+        raise SystemExit("VROOTKEY magic appears more than once in unprelinked kernel!")
+    if first + 395 > len(buf):
+        raise SystemExit("VROOTKEY slot truncated at end of unprelinked kernel")
+    old_sha = hashlib.sha256(bytes(buf[first : first + 395])).hexdigest()
+    new_sha = hashlib.sha256(anchor).hexdigest()
+    buf[first : first + 395] = anchor
+    print(f"Injected VROOTKEY anchor at file offset 0x{first:x} (sha256 {old_sha[:12]}... -> {new_sha[:12]}...)")
+    return anchor
+
+
 def patch_msr_nop(path: Path) -> None:
     data = bytearray(path.read_bytes())
     target = struct.pack("<I", 0xD51BE228)
@@ -87,6 +115,7 @@ def main() -> None:
     ap.add_argument("--kernelcache", required=True, type=Path, help="Local decompressed 26C5035r kernelcache")
     ap.add_argument("--nvt-fw", required=True, type=Path, help="Local novatek_nt36532_m80_fw_csot.bin")
     ap.add_argument("--zap-fw", required=True, type=Path, help="Local a730_zap.mbn")
+    ap.add_argument("--vroot-key", type=Path, default=None, help="Optional 395-byte VROOTKEY trust anchor to embed")
     ap.add_argument("--output", required=True, type=Path, help="Output prelinked kernel.macho")
     ap.add_argument("--page-size", type=int, default=4096, choices=(4096, 16384), help="Target kernel page size (4096 or 16384)")
     args = ap.parse_args()
@@ -98,12 +127,17 @@ def main() -> None:
     buf = bytearray(args.unprelinked.read_bytes())
     inject_blob(buf, NVT_MAGIC, NVT_LEN, args.nvt_fw, NVT_SHA, require_elf=False)
     inject_blob(buf, ZAP_MAGIC, ZAP_LEN, args.zap_fw, ZAP_SHA, require_elf=True)
+    expected_vroot_anchor: bytes | None = None
+    if args.vroot_key is not None:
+        expected_vroot_anchor = inject_vroot_key(buf, args.vroot_key)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     patched_native = args.output.with_suffix(".native.macho")
     patched_native.write_bytes(buf)
 
     profile_path = args.unixnu_dir / "profiles/os/macos-27.3-26C5035r/profile.toml"
+    if tomllib is None:
+        raise SystemExit("Python 3.11+ (tomllib) or tomli is required to parse profile.toml")
     profile = tomllib.loads(profile_path.read_text())
     prelink = profile["kernel"]["prelink"]
 
@@ -146,7 +180,15 @@ def main() -> None:
     print("Running XnuPrelink:", " ".join(cmd[:8]), f"... ({len(prelink['roots'])} roots)")
     subprocess.run(cmd, check=True)
     patch_msr_nop(args.output)
-    sha = hashlib.sha256(args.output.read_bytes()).hexdigest()
+    out_bytes = args.output.read_bytes()
+    if expected_vroot_anchor is not None:
+        cnt = out_bytes.count(expected_vroot_anchor)
+        if cnt != 1:
+            raise SystemExit(
+                f"Post-prelink VROOTKEY verification failed: expected 1 embedded anchor in {args.output}, found {cnt}"
+            )
+        print(f"Verified embedded VROOTKEY anchor in prelinked {args.output.name} (sha256={hashlib.sha256(expected_vroot_anchor).hexdigest()[:16]}...)")
+    sha = hashlib.sha256(out_bytes).hexdigest()
     print(f"DONE: {args.output} ({args.output.stat().st_size} bytes, sha256={sha})")
 
 

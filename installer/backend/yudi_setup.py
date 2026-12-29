@@ -27,7 +27,7 @@ import yudi_assemble  # noqa: E402
 UI_BIN = "/bin/yudi-installer-ui"
 FONT_PATH = "/opt/yudi/NotoSansCJKsc-Regular.otf"
 LOG_PATH = Path("/run/yudi/setup.log")
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 MACOS_LABEL = "27.3 (26C5035r)"
 
 

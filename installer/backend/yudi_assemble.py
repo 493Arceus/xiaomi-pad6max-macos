@@ -32,8 +32,8 @@ sys.path.insert(0, "/opt/yudi/scripts")
 import boot_slot  # noqa: E402
 from build_yudi_v15_addon import STRIPPED_LEGACY_PLISTS, build_hidpi_override_xml, read_addon, write_addon  # noqa: E402
 
-RELEASE_BASE = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2"
-RELEASE_FALLBACK = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.1"
+RELEASE_BASE = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.1.0"
+RELEASE_FALLBACK = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2"
 GITHUB_MIRRORS = ("", "https://ghfast.top/", "https://gh-proxy.org/")
 IPSW_URL = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
 WORK = Path("/tmp/yudi-work")
@@ -62,7 +62,7 @@ SHNG_VOLUMES = [
      54525952, 17411604480, 17602445312, 425984,
      "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1"),
 ]
-STAGE153_KERNEL_ARGS = (
+V110_KERNEL_ARGS = (
     "kt_fixed_zones=120 use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 "
     "offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 "
     "offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 "
@@ -71,10 +71,14 @@ STAGE153_KERNEL_ARGS = (
     "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 dpu-vblank=0 cpufreq=4 "
     "cpufreq-mem-bcm=1 cpufreq-e-min=691 vsync=120 vsync-fixed=1 gpu-dcvs=1 gpu-import-rw-coherent=1 "
     "ir3-debug=noaliastex yudi-cdc=1 yudi-cdc-smmu=1 timebase-hz=24000000 smp=1 armcpu-spi-ipi=1 "
-    "armcpu-self-ipi=1 data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 gpu-power=9 gpu-ttbr=2 "
+    "armcpu-self-ipi=1 data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 gpu-power=9 gpu-turnip=1 "
     "gpu-metal=1 fb-gpu=1 fb-bgra=1 fb-half=2 gpu-addon=1 ci-mps=0 ca-triple-buffer=1 buttons=1 "
     "platform-sleep=0 bluetooth=1 slpi=1 cdsp=1 cam=1"
 )
+# Backwards-compatible alias for unit tests and callers
+STAGE153_KERNEL_ARGS = V110_KERNEL_ARGS
+SHNGROOT_TOTAL_BYTES = 17603493888
+BOOT_PARTITION_MAX_BYTES = 201_326_592  # 192 MiB on Xiaomi Pad 6 Max 14 (yudi) boot_a/boot_b
 
 
 class HttpRangeFile:
@@ -430,8 +434,177 @@ def stream_ipsw_member_to_dev(zf: zipfile.ZipFile, member: str, dev: Path, offse
     return done
 
 
-def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, cancel_evt) -> Path:
-    """Download/decrypt OS, SystemOS, App directly onto userdata, vroot-hash & sign with fresh RSA-3072 key."""
+def build_shngroot_v2_header(
+    window_entries: list[tuple[str, int, int, bytes]],
+    object_entries: list[tuple[str, int, int, bytes]],
+    total_img_bytes: int = SHNGROOT_TOTAL_BYTES,
+) -> bytes:
+    """Pack exact 4096-byte SHNGROOT v2 manifest matching UniXNU NativeUfs / userdata.py.
+
+    Format (little-endian):
+      0..23     "SHNGROOT", u32 version=2, u32 count, u64 image_bytes
+      24 + 128*i  128-byte entry: <32sQQII32s40s
+                  {name[32], offset, size, block_size, flags, sha256[32], reserved[40]}
+                  windows: block_size=512, flags=1; data objects (.vroot): block_size=4096, flags=3
+      4064..4095  SHA-256 of bytes 0..4063
+    """
+    rows = [(e, 512, 1) for e in window_entries] + [(e, 4096, 3) for e in object_entries]
+    if not rows or len(rows) > 8 or len(window_entries) > 4 or len(object_entries) > 4:
+        raise ValueError(f"Invalid SHNGROOT v2 entry counts: windows={len(window_entries)}, objects={len(object_entries)}")
+    shng = bytearray(4096)
+    struct.pack_into("<8sIIQ", shng, 0, b"SHNGROOT", 2, len(rows), total_img_bytes)
+    for idx, ((ename, eoff, esz, esha), blk, flg) in enumerate(rows):
+        raw_name = ename.encode("ascii")
+        if not raw_name or len(raw_name) > 31:
+            raise ValueError(f"Invalid SHNGROOT entry name: {ename!r}")
+        if len(esha) != 32:
+            raise ValueError(f"Invalid SHA-256 digest length for {ename}: {len(esha)}")
+        struct.pack_into(
+            "<32sQQII32s40s",
+            shng,
+            24 + 128 * idx,
+            raw_name.ljust(32, b"\x00"),
+            eoff,
+            esz,
+            blk,
+            flg,
+            esha,
+            bytes(40),
+        )
+    shng[4064:4096] = hashlib.sha256(shng[:4064]).digest()
+    return bytes(shng)
+
+
+def verify_shngroot_v2_header(hdr: bytes, expected_total: int = SHNGROOT_TOTAL_BYTES) -> list[dict]:
+    """Strict SHNGROOT v2 structural + SHA-256 + bounds validator mirroring NativeUfs RootLayout.h."""
+    if len(hdr) != 4096 or hdr[:8] != b"SHNGROOT":
+        raise RuntimeError("SHNGROOT v2 verification failed: bad magic or length")
+    ver, cnt, total = struct.unpack_from("<IIQ", hdr, 8)
+    if ver != 2 or cnt != 6 or total != expected_total:
+        raise RuntimeError(f"SHNGROOT v2 verification failed: ver={ver}, count={cnt}, total={total}")
+    if hashlib.sha256(hdr[:4064]).digest() != hdr[4064:4096]:
+        raise RuntimeError("SHNGROOT v2 verification failed: header SHA-256 mismatch")
+    parsed = []
+    seen_names: set[str] = set()
+    ranges: list[tuple[int, int, str]] = []
+    for idx in range(cnt):
+        rec = hdr[24 + 128 * idx : 24 + 128 * (idx + 1)]
+        name = rec[:32].split(b"\x00", 1)[0].decode("ascii")
+        eoff, esz, blk, flg = struct.unpack_from("<QQII", rec, 32)
+        if not name or name in seen_names:
+            raise RuntimeError(f"SHNGROOT v2 verification failed: duplicate/empty name {name!r}")
+        seen_names.add(name)
+        if (eoff & 4095) or eoff < 4096 or esz == 0 or (esz & 511) or eoff + ((esz + 4095) & ~4095) > total:
+            raise RuntimeError(f"SHNGROOT v2 verification failed: bad bounds for {name} (off={eoff}, sz={esz})")
+        if idx < 3:
+            if (blk, flg) != (512, 1):
+                raise RuntimeError(f"SHNGROOT v2 verification failed: window {name} has blk={blk}, flags={flg} != (512, 1)")
+        else:
+            if (blk, flg) != (4096, 3):
+                raise RuntimeError(f"SHNGROOT v2 verification failed: object {name} has blk={blk}, flags={flg} != (4096, 3)")
+        end_4k = eoff + ((esz + 4095) & ~4095)
+        for p_start, p_end, p_name in ranges:
+            if eoff < p_end and p_start < end_4k:
+                raise RuntimeError(f"SHNGROOT v2 verification failed: {name} overlaps {p_name}")
+        ranges.append((eoff, end_4k, name))
+        parsed.append({"name": name, "offset": eoff, "size": esz, "block_size": blk, "flags": flg})
+    return parsed
+
+
+def extract_vroot_key_from_kernel(kernel_macho: Path) -> bytes:
+    """Extract the unique 395-byte VROOTKEY trust anchor from an existing prelinked kernel.macho."""
+    data = kernel_macho.read_bytes()
+    first = data.find(b"VROOTKEY")
+    if first < 0 or data.find(b"VROOTKEY", first + 1) >= 0 or first + 395 > len(data):
+        raise RuntimeError(f"Cannot locate unique 395-byte VROOTKEY anchor inside {kernel_macho}")
+    anchor = data[first : first + 395]
+    if not (anchor[8] & 0x80) or not (anchor[391] & 1) or anchor[392:395] != b"\x01\x00\x01":
+        raise RuntimeError(f"Corrupt VROOTKEY anchor inside {kernel_macho}")
+    return anchor
+
+
+def verify_kernel_vroot_binding(
+    kernel_macho: Path,
+    root_policies: Path,
+    trusted_key: Path,
+    pub_pem: Path | None = None,
+) -> None:
+    """Hard gate: prove kernel.macho embeds trusted_key and authenticates all VROOT01 headers in root_policies."""
+    anchor = trusted_key.read_bytes()
+    if len(anchor) != 395 or anchor[:8] != b"VROOTKEY":
+        raise RuntimeError(f"Invalid trusted_key {trusted_key}")
+    key_sha = hashlib.sha256(anchor).digest()
+    kbytes = kernel_macho.read_bytes()
+    if kbytes.count(anchor) != 1:
+        raise RuntimeError(f"ABORT: kernel.macho does not embed expected VROOTKEY anchor (count={kbytes.count(anchor)})")
+
+    rp = root_policies.read_bytes()
+    if len(rp) < 32 or rp[:8] != b"VROOTB01":
+        raise RuntimeError("ABORT: root-policies.bin missing VROOTB01 magic")
+    ver, cnt, tot = struct.unpack_from("<QQQ", rp, 8)
+    if ver != 1 or cnt != 3 or tot != len(rp):
+        raise RuntimeError(f"ABORT: invalid VROOTB01 header (ver={ver}, cnt={cnt}, tot={tot}, len={len(rp)})")
+    cursor = 32 + 16 * cnt
+    for i in range(cnt):
+        off, sz = struct.unpack_from("<QQ", rp, 32 + 16 * i)
+        if off != cursor or sz != 544 or off + sz > len(rp):
+            raise RuntimeError(f"ABORT: invalid VROOTB01 entry[{i}] (off={off}, sz={sz})")
+        hdr = rp[off : off + 160]
+        sig = rp[off + 160 : off + 544]
+        if hdr[:8] != b"VROOT01\x00" or struct.unpack_from("<4I", hdr, 8) != (1, 160, 4096, 0):
+            raise RuntimeError(f"ABORT: invalid VROOT01 header in entry[{i}]")
+        if hdr[120:152] != key_sha:
+            raise RuntimeError(
+                f"ABORT: VROOTB01 entry[{i}] key_sha mismatch ({hdr[120:152].hex()[:16]} != {key_sha.hex()[:16]})"
+            )
+        if pub_pem is not None and pub_pem.is_file():
+            h_tmp = root_policies.parent / f".verify-hdr-{i}.bin"
+            s_tmp = root_policies.parent / f".verify-sig-{i}.bin"
+            try:
+                h_tmp.write_bytes(hdr)
+                s_tmp.write_bytes(sig)
+                subprocess.run(
+                    ["openssl", "dgst", "-sha256", "-verify", str(pub_pem), "-signature", str(s_tmp), str(h_tmp)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            finally:
+                h_tmp.unlink(missing_ok=True)
+                s_tmp.unlink(missing_ok=True)
+        cursor += sz
+    if cursor != len(rp):
+        raise RuntimeError("ABORT: trailing bytes in VROOTB01 bundle")
+
+
+def extract_macho_pagesize(body: bytes) -> int | None:
+    """Return AMFI CodeDirectory page size (e.g. 16384 or 4096) for an arm64 Mach-O, or None if not Mach-O."""
+    if len(body) < 64 or body[:4] != b"\xcf\xfa\xed\xfe":
+        return None
+    ncmds = struct.unpack_from("<I", body, 16)[0]
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > len(body):
+            break
+        cmd, cmdsize = struct.unpack_from("<II", body, off)
+        if cmd == 0x1D and off + 16 <= len(body):
+            doff, dsz = struct.unpack_from("<II", body, off + 8)
+            sb = body[doff : doff + dsz]
+            if len(sb) >= 12 and sb[:4] == b"\xfa\xde\x0c\xc0":
+                nb = struct.unpack_from(">I", sb, 8)[0]
+                for bi in range(nb):
+                    btype, boff = struct.unpack_from(">II", sb, 12 + bi * 8)
+                    if btype == 0 and boff + 40 <= len(sb):
+                        return 1 << sb[boff + 39]
+        off += cmdsize
+    return 0
+
+
+def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, cancel_evt) -> tuple[Path, Path, Path]:
+    """Download/decrypt OS, SystemOS, App directly onto userdata, vroot-hash & sign with fresh RSA-3072 key.
+
+    Returns `(root_policies_bin, trusted_key_bin, owner_pub_pem)`.
+    """
     ud = PART_DIR / "userdata"
     if not ud.exists():
         raise RuntimeError("Missing /dev/disk/by-partlabel/userdata")
@@ -448,6 +621,8 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
     subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)], check=True)
     mod_line = subprocess.check_output(["openssl", "rsa", "-pubin", "-in", str(pub), "-modulus", "-noout"], text=True)
     modulus = bytes.fromhex(mod_line.strip().split("=", 1)[1])
+    if len(modulus) != 384 or not (modulus[0] & 0x80) or not (modulus[-1] & 1):
+        raise RuntimeError(f"Invalid RSA-3072 modulus length/bits ({len(modulus)} B)")
     anchor = b"VROOTKEY" + modulus + b"\x01\x00\x01"
     key_bin = work / "trusted-key.bin"
     key_bin.write_bytes(anchor)
@@ -455,7 +630,8 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
     grand_total = 13_950_000_000
     base_done = 50 << 20
     signed_headers = []
-    manifest_entries = []
+    window_entries: list[tuple[str, int, int, bytes]] = []
+    object_entries: list[tuple[str, int, int, bytes]] = []
 
     for name, member, is_aea, vol_uuid, plain_sz, win_off, tbl_off, tbl_sz, expected_sha in SHNG_VOLUMES:
         if is_aea:
@@ -489,35 +665,38 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
             sig_bin = work / f"{name}.sig"
             subprocess.run(["/bin/vroot_fast", "hash", "/dev/loop1", str(key_bin), vol_uuid, "1", str(vroot_tbl), str(hdr_bin)], check=True)
             subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(priv), "-out", str(sig_bin), str(hdr_bin)], check=True)
-            signed_hdr = hdr_bin.read_bytes() + sig_bin.read_bytes()
+            sig_bytes = sig_bin.read_bytes()
+            if len(sig_bytes) != 384:
+                raise RuntimeError(f"{name}: unexpected RSA-3072 signature size {len(sig_bytes)}")
+            signed_hdr = hdr_bin.read_bytes() + sig_bytes
             signed_headers.append(signed_hdr)
             # Write .vroot hash table directly to its SHNGROOT v2 slot
             tbl_data = vroot_tbl.read_bytes()
+            if len(tbl_data) != tbl_sz:
+                raise RuntimeError(f"{name}.vroot size mismatch: {len(tbl_data)} != {tbl_sz}")
             with ud.open("r+b", buffering=0) as f:
                 f.seek(tbl_off)
                 f.write(tbl_data)
                 os.fsync(f.fileno())
-            manifest_entries.append((name, win_off, plain_sz, bytes.fromhex(expected_sha)))
-            manifest_entries.append((f"{name}.vroot", tbl_off, len(tbl_data), hashlib.sha256(tbl_data).digest()))
+            window_entries.append((name, win_off, plain_sz, bytes.fromhex(expected_sha)))
+            object_entries.append((f"{name}.vroot", tbl_off, len(tbl_data), hashlib.sha256(tbl_data).digest()))
             vroot_tbl.unlink(missing_ok=True)
         finally:
             subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
 
-    # Atomically write 4096-byte SHNGROOT v2 header at offset 0 LAST!
-    total_img_bytes = 17603493888
-    shng = bytearray(4096)
-    struct.pack_into("<8sIIQ", shng, 0, b"SHNGROOT", 2, len(manifest_entries), total_img_bytes)
-    pos = 24
-    for ename, eoff, esz, esha in manifest_entries:
-        raw_name = ename.encode("ascii")[:32]
-        struct.pack_into("<32sQQ32s", shng, pos, raw_name.ljust(32, b"\x00"), eoff, esz, esha)
-        pos += 80
-    shng[4064:4096] = hashlib.sha256(shng[:4064]).digest()
+    # Atomically write exact 128-byte-entry 4096-byte SHNGROOT v2 header at offset 0 LAST, then read back & verify!
+    shng = build_shngroot_v2_header(window_entries, object_entries, SHNGROOT_TOTAL_BYTES)
+    verify_shngroot_v2_header(shng, SHNGROOT_TOTAL_BYTES)
     with ud.open("r+b", buffering=0) as f:
         f.seek(0)
         f.write(shng)
         f.flush()
         os.fsync(f.fileno())
+        f.seek(0)
+        readback = f.read(4096)
+    if readback != shng:
+        raise RuntimeError("SHNGROOT v2 readback mismatch after fsync on userdata")
+    verify_shngroot_v2_header(readback, SHNGROOT_TOTAL_BYTES)
 
     # Pack VROOTB01 root-policies.bin (1712 B)
     hdr_bytes = 32 + 16 * len(signed_headers)
@@ -530,16 +709,24 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
         vroot_bundle.extend(item)
     out_rp = work / "root-policies.bin"
     out_rp.write_bytes(bytes(vroot_bundle))
-    return out_rp
+    # Destroy ephemeral private key immediately after signing
+    priv.unlink(missing_ok=True)
+    return out_rp, key_bin, pub
 
 
-def prelink_kernel_on_tablet(unprelinked: Path, kc_im4p: Path, out_macho: Path, work: Path) -> Path:
+def prelink_kernel_on_tablet(
+    unprelinked: Path,
+    kc_im4p: Path,
+    out_macho: Path,
+    work: Path,
+    vroot_key: Path | None = None,
+) -> Path:
     kc_raw = decompress_im4p_lzfse(kc_im4p, work / "kernelcache.decompressed", 200 << 20)
     nvt_fw = FW_DIR / "novatek_nt36532_m80_fw_csot.bin"
     zap_fw = FW_DIR / "a730_zap.mbn"
     if not nvt_fw.is_file() or not zap_fw.is_file():
         raise RuntimeError(f"Missing tablet vendor firmware ({nvt_fw.is_file()=}, {zap_fw.is_file()=})")
-    subprocess.run([
+    cmd = [
         sys.executable, "/opt/yudi/scripts/local_prelink_yudi.py",
         "--unprelinked", str(unprelinked),
         "--unixnu-dir", str(UNIXNU_DIR),
@@ -548,18 +735,43 @@ def prelink_kernel_on_tablet(unprelinked: Path, kc_im4p: Path, out_macho: Path, 
         "--zap-fw", str(zap_fw),
         "--page-size", "16384",
         "--output", str(out_macho),
-    ], check=True)
+    ]
+    if vroot_key is not None:
+        cmd += ["--vroot-key", str(vroot_key)]
+    subprocess.run(cmd, check=True)
     kc_raw.unlink(missing_ok=True)
     return out_macho
 
 
+def verify_boot_image_before_flash(boot_img: Path) -> None:
+    """Hard pre-flash gate verifying Android boot v4 header, 192 MiB ceiling, and PONGFAT1 CRC32."""
+    import zlib
+    raw = boot_img.read_bytes()
+    if len(raw) > BOOT_PARTITION_MAX_BYTES:
+        raise RuntimeError(f"Refusing unsafe boot image ({len(raw)} B > {BOOT_PARTITION_MAX_BYTES} B)")
+    if len(raw) < 8192 or raw[:8] != b"ANDROID!":
+        raise RuntimeError("Refusing boot image with invalid ANDROID! header")
+    ksz, rsz, _osv, hsz = struct.unpack_from("<4I", raw, 8)
+    hver = struct.unpack_from("<I", raw, 40)[0]
+    sigsz = struct.unpack_from("<I", raw, 1580)[0]
+    if hver != 4 or hsz != 1584 or sigsz != 4096:
+        raise RuntimeError(f"Invalid Android boot v4 fields (ver={hver}, hsz={hsz}, sigsz={sigsz})")
+    roff = 4096 + ((ksz + 4095) // 4096) * 4096
+    rd = raw[roff : roff + rsz]
+    if len(rd) < 4096 or rd[:8] != b"PONGFAT1":
+        raise RuntimeError("Boot image ramdisk missing PONGFAT1 header")
+    _, pver, phdr, flen, fcrc = struct.unpack_from("<8sIIQI", rd, 0)
+    fat = rd[phdr : phdr + flen]
+    if pver != 1 or len(fat) != flen or (zlib.crc32(fat) & 0xFFFFFFFF) != fcrc:
+        raise RuntimeError("Boot image PONGFAT1 CRC32 verification failed")
+
+
 def write_boot_partition(boot_img: Path, slot: str) -> None:
+    verify_boot_image_before_flash(boot_img)
     target = PART_DIR / f"boot_{slot}"
     if not target.exists():
         raise RuntimeError(f"Missing target partition {target}")
     raw = boot_img.read_bytes()
-    if len(raw) > 201_326_592 or raw[:8] != b"ANDROID!":
-        raise RuntimeError(f"Refusing unsafe boot image ({len(raw)} B)")
     subprocess.run(["blockdev", "--setrw", str(target)], check=False)
     with target.open("r+b", buffering=0) as f:
         f.write(raw)
@@ -570,17 +782,26 @@ def write_boot_partition(boot_img: Path, slot: str) -> None:
 def run_update(report, cancel_evt) -> bool:
     """Lossless on-tablet update: rebuilds & flashes ONLY boot_<slot> without touching userdata.
 
+    Preserves the tablet's existing VROOTKEY trust anchor (so per-device freshly-installed tablets
+    never break VROOTB01 authentication on update) and upgrades GPU/userland addon + trustcache
+    to TurnipMetal A730 while keeping NativeAdrenoMetal as fallback.
     Returns `unmarked` (True if GPT slot-successful could not be marked, False on full success).
     """
+    import merge_addon_trustcache as mtc
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(WORK / "boot-out", ignore_errors=True)
     report("check", 5)
     dtb = extract_stock_dtb_from_vendor_boot(slot, WORK / "yudi-stock.dtb")
     existing = extract_existing_boot_payload(slot, WORK)
+    if "kernel.macho" not in existing or "kernel.macho.vroot" not in existing:
+        raise RuntimeError("Existing boot payload missing kernel.macho or kernel.macho.vroot; use full install")
+    existing_vroot_key = WORK / "existing-trusted-key.bin"
+    existing_vroot_key.write_bytes(extract_vroot_key_from_kernel(existing["kernel.macho"]))
+    verify_kernel_vroot_binding(existing["kernel.macho"], existing["kernel.macho.vroot"], existing_vroot_key)
     report("check", 10)
 
-    pre = fetch_github_prebuilts(WORK, need_userland=False, report=report, cancel_evt=cancel_evt)
+    pre = fetch_github_prebuilts(WORK, need_userland=True, report=report, cancel_evt=cancel_evt)
     kc_total = 32_709_948
     report("download", 12, 0, kc_total, None, 10)
     rf = HttpRangeFile(IPSW_URL)
@@ -590,10 +811,13 @@ def run_update(report, cancel_evt) -> bool:
             raise RuntimeError("Apple kernelcache SHA-256 mismatch!")
 
     report("assemble", 70)
-    kernel_macho = prelink_kernel_on_tablet(pre["unprelinked"], kc_im4p, WORK / "kernel.macho", WORK)
+    kernel_macho = prelink_kernel_on_tablet(
+        pre["unprelinked"], kc_im4p, WORK / "kernel.macho", WORK, vroot_key=existing_vroot_key
+    )
+    verify_kernel_vroot_binding(kernel_macho, existing["kernel.macho.vroot"], existing_vroot_key)
 
     report("assemble", 88)
-    # Patch existing ADT to ensure maxvnodes=131072 + zero-cutout + SoC name
+    # Patch existing ADT to ensure maxvnodes=131072 + zero-cutout + SoC name + low-bank outside-memory
     adt_out = WORK / "kernel.macho.adt"
     subprocess.run([
         sys.executable, "/opt/yudi/scripts/patch_yudi_adt.py",
@@ -602,11 +826,27 @@ def run_update(report, cancel_evt) -> bool:
         "--fairplay-defaults", "--no-effaceable-storage", "--outside-memory", "--maxvnodes", "131072", "--macos27-text-fixups",
     ], check=True)
 
-    # Clean existing gpuaddon (strip any legacy org.unixnu.* plists)
+    # Merge new open-source 16K GPU/userland entries (incl. TurnipMetal.bundle) onto existing addon,
+    # preserving any existing device-side extras (e.g. BT firmware / bluetoothd), and merge CDHashes into trustcache!
     addon_out = WORK / "desktop-addon-clean.bin"
-    if "kernel.macho.gpuaddon" in existing:
-        entries = [e for e in read_addon(existing["kernel.macho.gpuaddon"]) if e[0] not in STRIPPED_LEGACY_PLISTS]
-        write_addon(addon_out, entries)
+    tc_out = WORK / "kernel.macho.trustcache"
+    existing_entries = (
+        [e for e in read_addon(existing["kernel.macho.gpuaddon"]) if e[0] not in STRIPPED_LEGACY_PLISTS]
+        if "kernel.macho.gpuaddon" in existing
+        else []
+    )
+    new_entries, new_cdhashes = collect_userland_addon_entries(pre["userland_dir"], include_modem_bt=False)
+    new_names = {e[0] for e in new_entries}
+    merged_entries = [e for e in existing_entries if e[0] not in new_names] + new_entries
+    write_addon(addon_out, merged_entries)
+    if new_cdhashes:
+        cdh_json = WORK / "update-cdhashes.json"
+        cdh_json.write_text(json.dumps({"cdhashes": sorted({h.hex() for h in new_cdhashes})}), encoding="utf-8")
+        mtc.merge_trustcache(existing["kernel.macho.trustcache"], cdh_json, tc_out, replace_owner=False)
+    else:
+        shutil.copy2(existing["kernel.macho.trustcache"], tc_out)
+    if not mtc.valid_like_the_loader(tc_out.read_bytes()):
+        raise RuntimeError("Updated trustcache failed ValidTrustCaches loader check")
 
     report("boot", 92)
     cmd = [
@@ -617,11 +857,11 @@ def run_update(report, cancel_evt) -> bool:
         "--kernel-macho", str(kernel_macho),
         "--adt", str(adt_out),
         "--root-policies", str(existing["kernel.macho.vroot"]),
-        "--trustcache", str(existing["kernel.macho.trustcache"]),
+        "--trustcache", str(tc_out),
         "--mkbootimg", "/opt/yudi/mkbootimg_v4.py",
         "--out-dir", str(WORK / "boot-out"),
         "--size-mib", "188",
-        "--kernel-args", f"{STAGE153_KERNEL_ARGS} aks-data-identity=1",
+        "--kernel-args", f"{V110_KERNEL_ARGS} aks-data-identity=1",
     ]
     if addon_out.is_file():
         cmd += ["--gpu-addon", str(addon_out)]
@@ -670,11 +910,56 @@ def build_owner_trustcache_module(hashes: list[bytes]) -> bytes:
     return struct.pack("<I16sI", 2, uid.bytes, len(uniq)) + b"".join(h + bytes([2, 0, 0, 0]) for h in uniq)
 
 
+def collect_userland_addon_entries(u_dir: Path, include_modem_bt: bool = True) -> tuple[list[tuple[str, int, bytes]], list[bytes]]:
+    """Collect verified 16K open-source userland addon entries + all Mach-O CDHashes for trustcache."""
+    addon_entries: list[tuple[str, int, bytes]] = []
+    owner_cdhashes: list[bytes] = []
+    seen_names: set[str] = set()
+    for rel in sorted(u_dir.rglob("*")):
+        if not rel.is_file():
+            continue
+        rstr = rel.relative_to(u_dir).as_posix().lstrip("./")
+        body = rel.read_bytes()
+        pg = extract_macho_pagesize(body)
+        if pg is not None and pg != 16384:
+            raise RuntimeError(
+                f"ABORT: userland Mach-O {rstr} has AMFI codesign page={pg} (16K XNU requires page=16384)"
+            )
+        cdh = extract_macho_cdhash(body)
+        if cdh:
+            owner_cdhashes.append(cdh)
+        if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "lib/", "sbin/")) or rstr in (
+            "bin/yudi-npu-cli",
+            "bin/unixnu-absentd",
+            "bin/metal-bench",
+            "bin/metal-conformance",
+            "bin/metal-rays",
+        ):
+            if rstr not in STRIPPED_LEGACY_PLISTS:
+                addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
+                seen_names.add(rstr)
+    hidpi_rel = "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e"
+    if hidpi_rel not in seen_names:
+        addon_entries.append((hidpi_rel, 0o644, build_hidpi_override_xml()))
+    if "GPUBundles/NativeAdrenoMetal.publish" not in seen_names:
+        addon_entries.append(("GPUBundles/NativeAdrenoMetal.publish", 0o644, b"1\n"))
+    if "Library/User Template/Non_localized/.skipbuddy" not in seen_names:
+        addon_entries.append(("Library/User Template/Non_localized/.skipbuddy", 0o644, b"\n"))
+    if include_modem_bt:
+        modem_img = Path("/mnt/modem/image")
+        if modem_img.is_dir():
+            for fw in sorted(modem_img.glob("hp*")):
+                if fw.is_file():
+                    addon_entries.append((f"firmware/qca/{fw.name}", 0o755, fw.read_bytes()))
+    return addon_entries, owner_cdhashes
+
+
 def run_install(report, cancel_evt) -> bool:
     """Full clean on-tablet install: fetches Apple 26C5035r + prebuilts, writes SHNGROOT v2 + boot_<slot>.
 
     Returns `unmarked` (True if GPT slot-successful could not be marked, False on full success).
     """
+    import merge_addon_trustcache as mtc
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(WORK / "boot-out", ignore_errors=True)
@@ -691,10 +976,13 @@ def run_install(report, cancel_evt) -> bool:
             if hashlib.sha256(p.read_bytes()).hexdigest() != sha:
                 raise RuntimeError(f"Apple IPSW {member} SHA-256 mismatch!")
             small[key] = p
-        root_policies = build_root_policies_and_shngroot(zf, WORK, report, cancel_evt)
+        root_policies, trusted_key_bin, owner_pub_pem = build_root_policies_and_shngroot(zf, WORK, report, cancel_evt)
 
     report("assemble", 78)
-    kernel_macho = prelink_kernel_on_tablet(pre["unprelinked"], small["kernelcache"], WORK / "kernel.macho", WORK)
+    kernel_macho = prelink_kernel_on_tablet(
+        pre["unprelinked"], small["kernelcache"], WORK / "kernel.macho", WORK, vroot_key=trusted_key_bin
+    )
+    verify_kernel_vroot_binding(kernel_macho, root_policies, trusted_key_bin, pub_pem=owner_pub_pem)
 
     # Build clean 128K-vnode multi-RAM ADT from open-source UniXNU yudi-base.adt with fresh per-tablet identity
     adt_out = WORK / "kernel.macho.adt"
@@ -725,37 +1013,13 @@ def run_install(report, cancel_evt) -> bool:
         "--fairplay-defaults", "--no-effaceable-storage", "--outside-memory", "--maxvnodes", "131072", "--macos27-text-fixups",
     ], check=True)
 
-    # Build clean NGPUADD2 addon from open-source userland + HiDPI override + tablet's own modem BT firmware
+    # Build clean NGPUADD2 addon from open-source 16K userland + HiDPI override + tablet's own modem BT firmware
     u_dir = pre["userland_dir"]
-    addon_entries = []
-    owner_cdhashes: list[bytes] = []
-    seen_names: set[str] = set()
-    for rel in sorted(u_dir.rglob("*")):
-        if not rel.is_file():
-            continue
-        rstr = rel.relative_to(u_dir).as_posix().lstrip("./")
-        body = rel.read_bytes()
-        cdh = extract_macho_cdhash(body)
-        if cdh:
-            owner_cdhashes.append(cdh)
-        if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "lib/", "sbin/")) or rstr in ("bin/yudi-npu-cli", "bin/unixnu-absentd"):
-            if rstr not in STRIPPED_LEGACY_PLISTS:
-                addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
-                seen_names.add(rstr)
-    hidpi_rel = "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e"
-    if hidpi_rel not in seen_names:
-        addon_entries.append((hidpi_rel, 0o644, build_hidpi_override_xml()))
-    addon_entries.append(("GPUBundles/NativeAdrenoMetal.publish", 0o644, b"1\n"))
-    addon_entries.append(("Library/User Template/Non_localized/.skipbuddy", 0o644, b"\n"))
-    modem_img = Path("/mnt/modem/image")
-    if modem_img.is_dir():
-        for fw in sorted(modem_img.glob("hp*")):
-            if fw.is_file():
-                addon_entries.append((f"firmware/qca/{fw.name}", 0o755, fw.read_bytes()))
+    addon_entries, owner_cdhashes = collect_userland_addon_entries(u_dir, include_modem_bt=True)
     addon_out = WORK / "desktop-addon-clean.bin"
     write_addon(addon_out, addon_entries)
 
-    # Build clean multi-module TrustCache (Apple's 3 IM4P trustcaches + owner CDHashes for addon/userland Mach-Os)
+    # Build clean multi-module TrustCache (Apple's 3 IM4P trustcaches + owner CDHashes for ALL 16K userland Mach-Os)
     tc_mods = [parse_im4p_payload(small[k].read_bytes()) for k in ("tc_os", "tc_sys", "tc_app")]
     if owner_cdhashes:
         tc_mods.append(build_owner_trustcache_module(owner_cdhashes))
@@ -764,8 +1028,11 @@ def run_install(report, cancel_evt) -> bool:
     for m in tc_mods:
         starts.append(cursor)
         cursor += len(m)
+    tc_blob = struct.pack(f"<{1 + len(tc_mods)}I", len(tc_mods), *starts) + b"".join(tc_mods)
+    if not mtc.valid_like_the_loader(tc_blob):
+        raise RuntimeError("Generated TrustCache failed ValidTrustCaches loader check")
     tc_out = WORK / "kernel.macho.trustcache"
-    tc_out.write_bytes(struct.pack(f"<{1 + len(tc_mods)}I", len(tc_mods), *starts) + b"".join(tc_mods))
+    tc_out.write_bytes(tc_blob)
 
     # Build real ~20 MiB DBRDISK1 APFS Data seed from userdata's decrypted OS window (via apfs.ko + mkapfs)
     import yudi_data_seed
@@ -778,6 +1045,7 @@ def run_install(report, cancel_evt) -> bool:
         userdata_bytes=ud_bytes,
         out_dbr=WORK / "scratch-data.img",
         work_dir=WORK,
+        userland_dir=u_dir,
     )
 
     report("boot", 92)
@@ -795,7 +1063,7 @@ def run_install(report, cancel_evt) -> bool:
         "--mkbootimg", "/opt/yudi/mkbootimg_v4.py",
         "--out-dir", str(WORK / "boot-out"),
         "--size-mib", "188",
-        "--kernel-args", f"{STAGE153_KERNEL_ARGS} aks-data-identity=2",
+        "--kernel-args", f"{V110_KERNEL_ARGS} aks-data-identity=2",
     ], check=True)
     report("boot", 96)
     write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)

@@ -26,11 +26,11 @@ if not exist "%FB%" (
 )
 if not exist "%IMG%" (
     echo [自动下载] 当前目录未找到 yudi-installer.img，正在自动下载（约 96 MB）...
-    curl.exe -fSL --connect-timeout 15 --retry 2 -o "%IMG%.tmp" "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-installer.img"
+    curl.exe -fSL --connect-timeout 15 --retry 2 -o "%IMG%.tmp" "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.1.0/yudi-installer.img"
     if errorlevel 1 (
         del /f /q "%IMG%.tmp" 2>nul
         echo [切换镜像] 直连超时，正在通过国内加速节点重试...
-        curl.exe -fSL --connect-timeout 15 --retry 2 -o "%IMG%.tmp" "https://ghfast.top/https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-installer.img"
+        curl.exe -fSL --connect-timeout 15 --retry 2 -o "%IMG%.tmp" "https://ghfast.top/https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.1.0/yudi-installer.img"
     )
     if errorlevel 1 (
         del /f /q "%IMG%.tmp" 2>nul

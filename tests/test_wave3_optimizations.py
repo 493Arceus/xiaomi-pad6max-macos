@@ -20,6 +20,17 @@ class Wave3OptimizationsTest(unittest.TestCase):
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#ifndef __APPLE__
+static char *strnstr(const char *haystack, const char *needle, size_t len) {{
+    size_t nlen = strlen(needle);
+    if (!nlen) return (char *)haystack;
+    for (size_t i = 0; i < len && haystack[i]; ++i) {{
+        if (i + nlen <= len && memcmp(haystack + i, needle, nlen) == 0)
+            return (char *)(haystack + i);
+    }}
+    return NULL;
+}}
+#endif
 #include "{ROOT / 'package/LaunchdJobLists.h'}"
 
 int main(void) {{
