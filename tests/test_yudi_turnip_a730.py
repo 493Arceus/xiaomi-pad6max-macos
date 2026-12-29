@@ -190,7 +190,9 @@ class YudiTurnipA730Tests(unittest.TestCase):
 
             rec = (dst / "backend/record.cc").read_text(encoding="utf-8")
             self.assertIn("CP_ALWAYS_ON_COUNTER(A7XX)", rec)
-            self.assertIn("REG_A7XX_PC_CNTL", rec)
+            self.assertIn("REG_A6XX_PC_CNTL", rec)
+            self.assertIn("REG_A7XX_VPC_PC_CNTL", rec)
+            self.assertIn("REG_A6XX_PC_RESTART_INDEX", rec)
             self.assertIn("REG_A7XX_SP_SHARED_CONSTANT_GFX(0)", rec)
             self.assertNotIn("A8XX", rec)
 

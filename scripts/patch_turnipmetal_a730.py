@@ -40,7 +40,8 @@ USERSPACE_REPLS: dict[str, list[tuple[str, str]]] = {
         ),
         (
             "static_assert(shader::PC_CNTL == REG_A8XX_PC_CNTL && shader::VPC_PC_CNTL == REG_A8XX_VPC_PC_CNTL && shader::PC_RESTART_INDEX == REG_A8XX_PC_RESTART_INDEX);",
-            "static_assert(shader::PC_CNTL == REG_A7XX_PC_CNTL && shader::VPC_PC_CNTL == REG_A7XX_VPC_PC_CNTL && shader::PC_RESTART_INDEX == REG_A7XX_PC_RESTART_INDEX);",
+            "static_assert(shader::PC_CNTL == REG_A6XX_PC_CNTL && shader::VPC_PC_CNTL == REG_A7XX_VPC_PC_CNTL && shader::PC_RESTART_INDEX == REG_A6XX_PC_RESTART_INDEX);\n"
+            "static_assert(shader::SP_CS_CNTL_1 == REG_A6XX_SP_CS_CNTL_1 && shader::SP_CS_NDRANGE == REG_A7XX_SP_CS_NDRANGE_0 && shader::SP_CS_NDRANGE_7 == REG_A7XX_SP_CS_NDRANGE_7);",
         ),
         (
             "static_assert(shader::SP_SHARED_CONSTANT_GFX == REG_A8XX_SP_SHARED_CONSTANT_GFX(0));",
