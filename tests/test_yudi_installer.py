@@ -100,6 +100,13 @@ class TestYudiOnTabletInstaller(unittest.TestCase):
         for py in ("apple_aea.py", "yudi_setup.py", "yudi_assemble.py", "mkbootimg_v4.py", "yudi-net"):
             subprocess.run([sys.executable, "-m", "py_compile", str(INSTALLER / "backend" / py)], check=True)
 
+    def test_vroot_fast_handles_linux_block_device_size(self):
+        c_src = (INSTALLER / "vroot" / "vroot_fast_window.c").read_text(encoding="utf-8")
+        self.assertIn("S_ISBLK(st.st_mode)", c_src)
+        self.assertIn("BLKGETSIZE64", c_src)
+        asm = (INSTALLER / "backend" / "yudi_assemble.py").read_text(encoding="utf-8")
+        self.assertIn('"sbin/"', asm)
+
 
 if __name__ == "__main__":
     unittest.main()

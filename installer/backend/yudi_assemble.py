@@ -736,7 +736,7 @@ def run_install(report, cancel_evt) -> bool:
         cdh = extract_macho_cdhash(body)
         if cdh:
             owner_cdhashes.append(cdh)
-        if rstr.startswith("GPUBundles/") or rstr.startswith("Library/") or rstr.startswith("bootshim/") or rstr.startswith("lib/") or rstr == "bin/yudi-npu-cli" or rstr == "bin/unixnu-absentd":
+        if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "lib/", "sbin/")) or rstr in ("bin/yudi-npu-cli", "bin/unixnu-absentd"):
             if rstr not in STRIPPED_LEGACY_PLISTS:
                 addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
                 seen_names.add(rstr)
