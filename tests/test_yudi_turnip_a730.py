@@ -299,6 +299,60 @@ class YudiTurnipA730Tests(unittest.TestCase):
                 )
                 subprocess.run([str(gd_bin)], check=True, timeout=60)
 
+    def test_bringup_patch_hunk_headers_valid(self):
+        sheng_patch = REPO.parent / "upstream/UniXNU-sheng/patches/xnu-12377/zzzz-sheng-ipados27-bringup.patch"
+        if not sheng_patch.is_file():
+            self.skipTest("UniXNU-sheng checkout not present on this host")
+        import re
+        import stage_yudi_device as syd
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "zzzz-sheng-ipados27-bringup.patch"
+            shutil.copy2(sheng_patch, p)
+            syd.apply_replacements(p, syd.BRINGUP_PATCH_REPLS, "zzzz-sheng-ipados27-bringup.patch")
+            patched = p.read_text(encoding="utf-8")
+            self.assertIn('strcmp(cname, "TurnipDeviceUserClient")', patched)
+            self.assertIn('strcmp(cname, "GpuWindowClient")', patched)
+
+            # Verify every unified diff hunk header has exact old/new line counts
+            lines = patched.splitlines()
+            i = 0
+            hunks = 0
+            while i < len(lines):
+                hm = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[i])
+                if not hm:
+                    i += 1
+                    continue
+                hunks += 1
+                exp_old = int(hm.group(2) if hm.group(2) is not None else 1)
+                exp_new = int(hm.group(4) if hm.group(4) is not None else 1)
+                got_old = 0
+                got_new = 0
+                j = i + 1
+                while j < len(lines):
+                    ln = lines[j]
+                    if ln.startswith(("diff --git ", "@@ ", "--- ", "+++ ")):
+                        break
+                    if ln.startswith("+"):
+                        got_new += 1
+                    elif ln.startswith("-"):
+                        got_old += 1
+                    elif ln.startswith(" ") or ln == "":
+                        got_old += 1
+                        got_new += 1
+                    elif ln.startswith("\\ No newline"):
+                        pass
+                    else:
+                        self.fail(f"Unexpected diff line at {j + 1}: {ln!r}")
+                    j += 1
+                self.assertEqual(
+                    (got_old, got_new),
+                    (exp_old, exp_new),
+                    f"Corrupt hunk at line {i + 1}: {lines[i]} (counted -{got_old} +{got_new})",
+                )
+                i = j
+            self.assertGreater(hunks, 20)
+
 
 if __name__ == "__main__":
     unittest.main()

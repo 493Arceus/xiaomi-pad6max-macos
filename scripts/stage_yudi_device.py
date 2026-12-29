@@ -1382,6 +1382,77 @@ CONFIG_XNU_ARMCPU_NO_PLATFORM_SLEEP=y
 """
 
 
+BRINGUP_PATCH_REPLS: list[tuple[str, str]] = [
+    (
+        "@@ -173,8 +180,14 @@ stack_init(void)\n"
+        " \t\t    (void *) kernel_stack_size, PAGE_SIZE);\n"
+        " \t}\n"
+        " \n"
+        "-\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
+        "+\t/*\n"
+        "+\t * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:\n"
+        "+\t * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask\n"
+        "+\t * never comes near zero inside a stack (see unixnu_kernel_stack_shift).\n"
+        "+\t */\n"
+        "+\tstack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;\n",
+        "@@ -173,8 +180,18 @@ stack_init(void)\n"
+        " \t\t    (void *) kernel_stack_size, PAGE_SIZE);\n"
+        " \t}\n"
+        " \n"
+        "-\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
+        "+#if !__ARM_16K_PG__\n"
+        "+\t/*\n"
+        "+\t * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:\n"
+        "+\t * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask\n"
+        "+\t * never comes near zero inside a stack (see unixnu_kernel_stack_shift).\n"
+        "+\t */\n"
+        "+\tstack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;\n"
+        "+#else\n"
+        "+\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
+        "+#endif\n",
+    ),
+    (
+        "@@ -4407,6 +4411,15 @@ native_sandbox_grant(IOService * service)\n"
+        " \treturn false;\n"
+        " }\n"
+        " \n"
+        "+/* The kobject filter grant (osfmk/device/iokit_rpc.c native_kobj_map_grant): the native GPU driver's user client only. */\n"
+        "+extern \"C\" boolean_t native_adreno_connect_granted(io_object_t obj);\n"
+        "+extern \"C\" boolean_t\n"
+        "+native_adreno_connect_granted(io_object_t obj)\n"
+        "+{\n"
+        "+\tIOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);\n"
+        "+\treturn client && 0 == strcmp(client->getMetaClass()->getClassName(), \"AGXDeviceUserClient\");\n"
+        "+}\n"
+        "+\n"
+        " kern_return_t\n"
+        " is_io_service_open_extended(\n"
+        " \tio_object_t _service,\n"
+        "@@ -6925,7 +6938,8 @@ native_mobile_graphics_client_probe(void)\n",
+        "@@ -4407,6 +4411,18 @@ native_sandbox_grant(IOService * service)\n"
+        " \treturn false;\n"
+        " }\n"
+        " \n"
+        "+/* The kobject filter grant (osfmk/device/iokit_rpc.c native_kobj_map_grant): the native GPU driver's user client only. */\n"
+        "+extern \"C\" boolean_t native_adreno_connect_granted(io_object_t obj);\n"
+        "+extern \"C\" boolean_t\n"
+        "+native_adreno_connect_granted(io_object_t obj)\n"
+        "+{\n"
+        "+\tIOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);\n"
+        "+\tconst char * cname = client ? client->getMetaClass()->getClassName() : NULL;\n"
+        "+\treturn cname && (0 == strcmp(cname, \"AGXDeviceUserClient\") ||\n"
+        "+\t    0 == strcmp(cname, \"TurnipDeviceUserClient\") ||\n"
+        "+\t    0 == strcmp(cname, \"GpuWindowClient\"));\n"
+        "+}\n"
+        "+\n"
+        " kern_return_t\n"
+        " is_io_service_open_extended(\n"
+        " \tio_object_t _service,\n"
+        "@@ -6925,7 +6941,8 @@ native_mobile_graphics_client_probe(void)\n",
+    ),
+]
+
+
 def apply_replacements(path: Path, repls: list[tuple[str, str]], label: str) -> bool:
     """Apply exact 1:1 replacements idempotently; returns True if modified."""
     txt = path.read_text(encoding="utf-8")
@@ -1499,46 +1570,7 @@ def stage_device(
     # with #if !__ARM_16K_PG__ so 16K kernels keep native 16 KiB kernel_stack_size alignment.
     bringup_patch = yudi_dev / "patches" / "xnu-12377" / "zzzz-sheng-ipados27-bringup.patch"
     if bringup_patch.is_file():
-        apply_replacements(
-            bringup_patch,
-            [(
-                "@@ -173,8 +180,14 @@ stack_init(void)\n"
-                " \t\t    (void *) kernel_stack_size, PAGE_SIZE);\n"
-                " \t}\n"
-                " \n"
-                "-\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
-                "+\t/*\n"
-                "+\t * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:\n"
-                "+\t * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask\n"
-                "+\t * never comes near zero inside a stack (see unixnu_kernel_stack_shift).\n"
-                "+\t */\n"
-                "+\tstack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;\n",
-                "@@ -173,8 +180,18 @@ stack_init(void)\n"
-                " \t\t    (void *) kernel_stack_size, PAGE_SIZE);\n"
-                " \t}\n"
-                " \n"
-                "-\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
-                "+#if !__ARM_16K_PG__\n"
-                "+\t/*\n"
-                "+\t * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:\n"
-                "+\t * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask\n"
-                "+\t * never comes near zero inside a stack (see unixnu_kernel_stack_shift).\n"
-                "+\t */\n"
-                "+\tstack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;\n"
-                "+#else\n"
-                "+\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
-                "+#endif\n",
-            ), (
-                "+\tIOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);\n"
-                "+\treturn client && 0 == strcmp(client->getMetaClass()->getClassName(), \"AGXDeviceUserClient\");\n",
-                "+\tIOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);\n"
-                "+\tconst char * cname = client ? client->getMetaClass()->getClassName() : NULL;\n"
-                "+\treturn cname && (0 == strcmp(cname, \"AGXDeviceUserClient\") ||\n"
-                "+\t    0 == strcmp(cname, \"TurnipDeviceUserClient\") ||\n"
-                "+\t    0 == strcmp(cname, \"GpuWindowClient\"));\n",
-            )],
-            "zzzz-sheng-ipados27-bringup.patch",
-        )
+        apply_replacements(bringup_patch, BRINGUP_PATCH_REPLS, "zzzz-sheng-ipados27-bringup.patch")
 
     cam_sub = sheng_dir / "drivers" / "QcomCamera"
     if not (cam_sub / "include" / "QcomCamPipeline.h").is_file():
