@@ -71,10 +71,6 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-set "SLOT=a"
-for /f "tokens=2 delims=: " %%S in ('"%FB%" getvar current-slot 2^>^&1 ^| findstr /i "current-slot:"') do set "SLOT=%%S"
-"%FB%" set_active %SLOT% >nul 2>&1
-
 echo [校验通过] yudi + BL 已解锁！正在发送 yudi-installer.img 到平板内存（约 5 秒）...
 echo.
 "%FB%" boot "%IMG%"

@@ -64,10 +64,6 @@ if [ "$PROD" != "yudi" ] || [ "$UNLK" != "yes" ]; then
   exit 1
 fi
 
-SLOT="$("$FB" -s "$SERIAL" getvar current-slot 2>&1 | awk -F': ' '/current-slot:/{print $2; exit}' | tr -d '\r')"
-[ "$SLOT" = "a" ] || [ "$SLOT" = "b" ] || SLOT="a"
-"$FB" -s "$SERIAL" set_active "$SLOT" >/dev/null 2>&1 || true
-
 echo "[校验通过] 正在发送 yudi-installer.img 到平板内存（约 5 秒）..."
 "$FB" -s "$SERIAL" boot "$IMG"
 echo ""

@@ -7,6 +7,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +15,7 @@ sys.path.insert(0, str(ROOT / "installer/backend"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import boot_slot  # noqa: E402
+import yudi_assemble as ya  # noqa: E402
 import patch_yudi_adt as adt  # noqa: E402
 
 
@@ -78,6 +80,50 @@ def _build_synthetic_gpt(
 
 
 class TestBootSlotGpt(unittest.TestCase):
+    def test_detect_active_slot_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "lun4.img"
+            parts = {"a": (2, 16, 31), "b": (3, 32, 47)}
+            for a, b, expected in ((0x7F, 0x82, "a"), (0xF3, 0x77, "b"), (0, 0, None),
+                                   (0x7F, 0x77, None), (0, 0xF7, None)):
+                with self.subTest(a=a, b=b):
+                    _build_synthetic_gpt(img, boot_a_slot=a, boot_b_slot=b)
+                    before = img.read_bytes()
+                    with patch.object(boot_slot, "resolve_live_boot_partition",
+                                      side_effect=lambda slot, _: (img, 4096, parts[slot])):
+                        if expected:
+                            self.assertEqual(boot_slot.active_slot(), expected)
+                        else:
+                            with self.assertRaises(ValueError):
+                                boot_slot.active_slot()
+                    self.assertEqual(img.read_bytes(), before)
+
+    def test_slot_detection_rejects_bad_backup_and_mismatched_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            img = Path(td) / "lun4.img"
+            _build_synthetic_gpt(img, boot_a_slot=0xF3, boot_b_slot=0x77)
+            parts = {"a": (2, 16, 31), "b": (3, 32, 99)}
+            with patch.object(boot_slot, "resolve_live_boot_partition",
+                              side_effect=lambda slot, _: (img, 4096, parts[slot])):
+                with self.assertRaisesRegex(ValueError, "boot_b"):
+                    boot_slot.active_slot()
+                parts["b"] = (3, 32, 47)
+                data = bytearray(img.read_bytes())
+                data[-4096] ^= 1
+                img.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "GPT header"):
+                    boot_slot.active_slot()
+
+    def test_android_slot_hints_must_agree_with_gpt(self) -> None:
+        with patch.object(boot_slot, "active_slot", return_value="b"), patch.object(Path, "is_file", return_value=True):
+            for args in (("", ""), ("androidboot.slot_suffix=_b", ""), ("", 'androidboot.slot = "b"')):
+                with patch.object(Path, "read_text", side_effect=args):
+                    self.assertEqual(ya.current_slot(), "b")
+            for args in (("androidboot.slot_suffix=_a", ""), ("androidboot.slot=b", 'androidboot.slot_suffix = "_a"'),
+                         ("androidboot.slot_suffix=_bad", "")):
+                with patch.object(Path, "read_text", side_effect=args), self.assertRaises(RuntimeError):
+                    ya.current_slot()
+
     def test_marks_boot_a_4k_dual_gpt_and_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             img = Path(td) / "lun4.img"

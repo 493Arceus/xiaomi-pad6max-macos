@@ -36,8 +36,5 @@ if [ "$PROD" != "yudi" ] || [ "$UNLK" != "yes" ]; then
   echo "[ABORT] Safety guard rejected device: product=$PROD unlocked=$UNLK"
   exit 1
 fi
-SLOT="$("$FB" -s "$SERIAL" getvar current-slot 2>&1 | awk -F': ' '/current-slot:/{print $2; exit}' | tr -d '\r')"
-[ "$SLOT" = "a" ] || [ "$SLOT" = "b" ] || SLOT="a"
-"$FB" -s "$SERIAL" set_active "$SLOT" >/dev/null 2>&1 || true
 "$FB" -s "$SERIAL" boot "$IMG"
 echo "Booted yudi-installer.img into RAM. Continue on the tablet's 2880x1800 touchscreen!"
