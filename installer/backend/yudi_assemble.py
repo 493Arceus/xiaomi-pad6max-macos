@@ -1162,6 +1162,7 @@ def run_install(report, cancel_evt) -> bool:
     # and simultaneously extract the tablet's own Apple usr/sbin/bluetoothd for pure-Python Type0 patching!
     import yudi_bt_patcher
     import yudi_data_seed
+    u_dir = pre["userland_dir"]
     ud = PART_DIR / "userdata"
     ud_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(ud)], text=True).strip())
     apple_bt_orig = WORK / "apple-bluetoothd-orig"
@@ -1182,7 +1183,6 @@ def run_install(report, cancel_evt) -> bool:
 
     # Build clean NGPUADD2 addon from open-source 16K userland + HiDPI override + tablet's own BT firmware
     # + on-tablet Type0-patched & 16K-signed Apple bluetoothd (zero Apple binaries shipped in installer!).
-    u_dir = pre["userland_dir"]
     addon_entries, owner_cdhashes = collect_userland_addon_entries(u_dir, include_modem_bt=True)
     if apple_bt_orig.is_file():
         bt_signed, bt_cdhash = yudi_bt_patcher.patch_and_sign_bluetoothd(apple_bt_orig, WORK / "bt-patch", page_size=16384)

@@ -321,6 +321,10 @@ class TestInstallerV110Regression(unittest.TestCase):
         kcfg = (REPO / "installer/kernel/yudi_installer.config").read_text(encoding="utf-8")
         self.assertIn("CONFIG_NVMEM_SPMI_SDAM=y", kcfg)
         self.assertIn("CONFIG_NVMEM_REBOOT_MODE=y", kcfg)
+        # Guard against UnboundLocalError regression in run_install()
+        asm_src = (REPO / "installer/backend/yudi_assemble.py").read_text(encoding="utf-8")
+        ri = asm_src.split("def run_install(", 1)[1]
+        self.assertLess(ri.index('u_dir = pre["userland_dir"]'), ri.index("build_data_seed_from_os_window("))
 
     def test_pure_python_16k_macho_codesign_passes_apple_codesign_verify(self) -> None:
         if sys.platform != "darwin" or not Path("/bin/ls").is_file():
