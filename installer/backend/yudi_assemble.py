@@ -1302,6 +1302,8 @@ def run_update(report, cancel_evt) -> bool:
         cmd += ["--data-ramdisk", str(existing["scratch-data.img"])]
     subprocess.run(cmd, check=True)
     report("boot", 96)
+    if cancel_evt and cancel_evt.is_set():
+        raise RuntimeError("用户取消了更新")
     write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)
     report("boot", 98)
     marked_ok, mark_msg = boot_slot.mark_boot_slot(slot, backup_dir=WORK / "gpt-backup")
@@ -1650,6 +1652,8 @@ def run_install(report, cancel_evt) -> bool:
         "--kernel-args", f"{V110_KERNEL_ARGS} aks-data-identity=2",
     ], check=True)
     report("boot", 96)
+    if cancel_evt and cancel_evt.is_set():
+        raise RuntimeError("用户取消了安装")
     write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)
     report("boot", 98)
     marked_ok, mark_msg = boot_slot.mark_boot_slot(slot, backup_dir=WORK / "gpt-backup")

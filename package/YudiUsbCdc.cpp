@@ -2076,8 +2076,20 @@ extern "C" void yudi_usb_cdc_run(void) {
         }
         const bool panelOff = (&native_legacy_panel_off &&
                                __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
-        const bool usbOffline = (&native_charger_stats &&
-                                 __atomic_load_n(&native_charger_stats[0], __ATOMIC_ACQUIRE) == 0);
+        const uint32_t dstsLink = (gCore.r(kDsts) >> 18) & 0xfu;
+        const bool usbLinkUp = (dstsLink == 0u || dstsLink == 14u || dstsLink == 15u);
+        const bool battSampled = (&native_battery_stats &&
+                                  __atomic_load_n(&native_battery_stats[6], __ATOMIC_ACQUIRE) > 0);
+        const int32_t chgOnline = &native_charger_stats
+            ? __atomic_load_n(&native_charger_stats[0], __ATOMIC_ACQUIRE) : -1;
+        const int32_t chgVbusMv = &native_charger_stats
+            ? __atomic_load_n(&native_charger_stats[6], __ATOMIC_ACQUIRE) : -1;
+        /* Only treat USB as unplugged when the DWC3 link is NOT active (U0/Resume/Reset),
+         * no burst traffic just occurred, AND YudiBattery has actually sampled both
+         * usb_online==0 and VBUS < 3000 mV (at 100% full charge on a 500 mA USB host,
+         * battmngr can report usb_online==0 while VBUS is ~5000 mV and USB data is live). */
+        const bool usbOffline = (!usbLinkUp && burst == 0u && battSampled &&
+                                 chgOnline == 0 && chgVbusMv >= 0 && chgVbusMv < 3000);
         if (usbOffline && (gConfigured || gDtr[0] || gDtr[1])) {
             disconnectAll();
         }
@@ -2085,7 +2097,7 @@ extern "C" void yudi_usb_cdc_run(void) {
         yudi_cdc_stats[0] = gConfigured ? 1u : 0u;
         yudi_cdc_stats[1] = gStatEvents;
         yudi_cdc_stats[2] = (gDtr[0] ? 1u : 0u) | (gDtr[1] ? 2u : 0u);
-        yudi_cdc_stats[3] = (gCore.r(kDsts) >> 18) & 0xfu;
+        yudi_cdc_stats[3] = dstsLink;
         if (usbOffline) {
             idleSpins = 200u;
             IOSleep(panelOff ? 250u : 150u);
