@@ -216,11 +216,11 @@ errno_t fpCtlDisconnect(kern_ctl_ref, uint32_t, void *) { return 0; }
 errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *, int opt, void *data, size_t *len) {
     if (opt != YUDI_FP_CTL_GET_STATUS) return ENOPROTOOPT;
     if (!len) return EINVAL;
-    if (!data) return EINVAL;
-    if (*len < sizeof(YudiFpCtlStatus)) {
+    if (!data) {
         *len = sizeof(YudiFpCtlStatus);
-        return EMSGSIZE;
+        return 0;
     }
+    if (*len < sizeof(YudiFpCtlStatus)) return EMSGSIZE;
     YudiFpCtlStatus st{};
     IOLock *lock = __atomic_load_n(&gFp.cmdLock, __ATOMIC_ACQUIRE);
     if (lock != nullptr) {
@@ -360,7 +360,7 @@ void fpThread(void *, wait_result_t) {
     }
     wr32(gFp.rst.va, 4, 0);
     wr32(gFp.rst.va, 0, 1u << 9);
-    wr32(gFp.irq.va, 0, 0);
+    wr32(gFp.irq.va, 0, 1u);
     if (lock) IOLockLock(lock);
     gFp.state.stage = YudiFpStagePinsReady;
     if (lock) IOLockUnlock(lock);
@@ -408,7 +408,7 @@ void fpThread(void *, wait_result_t) {
             edges = gFp.state.irq_edges;
         }
         if (lock) IOLockUnlock(lock);
-        if (edge) IOLog("[yudi-fp] irq edge=%u\n", edges);
+        if (edge && (edges <= 8u || (edges & 63u) == 0u)) IOLog("[yudi-fp] irq edge=%u\n", edges);
         const bool panelOff = (&native_legacy_panel_off &&
                                __atomic_load_n(&native_legacy_panel_off, __ATOMIC_RELAXED) != 0u);
         IOSleep(panelOff ? yudi_standby_pick_u32(yudi_standby_optimized(),

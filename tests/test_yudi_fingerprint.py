@@ -109,7 +109,7 @@ class TestYudiFingerprint(unittest.TestCase):
         getopt_start = probe.index("errno_t fpCtlGetOpt(")
         setopt_start = probe.index("errno_t fpCtlSetOpt(")
         getopt_body = probe[getopt_start:setopt_start]
-        self.assertIn("EMSGSIZE", getopt_body)
+        self.assertIn("if (*len < sizeof(YudiFpCtlStatus)) return EMSGSIZE;", getopt_body)
         self.assertIn("gFp.cmdLock", getopt_body)
         self.assertIn("IOLockLock(lock)", getopt_body)
         self.assertIn("hwIrqRead(&gFp, &lvl)", getopt_body)
@@ -121,6 +121,22 @@ class TestYudiFingerprint(unittest.TestCase):
         # sysctl kern.yudi_fingerprint in BOOT_DIAG_EXPORT_C
         self.assertIn("extern int yudi_fp_status_text(char *out, size_t cap) __attribute__((weak_import));", stage)
         self.assertIn("SYSCTL_PROC(_kern, OID_AUTO, yudi_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED", stage)
+
+    def test_f6_ctl_getopt_xnu_panic_guard_and_irq_pulldown(self) -> None:
+        probe = (REPO / "package" / "YudiFingerprintProbe.cpp").read_text(encoding="utf-8")
+        getopt_start = probe.index("errno_t fpCtlGetOpt(")
+        setopt_start = probe.index("errno_t fpCtlSetOpt(")
+        getopt_body = probe[getopt_start:setopt_start]
+        # NULL-buffer size query returns 0 with *len = sizeof(YudiFpCtlStatus)
+        self.assertIn("if (!data) {\n        *len = sizeof(YudiFpCtlStatus);\n        return 0;\n    }", getopt_body)
+        # Short non-NULL buffer returns EMSGSIZE WITHOUT growing *len (prevents XNU _ctl_ctloutput panic)
+        self.assertIn("if (*len < sizeof(YudiFpCtlStatus)) return EMSGSIZE;", getopt_body)
+        self.assertNotIn("*len = sizeof(YudiFpCtlStatus);\n        return EMSGSIZE;", getopt_body)
+        # GPIO 40 uses TLMM weak pull-down (GPIO_PULL=1) rather than floating input (0)
+        self.assertIn("wr32(gFp.irq.va, 0, 1u);", probe)
+        self.assertNotIn("wr32(gFp.irq.va, 0, 0);", probe)
+        # IRQ IOLog is rate-limited
+        self.assertIn("if (edge && (edges <= 8u || (edges & 63u) == 0u)) IOLog(", probe)
 
     def test_f4_standby_poller_coalescing(self) -> None:
         probe = (REPO / "package" / "YudiFingerprintProbe.cpp").read_text(encoding="utf-8")
