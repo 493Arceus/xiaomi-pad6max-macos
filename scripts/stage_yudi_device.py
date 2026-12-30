@@ -1015,6 +1015,23 @@ static int yudi_video_sysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, yudi_video, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             yudi_video_sysctl, "A", "Yudi Venus and VideoToolbox status and H.264 decoder output counts");
 
+extern int yudi_fp_status_text(char *out, size_t cap) __attribute__((weak_import));
+
+static int yudi_fingerprint_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[256];
+  int n;
+  if (&yudi_fp_status_text) {
+    n = yudi_fp_status_text(buf, sizeof(buf));
+  } else {
+    n = snprintf(buf, sizeof(buf), "sensor=goodix stage=0 powered=0 ta_ready=0 spi=tz-blocked");
+  }
+  if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+  return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_fingerprint_sysctl, "A", "Yudi Goodix fingerprint REE probe status (fail-closed)");
+
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
@@ -1776,8 +1793,18 @@ def stage_device(
         "ShengChargeAuth.h",
         "ShengChargeAuth.c",
         "ShengChargeThermal.h",
+        "YudiFingerprint.h",
+        "YudiFingerprintProbe.cpp",
     ):
         shutil.copy2(pkg_src / extra, yudi_dev / "package" / extra)
+    # Drop sheng FPC1020 probe sources so the yudi Goodix path cannot pick them up.
+    for stale in ("FingerprintProbe.cpp", "ShengFingerprint.h"):
+        stale_path = yudi_dev / "package" / stale
+        if stale_path.is_file():
+            stale_path.unlink()
+    ntid_src = yudi_lab / "drivers" / "NativeTouchID"
+    if ntid_src.is_dir():
+        shutil.copytree(ntid_src, yudi_dev / "drivers" / "NativeTouchID", dirs_exist_ok=True)
 
     shutil.copytree(yudi_lab / "drivers" / "YudiAth11k", yudi_dev / "drivers" / "YudiAth11k", dirs_exist_ok=True)
 
