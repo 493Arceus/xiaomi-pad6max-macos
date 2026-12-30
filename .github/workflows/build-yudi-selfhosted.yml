@@ -474,12 +474,29 @@ jobs:
           git -C UniXNU/drivers/Adreno740 checkout --force "$ADRENO_SHA"
           echo "Pinned GopFramebuffer @ $(git -C UniXNU/drivers/GopFramebuffer rev-parse --short HEAD)"
           echo "Pinned Adreno740      @ $(git -C UniXNU/drivers/Adreno740 rev-parse --short HEAD)"
-          # Refresh driver archives inside persistent out/ when driver SHAs change (preserves build/xnu cache!)
+          # Refresh driver archives inside persistent out/ when driver SHAs or yudi patch sources change (preserves build/xnu cache!)
           STAMP_FILE="UniXNU/out/.yudi_drv_stamp"
-          NEW_STAMP="${GOP_SHA}_${ADRENO_SHA}_stage149_sp_nc_v110_rc8_bt_aks_stack"
+          DRV_PATCH_HASH=$(python3 - <<'PYDRVSTAMP'
+          import hashlib
+          from pathlib import Path
+          h = hashlib.sha256()
+          for p in sorted(Path("yudi-port-lab/scripts/yudi_patches").glob("*.py")):
+              h.update(p.as_posix().encode())
+              h.update(p.read_bytes())
+          for p in (
+              Path("yudi-port-lab/scripts/build-yudi-legacy-display-27.py"),
+              Path("yudi-port-lab/scripts/stage_yudi_device.py"),
+          ):
+              if p.is_file():
+                  h.update(p.as_posix().encode())
+                  h.update(p.read_bytes())
+          print(h.hexdigest()[:24])
+          PYDRVSTAMP
+          )
+          NEW_STAMP="${GOP_SHA}_${ADRENO_SHA}_stage149_sp_nc_v110_rc8_bt_aks_stack_${DRV_PATCH_HASH}"
           if [ ! -f "$STAMP_FILE" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" != "$NEW_STAMP" ]; then
-            echo "Driver SHA changed -> refreshing cached ShengUfs/Adreno740/GopFramebuffer objects (preserving build/xnu)..."
-            find UniXNU/out/yudi -maxdepth 5 -type d \( -name "adreno740" -o -name "sheng-ufs" -o -name "native-legacy-display" \) -exec rm -rf {} + 2>/dev/null || true
+            echo "Driver SHA/patch hash changed -> refreshing cached driver archives (preserving build/xnu)..."
+            find UniXNU/out/yudi -maxdepth 5 -type d \( -name "adreno740" -o -name "sheng-ufs" -o -name "native-legacy-display" -o -name "sheng-source-storage" \) -exec rm -rf {} + 2>/dev/null || true
             find UniXNU/out/yudi -maxdepth 6 -path "*/tree/drivers/GopFramebuffer" -type d -exec rm -rf {} + 2>/dev/null || true
             mkdir -p UniXNU/out
             printf '%s\n' "$NEW_STAMP" > "$STAMP_FILE"
@@ -768,6 +785,10 @@ jobs:
           )
           assert b"App+Store" in kb and b"AMPDevicesAgent" in kb, "Missing full vmm-hide list in unprelinked kernel"
           assert b"[YUDI-TURNIP] starting GPU hang recovery" in kb, "Missing TurnipMetal GPU hang recovery in kernel"
+          assert b"yudi_video" in kb, "Missing kern.yudi_video sysctl in unprelinked kernel"
+          assert b"h264_ok=%u h264_err=%u h264_sessions=%u h264_active=%u" in kb, (
+              "Missing yudi_video H.264 diagnostic format string in unprelinked kernel"
+          )
           PYDATA
 
           # Build updated 4K ShengAudio.driver with responsive perceptual volume curve (fixes barely-audible bars 1-5)
