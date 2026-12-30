@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Pure-kernel Virtual UVC 1.1 Camera Host Controller for sheng (SM8550).
+// Pure-kernel Virtual UVC 1.1 Camera Host Controller for yudi (SM8475).
 //
 // Subclasses stock AppleUSBHostController & AppleUSBHostPort (macOS 27.3 IOUSBHostFamily)
-// to present SM8550 S5KJN1 (Rear) and OV32D40 (Front) cameras as standard USB 2.0 High-Speed
+// to present yudi S5KJN1 (Rear) and IMX596 (Front) cameras as standard USB 2.0 High-Speed
 // UVC 1.1 Bulk-IN cameras (1280x720 YUY2 @ 30fps). Matched automatically by macOS's built-in
 // pre-signed UVCAssistant.systemextension with zero userspace components or signing required.
+// Frames are delivered only after a successful hardware grab; a failed grab completes
+// the Bulk-IN request with an error instead of a synthetic image.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
@@ -22,6 +24,7 @@
 #include "OriginalUsbUvcABI.h"
 #include "ShengUvcProto.h"
 #include "QcomCameraDarwin.h"
+#include "YudiCamTopology.h"
 
 extern kmod_info_t g_kernel_kmod_info;
 
@@ -41,7 +44,9 @@ constexpr uint32_t kUsbSpeedHigh = 2u; // High-Speed (480 Mbps)
 constexpr uint64_t kRetryBackoffNs = 5000000000ULL; // 5 s retry throttle on HW start failure
 constexpr uint32_t kMaxStartRetries = 3u;           // cap failed HW starts per continuous stream session
 constexpr uint32_t kIdleCloseMs = 500u;             // 500 ms idle Bulk-IN closes sensor HW
+constexpr uint32_t kFirstFrameWaitMs = 400u;        // warmup wait for first hardware frame
 constexpr uint32_t kFrameWaitMs = 100u;
+constexpr uint64_t kFastFailThreshNs = 15000000ULL; // 15 ms threshold for non-blocking grab failure backoff
 constexpr uint32_t kWakePollMs  = 500u;
 
 struct CreatePipeArgs {
@@ -83,6 +88,7 @@ struct UvcStats {
     uint32_t uvcCommitReqs = 0;
     uint32_t bulkReqs = 0;
     uint32_t bulkFramesSent = 0;
+    uint32_t bulkUnderruns = 0;
     uint32_t bulkAborts = 0;
     uint32_t streamOpens = 0;
     uint32_t streamCloses = 0;
@@ -101,19 +107,15 @@ static bool camIsProbed(uint32_t camIdx)
 {
     QcomCameraInfo info{};
     qcom_camera_get_info(&info);
-    if (camIdx == kCamRear)  return info.rear_probed != 0u;
-    if (camIdx == kCamFront) return info.front_probed != 0u;
-    return false;
-}
-
-static void fillNeutralBlackYuy2(uint8_t *dst, size_t bytes)
-{
-    for (size_t i = 0; i + 3u < bytes; i += 4u) {
-        dst[i + 0u] = 0x10u; // Y0 = BT.601 black
-        dst[i + 1u] = 0x80u; // U
-        dst[i + 2u] = 0x10u; // Y1 = BT.601 black
-        dst[i + 3u] = 0x80u; // V
+    if (camIdx == kCamRear) {
+        return info.rear_probed != 0u &&
+               yudi_cam_sensor_id_ok(info.rear_chip_id, YUDI_CAM_REAR_CHIP_ID) == 0;
     }
+    if (camIdx == kCamFront) {
+        return info.front_probed != 0u &&
+               yudi_cam_sensor_id_ok(info.front_chip_id, YUDI_CAM_FRONT_CHIP_ID) == 0;
+    }
+    return false;
 }
 
 } // namespace
@@ -720,6 +722,7 @@ public:
         uint64_t lastRetryNs = 0;
         uint32_t frameOff = kFrameBytes;
         uint32_t lastSeq = 0;
+        uint32_t grabFailCount = 0;
         uint8_t  fid = 0;
         uint32_t framePts = 0;
 
@@ -746,6 +749,7 @@ public:
                             openCam = qr.camIdx;
                             failedCam = UINT32_MAX;
                             failCount = 0;
+                            grabFailCount = 0;
                             gUvcStats.streamOpens++;
                         } else {
                             openCam = UINT32_MAX;
@@ -764,15 +768,31 @@ public:
                         completeReqBatchOnWorkLoop(doneReqs, nDone);
                         nDone = 0;
                     }
-                    bool gotReal = false;
+                    const uint64_t grabStartNs = nowNanoseconds();
+                    int grabRc = -1;
                     if (openCam < kCamCount) {
-                        gotReal = (qcom_camera_grab_yuy2(openCam, yuy2Buf, kFrameWidth, kFrameHeight,
-                                                         &lastSeq, kFrameWaitMs) >= 0);
+                        const uint32_t waitMs = (lastSeq == 0u) ? kFirstFrameWaitMs : kFrameWaitMs;
+                        grabRc = qcom_camera_grab_yuy2(openCam, yuy2Buf, kFrameWidth, kFrameHeight,
+                                                       &lastSeq, waitMs);
                     }
-                    if (!gotReal) {
-                        fillNeutralBlackYuy2(yuy2Buf, kFrameBytes);
-                        IOSleep(33u); // pace fallback at ~30 fps
+                    const uint64_t grabElapsedNs = nowNanoseconds() - grabStartNs;
+                    if (grabRc < 0) {
+                        gUvcStats.bulkUnderruns++;
+                        const uint32_t failIdx = grabFailCount++;
+                        if (failIdx == 0u || (failIdx & 63u) == 0u) {
+                            IOLog("[YUDI-CAM] grab failed req_cam=%u open_cam=%u rc=%d fails=%u; refusing synthetic frame\n",
+                                  qr.camIdx, openCam, grabRc, failIdx + 1u);
+                        }
+                        if (openCam >= kCamCount || grabElapsedNs < kFastFailThreshNs) {
+                            IOSleep(33u);
+                        }
+                        uvc_req_set_status(qr.req, kIOReturnUnderrun);
+                        uvc_req_set_bytes_transferred(qr.req, 0);
+                        uvc_req_set_timestamp(qr.req, mach_absolute_time());
+                        doneReqs[nDone++] = qr.req;
+                        continue;
                     }
+                    grabFailCount = 0;
                     frameOff = 0;
                     fid ^= 1u;
                     framePts = static_cast<uint32_t>((nowNanoseconds() / 1000ULL) * 48ULL);
@@ -968,14 +988,14 @@ extern "C" size_t sheng_uvc_report(char *dst, size_t cap)
     const unsigned long p0Pwr = (gUvcController && gUvcController->ports[0]) ? gUvcController->ports[0]->getPowerState() : 99ul;
     const int n = snprintf(dst, cap,
         "uvc: stage=%u pwr=%lu/%lu prc=0x%x/0x%x rrc=0x%x/0x%x drc=0x%x/0x%x ports=%u devs=%u pipes=%u "
-        "ctrl=%u/%u probe=%u commit=%u bulk=%u frames=%u aborts=%u open=%u close=%u\n",
+        "ctrl=%u/%u probe=%u commit=%u bulk=%u frames=%u underruns=%u aborts=%u open=%u close=%u\n",
         gUvcStats.stage, hcPwr, p0Pwr,
         static_cast<unsigned>(gUvcStats.hcPwrRc), static_cast<unsigned>(gUvcStats.p0PwrRc),
         static_cast<unsigned>(gUvcStats.p0ResetRc), static_cast<unsigned>(gUvcStats.p1ResetRc),
         static_cast<unsigned>(gUvcStats.d0PwrRc), static_cast<unsigned>(gUvcStats.d1PwrRc),
         gUvcStats.portsCreated, gUvcStats.devicesCreated, gUvcStats.pipesCreated,
         gUvcStats.ctrlReqs, gUvcStats.ctrlDone, gUvcStats.uvcProbeReqs, gUvcStats.uvcCommitReqs,
-        gUvcStats.bulkReqs, gUvcStats.bulkFramesSent, gUvcStats.bulkAborts,
+        gUvcStats.bulkReqs, gUvcStats.bulkFramesSent, gUvcStats.bulkUnderruns, gUvcStats.bulkAborts,
         gUvcStats.streamOpens, gUvcStats.streamCloses);
     return n > 0 ? (static_cast<size_t>(n) < cap ? static_cast<size_t>(n) : cap - 1u) : 0u;
 }

@@ -1032,6 +1032,23 @@ static int yudi_fingerprint_sysctl SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_kern, OID_AUTO, yudi_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             yudi_fingerprint_sysctl, "A", "Yudi Goodix fingerprint REE probe status (fail-closed)");
 
+extern int yudi_camera_status_text(char *out, size_t cap) __attribute__((weak_import));
+
+static int yudi_camera_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[512];
+  int n;
+  if (&yudi_camera_status_text) {
+    n = yudi_camera_status_text(buf, sizeof(buf));
+  } else {
+    n = snprintf(buf, sizeof(buf), "enabled=0 stage=0 front=0 rear=0");
+  }
+  if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+  return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_camera, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_camera_sysctl, "A", "Yudi Titan 680 camera probe and Virtual UVC status (fail-closed)");
+
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
