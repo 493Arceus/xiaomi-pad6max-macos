@@ -180,6 +180,11 @@ def main() -> int:
         help="Ensure /defaults has insecure_hpr=1, fp-identity-scrambler-version=2, and no-effaceable-storage=1",
     )
     ap.add_argument(
+        "--identity-nvram",
+        action="store_true",
+        help="Publish MLB/ROM in a CRC-checked NVV3 /chosen/nvram-proxy-data bank for akd/identityservicesd",
+    )
+    ap.add_argument(
         "--no-effaceable-storage",
         action="store_true",
         help="Set /defaults/no-effaceable-storage=1 so apfs.kext wraps container keybags without SEP (fixes Error 92 / SecureToken)",
@@ -256,6 +261,44 @@ def main() -> int:
         defaults.set_property("fp-identity-scrambler-version", struct.pack("<I", 2))
         defaults.set_property("no-effaceable-storage", struct.pack("<I", 1))
         print("Set /defaults/insecure_hpr=1, fp-identity-scrambler-version=2, no-effaceable-storage=1")
+
+    if args.identity_nvram:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import yudi_identity
+        mlb_prop = None
+        for name, _flags, val in root.properties:
+            if name == "mlb-serial-number":
+                mlb_prop = val.split(b"\x00", 1)[0].decode("ascii", errors="strict")
+        chosen = root.find("/chosen")
+        mac = None
+        chip_id = None
+        if chosen is not None:
+            for name, _flags, val in chosen.properties:
+                if name == "mac-address-wifi0" and len(val) >= 6:
+                    mac = val[:6]
+                elif name == "unique-chip-id" and len(val) >= 8:
+                    chip_id = val[:8]
+        if mac is None:
+            if chip_id is None:
+                raise SystemExit("ERROR: --identity-nvram requires /chosen/mac-address-wifi0 or 8-byte /chosen/unique-chip-id")
+            mac = yudi_identity.wifi_mac_from_chip_id(chip_id)
+            chosen.set_property("mac-address-wifi0", mac)
+        if not mlb_prop or len(mlb_prop) != 17:
+            raise SystemExit("ERROR: --identity-nvram requires 17-char /mlb-serial-number")
+        bank = yudi_identity.nvv3_build(mlb_prop, mac)
+        chosen.set_property("nvram-proxy-data", bank)
+        chosen.set_property("nvram-bank-size", struct.pack("<I", len(bank)))
+        chosen.set_property("nvram-bank-count", struct.pack("<I", 1))
+        chosen.set_property("nvram-current-bank", struct.pack("<I", 0))
+        chosen.set_property("nvram-raw", struct.pack("<I", 0))
+        opts = root.find("/options")
+        if opts is None:
+            opts = AdtNode(properties=[("name", 0, b"options\x00")])
+            root.children.append(opts)
+        opts.set_property("ROM", mac)
+        opts.set_property("MLB", mlb_prop.encode("ascii"))
+        print("Set /chosen 5-property NVV3 nvram-proxy-data and /options/{ROM,MLB}")
 
     if args.no_effaceable_storage:
         defaults = root.find("/defaults")

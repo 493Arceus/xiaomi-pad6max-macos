@@ -68,7 +68,25 @@ void pong_ath11k_mhi_failed(struct mhi_controller *controller, int reason)
         lx_log(3, "WMI before firmware stop: #%u command=0x%x", i + 1, last_wmi[i % ARRAY_SIZE(last_wmi)]);
 }
 void nw_wifi_rx_flush(void);
-static void receive(struct ieee80211_hw *hw, struct sk_buff *skb) { (void)hw; nw_sta_rx(skb); }
+int yudi_awdl_rx_frame(const uint8_t *dot11, size_t len, int8_t rssi, uint32_t freq_mhz);
+void yudi_awdl_step(void);
+int yudi_awdl_tx_pending(void);
+static void receive(struct ieee80211_hw *hw, struct sk_buff *skb) {
+    (void)hw;
+    if (skb && skb->data && skb->len >= 24) {
+        struct ieee80211_rx_status *rs = IEEE80211_SKB_RXCB(skb);
+        uint32_t freq = (rs && rs->freq) ? (uint32_t)rs->freq : 0u;
+        int8_t rssi = rs ? (int8_t)rs->signal : 0;
+        /* Ownership invariant: nw_mac80211.c:rx_work() unconditionally calls
+         * kfree_skb(skb) immediately after g_hooks.rx(g_hw, skb) returns.
+         * Never call kfree_skb/dev_kfree_skb here or returning early causes a
+         * double-free panic. */
+        if (!(rs && (rs->flag & RX_FLAG_8023)) &&
+            yudi_awdl_rx_frame(skb->data, skb->len, rssi, freq))
+            return;
+    }
+    nw_sta_rx(skb);
+}
 static void scanned(struct ieee80211_hw *hw, bool aborted) { (void)hw; nw_sta_scan_done(aborted); }
 static const struct nw_wifi_hooks hooks = {
     .registered = registered, .rx = receive, .scan_done = scanned,
@@ -133,8 +151,9 @@ int nw_wifi_step(void)
         }
     }
     if (firmware_error) return firmware_error;
+    yudi_awdl_step();
     nw_sta_run();
-    return frames != nw_wifi_stats.frames || nw_sta_tx_pending();
+    return frames != nw_wifi_stats.frames || nw_sta_tx_pending() || yudi_awdl_tx_pending();
 }
 void nw_wifi_stop(void)
 {

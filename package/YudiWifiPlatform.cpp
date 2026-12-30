@@ -66,6 +66,8 @@ int nw_wifi_firmware_error(void);
 void nw_wifi_set_ps(int enable) __attribute__((weak_import));
 void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 void sheng_wifi_net_start(const uint8_t mac[6]);
+void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_import));
+void sheng_wifi_awdl_panel_power(int on) __attribute__((weak_import));
 #endif
 }
 
@@ -1131,6 +1133,7 @@ void wifiWorker(void *arg, wait_result_t) {
     uint64_t lastTrafficMs = 0;
     uint64_t panelOffSinceMs = 0;
     int psApplied = 0;
+    int awdlPanelApplied = -1;
     for (;;) {
         const unsigned framesBefore = nw_wifi_stats.frames;
         pollWorker();
@@ -1195,6 +1198,7 @@ void wifiWorker(void *arg, wait_result_t) {
                     IOLog("[YUDI-WIFI] en0 mac %02x:%02x:%02x:%02x:%02x:%02x\n",
                           st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5]);
                     sheng_wifi_net_start(st.mac);
+                    if (sheng_wifi_awdl_start) sheng_wifi_awdl_start(st.mac);
                     native_yudi_wifi_stats[7] = 1;
                     native_yudi_wifi_stats[0] = 70;
                     nw_wifi_scan(nullptr, 0);
@@ -1211,6 +1215,13 @@ void wifiWorker(void *arg, wait_result_t) {
         {
             const bool panelOffPs = (&native_legacy_panel_off &&
                                      __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);
+            if (netUp && &sheng_wifi_awdl_panel_power) {
+                const int wantAwdlPanel = panelOffPs ? 0 : 1;
+                if (wantAwdlPanel != awdlPanelApplied) {
+                    sheng_wifi_awdl_panel_power(wantAwdlPanel);
+                    awdlPanelApplied = wantAwdlPanel;
+                }
+            }
             if (st.state == NW_STA_UP) {
                 const uint64_t tNow = nowMs();
                 int wantPs = (wifiPs != 0u) ? 1 : 0;
