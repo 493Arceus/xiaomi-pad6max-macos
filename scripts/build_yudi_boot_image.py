@@ -131,6 +131,15 @@ def main() -> int:
             "(patch 28 e2 1b d5 -> 1f 20 03 d5 before packing)"
         )
 
+    # Guard against DarwinBoot EFI_COMPROMISED_DATA / EFI_UNSUPPORTED when the ADT declares
+    # /chosen/memory-map/PackedRAMDisk or RAMDisk but --data-ramdisk was omitted.
+    adt_bytes = args.adt.read_bytes()
+    if args.data_ramdisk is None and (b"PackedRAMDisk\x00" in adt_bytes or b"RAMDisk\x00" in adt_bytes):
+        raise SystemExit(
+            f"ABORT: {args.adt} declares PackedRAMDisk/RAMDisk in /chosen/memory-map, "
+            "so --data-ramdisk (scratch-data.img) is required or DarwinBoot will refuse boot!"
+        )
+
     args.out_dir.mkdir(parents=True, exist_ok=True)
     payload_img = args.out_dir / "payload.img"
     boot_img = args.out_dir / "boot-yudi-macos-26C5035r.img"

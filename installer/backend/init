@@ -14,7 +14,7 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 mount -t pstore pstore /sys/fs/pstore 2>/dev/null || :
-mkdir -p /run /tmp /dev/shm /dev/pts /dev/disk/by-partlabel /sys/kernel/config /mnt/modem /mnt/vendor
+mkdir -p /run /tmp /dev/shm /dev/pts /dev/disk/by-partlabel /sys/kernel/config /mnt/modem /mnt/bluetooth /mnt/vendor
 mount -t tmpfs -o size=8G tmpfs /run
 mount -t tmpfs -o size=8G tmpfs /tmp
 mount -t tmpfs tmpfs /dev/shm
@@ -48,17 +48,57 @@ for entry in /sys/class/block/*/uevent; do
 done
 echo "Partitions found (waited ${i}x0.5s): $(ls /dev/disk/by-partlabel/ | tr '\n' ' ' | head -c 400)"
 
-# 2. Mount tablet's own modem partition read-only to access legal device WCN6855/BT firmware
-if [ -b /dev/disk/by-partlabel/modem_a ]; then
-    MODEM_DEV=/dev/disk/by-partlabel/modem_a
-elif [ -b /dev/disk/by-partlabel/modem ]; then
-    MODEM_DEV=/dev/disk/by-partlabel/modem
+# 2. Mount tablet's own modem & bluetooth partitions read-only (prefer active A/B slot first!)
+ACTIVE_SLOT=$(sed -n 's/.*androidboot\.slot_suffix=_\([ab]\).*/\1/p' /run/yudi/cmdline | head -n 1)
+if [ "$ACTIVE_SLOT" = "b" ]; then
+    PEER_SLOT="a"
 else
-    MODEM_DEV=""
+    ACTIVE_SLOT="a"
+    PEER_SLOT="b"
 fi
+MODEM_DEV=""
+for _cand in "/dev/disk/by-partlabel/modem_${ACTIVE_SLOT}" "/dev/disk/by-partlabel/modem_${PEER_SLOT}" /dev/disk/by-partlabel/modem; do
+    if [ -b "$_cand" ]; then
+        MODEM_DEV="$_cand"
+        break
+    fi
+done
 if [ -n "$MODEM_DEV" ]; then
     mount -t vfat -o ro "$MODEM_DEV" /mnt/modem 2>/dev/null || mount -o ro "$MODEM_DEV" /mnt/modem 2>/dev/null || true
-    echo "Mounted modem ($MODEM_DEV): $(ls /mnt/modem/image 2>/dev/null | head -n 10 | tr '\n' ' ')"
+    echo "Mounted modem ($MODEM_DEV, slot=$ACTIVE_SLOT): $(ls /mnt/modem/image 2>/dev/null | head -n 10 | tr '\n' ' ')"
+fi
+BT_DEV=""
+for _cand in "/dev/disk/by-partlabel/bluetooth_${ACTIVE_SLOT}" "/dev/disk/by-partlabel/bluetooth_${PEER_SLOT}" /dev/disk/by-partlabel/bluetooth; do
+    if [ -b "$_cand" ]; then
+        BT_DEV="$_cand"
+        break
+    fi
+done
+if [ -n "$BT_DEV" ]; then
+    mount -t vfat -o ro "$BT_DEV" /mnt/bluetooth 2>/dev/null || mount -o ro "$BT_DEV" /mnt/bluetooth 2>/dev/null || true
+    echo "Mounted bluetooth ($BT_DEV, slot=$ACTIVE_SLOT): $(ls /mnt/bluetooth/image 2>/dev/null | head -n 10 | tr '\n' ' ')"
+fi
+
+# 2b. Stage Xiaomi Pad 6 Max 14 (m80)'s own matched QCA6490/WCN6855 firmware & 5 GHz RF BDF (bd_m80.elf)
+#     Verified on hardware: lifts 5 GHz RSSI by +40 dB (-83 dBm -> -43 dBm, full 4/4 bars) vs generic board-2.bin.
+QCA_SRC=/mnt/modem/image/qca6490
+QCA_DST=/lib/firmware/ath11k/WCN6855/hw2.0
+BDF_SRC=""
+for _bdf in "$QCA_SRC/bd_m80.elf" "$QCA_SRC/bdwlang.elf" "$QCA_SRC/bdwlan.elf"; do
+    if [ -f "$_bdf" ]; then
+        BDF_SRC="$_bdf"
+        break
+    fi
+done
+if [ -f "$QCA_SRC/amss20.bin" ] && [ -f "$QCA_SRC/m3.bin" ] && [ -n "$BDF_SRC" ]; then
+    cp -f "$QCA_SRC/amss20.bin" "$QCA_DST/amss.bin"
+    cp -f "$QCA_SRC/m3.bin" "$QCA_DST/m3.bin"
+    cp -f "$BDF_SRC" "$QCA_DST/board.bin"
+    rm -f "$QCA_DST/board-2.bin"
+    [ -f "$QCA_SRC/regdb.bin" ] && cp -f "$QCA_SRC/regdb.bin" "$QCA_DST/regdb.bin"
+    echo "Staged device WCN6855 firmware from $QCA_SRC (bdf=$(basename "$BDF_SRC"))"
+else
+    echo "WARN: device qca6490 firmware incomplete under $QCA_SRC; keeping linux-firmware fallback"
 fi
 
 # 3. Extract NT36532 touch firmware + a730_zap.mbn from tablet's own super/vendor (zero proprietary blobs in installer.img!)
@@ -132,10 +172,15 @@ if sup.is_block_device():
                     first_e, num_e = struct.unpack_from("<II", rec, 40)
                     if num_e >= 1:
                         lp_map[pname] = (first_e, num_e)
-                for loop_idx, pname in enumerate(("vendor_a", "vendor_b", "odm_a")):
+                active_s = "b" if "androidboot.slot_suffix=_b" in pathlib.Path("/run/yudi/cmdline").read_text(errors="ignore") else "a"
+                peer_s = "a" if active_s == "b" else "b"
+                for loop_idx, pname in enumerate((f"vendor_{active_s}", f"vendor_{peer_s}", f"odm_{active_s}", f"odm_{peer_s}")):
                     if pname not in lp_map:
                         continue
                     first_e, num_e = lp_map[pname]
+                    if num_e > 1:
+                        print(f"WARN: super LP {pname} spans {num_e} extents (multi-extent); skipping single-extent loop mount")
+                        continue
                     erec = hdr[t_off + e_off + first_e * e_es : t_off + e_off + (first_e + 1) * e_es]
                     num_sec, _, target_sec = struct.unpack_from("<QIQ", erec, 0)
                     off_b, sz_b = target_sec * 512, num_sec * 512

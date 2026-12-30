@@ -97,6 +97,10 @@ GPU_POWER_BOARD_REPLS: list[tuple[str, str]] = [
 
 GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
     (
+        "#include <IOKit/IOService.h>",
+        '#include <IOKit/IOService.h>\n#include "YudiTurnipA730.h"',
+    ),
+    (
         "    if (w == GPB_WIN_GCC_GPU) return off == GPB_GCC_DDRSS_GPU_AXI || off == GPB_GCC_GPU_MEMNOC_GFX;",
         "    if (w == GPB_WIN_GCC_GPU) return off == GPB_GCC_DDRSS_GPU_AXI || off == GPB_GCC_GPU_MEMNOC_GFX || off == GPB_GCC_GPU_SNOC_DVM_GFX;",
     ),
@@ -204,7 +208,22 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
     (
         "extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));",
         "extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));\n"
-        "extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));",
+        "extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n"
+        "extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));",
+    ),
+    (
+        "        const unsigned thermalCap = lastThermalCap;",
+        "        unsigned effectiveThermalCap = lastThermalCap;\n"
+        "        if (&native_heat_limit_pm) {\n"
+        "            const uint32_t gpm = __atomic_load_n(&native_heat_limit_pm[3], __ATOMIC_ACQUIRE);\n"
+        "            if (gpm < 1000u) {\n"
+        "                const uint64_t gMost = (uint64_t)kGpuMHz[kGpuTop] * gpm;\n"
+        "                unsigned gTop = kGpuTop;\n"
+        "                while (gTop > 1u && (uint64_t)kGpuMHz[gTop] * 1000ull > gMost) --gTop;\n"
+        "                if (gTop < effectiveThermalCap) effectiveThermalCap = gTop;\n"
+        "            }\n"
+        "        }\n"
+        "        const unsigned thermalCap = effectiveThermalCap;",
     ),
     (
         "bool gpuVote(unsigned level) {\n"
@@ -275,11 +294,58 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "    IOSleep(500);\n    native_gpu_power_stage = 1;",
     ),
     (
+        "    if (native_adreno_gpu_interrupt) native_adreno_gpu_interrupt(status);",
+        "    if (yudi_turnip_active()) yudi_turnip_irq(status);\n"
+        "    else if (native_adreno_gpu_interrupt) native_adreno_gpu_interrupt(status);",
+    ),
+    (
+        "    {unsigned preempt = 2; PE_parse_boot_argn(\"gpu-preempt\", &preempt, sizeof preempt); gPreemptWanted = preempt == 1 || preempt == 2; gPreemptMode = preempt == 2 ? 2 : 1;}",
+        "    {unsigned preempt = 2; PE_parse_boot_argn(\"gpu-preempt\", &preempt, sizeof preempt); gPreemptWanted = !yudi_turnip_wanted() && (preempt == 1 || preempt == 2); gPreemptMode = preempt == 2 ? 2 : 1;}",
+    ),
+    (
+        "        setRow(5, \"P start\");\n"
+        "        if (native_adreno_set_restart) native_adreno_set_restart(gpuRestart, nullptr);\n"
+        "        publishAndWrapperTest(selftest);",
+        "        setRow(5, \"P start\");\n"
+        "        if (yudi_turnip_wanted()) {\n"
+        "            coherenceProbe(NativeAdrenoGpuContextVm ? NativeAdrenoGpuContextVm() : nullptr);\n"
+        "            IOLog(\"[YUDI-GPU-COH] %s | %s\\n\", native_gpu_coherence_row, native_gpu_walk_row);\n"
+        "            setRow(5, \"P turnip-pre\");\n"
+        "        } else {\n"
+        "            if (native_adreno_set_restart) native_adreno_set_restart(gpuRestart, nullptr);\n"
+        "            publishAndWrapperTest(selftest);\n"
+        "        }",
+    ),
+    (
+        "void publishMetal() {",
+        "IOReturn gpuRestart(void *, NativeAdrenoRing *, uint32_t);\nvoid publishMetal() {",
+    ),
+    (
+        "    accelerator->setProperty(\"MetalPluginName\", \"NativeAdrenoMetal\");\n"
+        "    // Every process that opens this accelerator gets it in place of the sandbox verdict (\"*\", patches/xnu/zzw-native-adreno-sandbox-grant.patch):\n"
+        "    // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.\n"
+        "    accelerator->setProperty(\"NativeSandboxGrantProcess\", \"*\");\n"
+        "    accelerator->setProperty(\"MetalPluginClassName\", \"NativeAdrenoMetalDevice\");",
+        "    const bool useTurnip = yudi_turnip_wanted();\n"
+        "    accelerator->setProperty(\"MetalPluginName\", useTurnip ? \"TurnipMetal\" : \"NativeAdrenoMetal\");\n"
+        "    // Every process that opens this accelerator gets it in place of the sandbox verdict (\"*\", patches/xnu/zzw-native-adreno-sandbox-grant.patch):\n"
+        "    // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.\n"
+        "    accelerator->setProperty(\"NativeSandboxGrantProcess\", \"*\");\n"
+        "    accelerator->setProperty(\"MetalPluginClassName\", useTurnip ? \"TurnipMetalDevice\" : \"NativeAdrenoMetalDevice\");",
+    ),
+    (
         "    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}\n"
         "    accelerator->registerService();",
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
         "    accelerator->setProperty(\"model\", \"Adreno 730\");\n"
         "    accelerator->setProperty(\"gpu-core-count\", 4, 32);\n"
+        "    if (useTurnip) {\n"
+        "        const uint32_t qcomVid = 0x17cbu, chipDid = gDeviceInfo.chip_id;\n"
+        "        if (OSData *vd = OSData::withBytes(&qcomVid, sizeof(qcomVid))) { accelerator->setProperty(\"vendor-id\", vd); vd->release(); }\n"
+        "        if (OSData *dd = OSData::withBytes(&chipDid, sizeof(chipDid))) { accelerator->setProperty(\"device-id\", dd); dd->release(); }\n"
+        "        if (OSData *dt = OSData::withBytes(\"sgx\", 4)) { accelerator->setProperty(\"device_type\", dt); dt->release(); }\n"
+        "    }\n"
+        "    IOService *origAttachParent = attachParent;\n"
         "    IOService *gpuNode = new IOService;\n"
         "    if (gpuNode && gpuNode->init()) {\n"
         "        gpuNode->setName(\"sgx\");\n"
@@ -288,7 +354,69 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "    const bool gpuNodeUp = (attachParent == gpuNode);\n"
         "    OSSafeReleaseNULL(gpuNode);\n"
         "#endif\n"
-        "    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}\n"
+        "    if (!accelerator->attach(attachParent)) {\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "        if (gpuNodeUp) attachParent->detach(origAttachParent);\n"
+        "#endif\n"
+        "        accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;\n"
+        "    }\n"
+        "    if (useTurnip) {\n"
+        "        const uint32_t id1 = native_gpu_context.id1;\n"
+        "        const size_t smmuPage = (id1 >> 31) ? 0x10000u : 0x1000u;\n"
+        "        const uint64_t cb0Off = uint64_t(smmuPage) << (((id1 >> 28) & 7u) + 1u);\n"
+        "        auto installTtbr0 = [](uint64_t ttbr0) -> IOReturn {\n"
+        "            NativeAdrenoGpuContext *ctx = NativeAdrenoGpuContextObject();\n"
+        "            if (!ctx) return kIOReturnNotReady;\n"
+        "            IOReturn st = ctx->enableSwitching();\n"
+        "            if (!st) st = ctx->writeTtbr0(ttbr0);\n"
+        "            if (!st) gRing.tableInstalled(ttbr0);\n"
+        "            return st;\n"
+        "        };\n"
+        "        auto submitRaw = [](const uint32_t *words, size_t count, uint32_t *fence) -> IOReturn {\n"
+        "            return gRing.submit(words, count, fence);\n"
+        "        };\n"
+        "        auto submitFramed = [](uint32_t context, bool hasIbs, const uint32_t *words, size_t count, uint32_t *fence) -> IOReturn {\n"
+        "            if (hasIbs && context != 0u) gRing.useContext(context);\n"
+        "            return gRing.submitFramed(words, count, fence);\n"
+        "        };\n"
+        "        auto restartGpu = [](uint32_t completed) -> IOReturn {\n"
+        "            return gpuRestart(nullptr, &gRing, completed);\n"
+        "        };\n"
+        "        YudiTurnipHw thw{};\n"
+        "        thw.smmuBase = gSmmuMap ? reinterpret_cast<volatile uint8_t *>(gSmmuMap->getVirtualAddress()) : nullptr;\n"
+        "        thw.smmuBytes = kSmmuWindow;\n"
+        "        thw.cb0Offset = cb0Off;\n"
+        "        thw.ias = NativeAdrenoGpuContextInputBits();\n"
+        "        thw.asid = 2u;\n"
+        "        for (unsigned i = 0; i < 5u; ++i) {\n"
+        "            thw.buffers[i] = {gGpuBuffers[i].physical, gGpuBuffers[i].bytes, gGpuBuffers[i].iova};\n"
+        "        }\n"
+        "        thw.memptrsCpu = reinterpret_cast<volatile uint32_t *>(gGpuCpu[2]);\n"
+        "        thw.scratchCpu = reinterpret_cast<volatile uint32_t *>(gGpuCpu[4]);\n"
+        "        thw.gpuRd = gpuRd;\n"
+        "        thw.gpuWr = gpuWr;\n"
+        "        thw.installTtbr0 = installTtbr0;\n"
+        "        thw.ringSubmitRaw = submitRaw;\n"
+        "        thw.ringSubmitFramed = submitFramed;\n"
+        "        thw.restartGpu = restartGpu;\n"
+        "        thw.chipId = gDeviceInfo.chip_id;\n"
+        "        thw.hbb = gDeviceInfo.highest_bank_bit;\n"
+        "        thw.ioCoherent = (&native_adreno_io_coherent && native_adreno_io_coherent != 0u);\n"
+        "        thw.irqAttached = gIrqAttached;\n"
+        "        thw.onPlaced = nullptr;\n"
+        "        const IOReturn tst = yudi_turnip_start(&thw, accelerator);\n"
+        "        if (tst != kIOReturnSuccess) {\n"
+        "            IOLog(\"[YUDI-GPU-METAL] TurnipMetal start failed: 0x%x\\n\", unsigned(tst));\n"
+        "            accelerator->detach(attachParent);\n"
+        "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
+        "            if (gpuNodeUp) attachParent->detach(origAttachParent);\n"
+        "#endif\n"
+        "            accelerator->release();\n"
+        "            gMetalStatus = tst;\n"
+        "            return;\n"
+        "        }\n"
+        "        setRow(5, \"P turnip-on\");\n"
+        "    }\n"
         "    accelerator->registerService();\n"
         "#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n"
         "    if (gpuNodeUp) attachParent->registerService();\n"
@@ -583,8 +711,35 @@ BOOT_RESET_16K_REPLS: list[tuple[str, str]] = [
 
 BOOT_LOG_BOOTLOADER_MARK_REPLS: list[tuple[str, str]] = [
     (
-        "    if (&boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);",
-        "    if (autoreset && &boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);",
+        "static char boot_log_reset_probe_text[240], boot_log_reset_result[120], boot_log_reset_mark[64], boot_log_reset_watchdog[120];",
+        "static char boot_log_reset_probe_text[240], boot_log_reset_result[120], boot_log_reset_mark[64];\n"
+        "char boot_log_reset_watchdog[120];",
+    ),
+    (
+        "  if (boot_log_reset_probe_text[0]) {\n"
+        "    at = put(out, at, cap, \"[reset]\", 8);\n"
+        "    at = put(out, at, cap, boot_log_reset_probe_text, sizeof boot_log_reset_probe_text);",
+        "  if (boot_log_reset_probe_text[0] || boot_log_reset_watchdog[0]) {\n"
+        "    at = put(out, at, cap, \"[reset]\", 8);\n"
+        "    if (boot_log_reset_probe_text[0]) at = put(out, at, cap, boot_log_reset_probe_text, sizeof boot_log_reset_probe_text);",
+    ),
+    (
+        "  if ((autoreset || inherited) && &boot_reset_probe &&\n"
+        "      boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text) == 0) {\n"
+        "    if (&boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);\n"
+        "    if (&boot_reset_watchdog) boot_reset_watchdog(autoreset ? autoreset + 30 : 0, boot_log_reset_watchdog, sizeof boot_log_reset_watchdog);\n"
+        "  }",
+        "  /* Only take over an inherited Gunyah EL2 watchdog when boot_reset_probe() succeeds\n"
+        "   * AND uefi-watchdog=1 is explicitly requested (SM8475 yudi QHEE has no Gunyah WDT);\n"
+        "   * keep SDAM bootloader marking autoreset-only so normal reboots never bounce to Fastboot. */\n"
+        "  if ((autoreset || inherited) && &boot_reset_probe &&\n"
+        "      boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text) == 0) {\n"
+        "    if (autoreset && &boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);\n"
+        "    if (inherited && &boot_reset_watchdog) {\n"
+        "      boot_reset_watchdog(autoreset ? autoreset + 30 : 0, boot_log_reset_watchdog, sizeof boot_log_reset_watchdog);\n"
+        "      IOLog(\"[YUDI-WDT] arm autoreset=%u inherited=%u -> %s\\n\", autoreset, inherited, boot_log_reset_watchdog);\n"
+        "    }\n"
+        "  }",
     ),
 ]
 
@@ -804,16 +959,160 @@ extern volatile uint32_t yudi_dpu81_ubwc_diag[10] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern _Bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_legacy_vsync_eff_hz __attribute__((weak_import));
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern volatile uint32_t yudi_panel_standby_stats[8] __attribute__((weak_import));
+extern volatile uint32_t yudi_panel_ulps_stats[4] __attribute__((weak_import));
+extern int yudi_screen_wait(uint32_t seen, uint32_t timeout_ms, uint32_t *out_state) __attribute__((weak_import));
+extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
+struct yudi_armcpu_sleep_stats_abi {
+  uint32_t phase, entries, spurious, last_intid, last_reason, cpu_off_failures;
+  uint64_t asleep_ticks;
+  uint32_t masked, ticks, unarmed;
+};
+extern volatile struct yudi_armcpu_sleep_stats_abi armcpu_sleep_stats __attribute__((weak_import));
 extern volatile int32_t native_yudi_wifi_stats[16] __attribute__((weak_import));
 extern volatile uint32_t yudi_cdc_stats[4] __attribute__((weak_import));
+extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));
+extern volatile uint32_t sheng_power_mode __attribute__((weak_import));
+extern void sheng_power_policy_set_mode(uint32_t mode, int from_userspace) __attribute__((weak_import));
+extern volatile int32_t yudi_charge_limit_pct_cfg __attribute__((weak_import));
+extern volatile int32_t yudi_charge_bypass_cfg __attribute__((weak_import));
+extern void sheng_battery_set_charge_control(int limit_pct, int bypass) __attribute__((weak_import));
+extern int boot_reset_mark_bootloader(char *text, size_t cap) __attribute__((weak_import));
+extern volatile int32_t boot_reset_wdt_stats[4] __attribute__((weak_import));
+extern char boot_log_reset_watchdog[120] __attribute__((weak_import));
+extern size_t yudi_turnip_describe(char *out, size_t cap) __attribute__((weak_import));
+extern _Bool yudi_turnip_active(void) __attribute__((weak_import));
+extern uint32_t yudi_turnip_submit_count(void) __attribute__((weak_import));
 
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
 }
+
+static int yudi_reboot_fastboot_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  int value = 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value != 1) return EINVAL;
+  if (!&boot_reset_mark_bootloader) return ENOTSUP;
+  char msg[64] = {};
+  const int rc = boot_reset_mark_bootloader(msg, sizeof(msg));
+  IOLog("[YUDI-REBOOT] mark bootloader rc=%d (%s)\\n", rc, msg);
+  return rc ? EIO : 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_reboot_fastboot, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_reboot_fastboot_sysctl, "I", "Root-only: arm PMK8350 SDAM48 fastboot cookie so next reboot enters Fastboot");
+
+static int yudi_turnip_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  const size_t cap = 4096;
+  char *buf = IOMallocData(cap);
+  if (!buf) return ENOMEM;
+  size_t len = 0;
+  if (&yudi_turnip_describe) {
+    len = yudi_turnip_describe(buf, cap);
+  }
+  if (!len) {
+    int n = snprintf(buf, cap, "turnip active=0\\n");
+    len = (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+  }
+  buf[len < cap ? len : cap - 1] = 0;
+  int err = SYSCTL_OUT(req, buf, len + 1);
+  IOFreeData(buf, cap);
+  return err;
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_turnip, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_turnip_sysctl, "A", "TurnipMetal Adreno 730 live GpuDevice status and submission latency histograms");
+
+static int unixnu_power_mode_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  int value = &sheng_power_mode ? (int)__atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE) : 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 1) return EINVAL;
+  if (&sheng_power_policy_set_mode) sheng_power_policy_set_mode((uint32_t)value, 1);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_power_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_power_mode_sysctl, "I", "macOS Low Power Mode hint for SM8475 CPU/GPU frequency caps (0=normal, 1=low power)");
+
+static int yudi_charge_limit_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  int value = &yudi_charge_limit_pct_cfg ? (int)__atomic_load_n(&yudi_charge_limit_pct_cfg, __ATOMIC_ACQUIRE) : 100;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value != 0 && value != 100 && (value < 60 || value > 95)) return EINVAL;
+  if (!&sheng_battery_set_charge_control) return ENOTSUP;
+  const int bp = &yudi_charge_bypass_cfg ? (int)__atomic_load_n(&yudi_charge_bypass_cfg, __ATOMIC_ACQUIRE) : 0;
+  sheng_battery_set_charge_control(value == 100 ? 0 : value, bp);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_charge_limit_pct, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_charge_limit_sysctl, "I", "Hardware smart charge limit percent (0/100=full, 60..95=cap via XM_PROP_SMART_CHG)");
+
+static int yudi_charge_bypass_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  int value = &yudi_charge_bypass_cfg ? (int)__atomic_load_n(&yudi_charge_bypass_cfg, __ATOMIC_ACQUIRE) : 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 1) return EINVAL;
+  if (!&sheng_battery_set_charge_control) return ENOTSUP;
+  const int lim = &yudi_charge_limit_pct_cfg ? (int)__atomic_load_n(&yudi_charge_limit_pct_cfg, __ATOMIC_ACQUIRE) : 0;
+  sheng_battery_set_charge_control(lim == 100 ? 0 : lim, value);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_charge_bypass, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_charge_bypass_sysctl, "I", "Immediate AC charge bypass toggle (0=off, 1=hold battery at current SoC)");
+
+SYSCTL_NODE(_kern, OID_AUTO, yudi, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Xiaomi Pad 6 Max 14 (yudi) power and sleep controls");
+
+static int yudi_screen_wait_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&yudi_screen_wait) return ENOTSUP;
+  uint32_t ask[2] = {~0u, 1u};
+  if (req->newptr) {
+    if (req->newlen != sizeof(ask)) return EINVAL;
+    const int in_err = SYSCTL_IN(req, ask, sizeof(ask));
+    if (in_err) return in_err;
+  }
+  uint32_t state = 0u;
+  const int rc = yudi_screen_wait(ask[0], ask[1], &state);
+  if (rc) return rc;
+  return SYSCTL_OUT(req, &state, sizeof(state));
+}
+SYSCTL_PROC(_kern_yudi, OID_AUTO, screen_wait, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_screen_wait_sysctl, "I", "Zero-polling block until screen/standby state changes ({seen,timeout_ms} -> state)");
+
+static int yudi_sleep_status_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char text[192];
+  const int32_t stage = &sheng_sleep_stats ? sheng_sleep_stats[0] : 0;
+  const int32_t sleeps = &sheng_sleep_stats ? sheng_sleep_stats[1] : 0;
+  const int32_t lid_w = &sheng_sleep_stats ? sheng_sleep_stats[2] : 0;
+  const int32_t pwr_w = &sheng_sleep_stats ? sheng_sleep_stats[3] : 0;
+  const uint32_t phase = &armcpu_sleep_stats ? armcpu_sleep_stats.phase : 0u;
+  const uint32_t entries = &armcpu_sleep_stats ? armcpu_sleep_stats.entries : 0u;
+  const uint32_t spur = &armcpu_sleep_stats ? armcpu_sleep_stats.spurious : 0u;
+  const uint32_t ulps_n = &yudi_panel_ulps_stats ? yudi_panel_ulps_stats[1] : 0u;
+  const int len = snprintf(text, sizeof(text),
+                           "stage=%d sleeps=%d lid=%d pwr=%d phase=%u entries=%u spurious=%u ulps=%u",
+                           stage, sleeps, lid_w, pwr_w, phase, entries, spur, ulps_n);
+  return SYSCTL_OUT(req, text, (size_t)len + 1);
+}
+SYSCTL_PROC(_kern_yudi, OID_AUTO, sleep_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_sleep_status_sysctl, "A", "SM8475 platform s2idle sleep readiness and wake source counters");
 
 static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -845,6 +1144,13 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
                      __atomic_load_n(&native_vmm_hide_hits, __ATOMIC_RELAXED));
     if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
+  if (&boot_reset_wdt_stats) {
+    int n = snprintf(buf + off, cap - off, "wdt st=%d prep=%d en=%d pings=%d text=%s\\n",
+                     boot_reset_wdt_stats[0], boot_reset_wdt_stats[1],
+                     boot_reset_wdt_stats[2], boot_reset_wdt_stats[3],
+                     &boot_log_reset_watchdog ? boot_log_reset_watchdog : "");
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
+  }
   {
     const uint32_t poff = &native_legacy_panel_off ? __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) : 0u;
     const int32_t bl = &native_backlight_stats ? native_backlight_stats[2] : -1;
@@ -858,6 +1164,8 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
     const uint32_t swk = &yudi_panel_standby_stats ? yudi_panel_standby_stats[2] : 0u;
     const uint32_t sfl = &yudi_panel_standby_stats ? yudi_panel_standby_stats[3] : 0u;
     const uint32_t sclk = &yudi_panel_standby_stats ? yudi_panel_standby_stats[6] : 0u;
+    const uint32_t sulps = &yudi_panel_ulps_stats ? yudi_panel_ulps_stats[1] : 0u;
+    const uint32_t eff_hz = &native_legacy_vsync_eff_hz ? __atomic_load_n(&native_legacy_vsync_eff_hz, __ATOMIC_RELAXED) : 120u;
     const int32_t wst = &native_yudi_wifi_stats ? native_yudi_wifi_stats[0] : -1;
     const int32_t wmsi = &native_yudi_wifi_stats ? native_yudi_wifi_stats[4] : 0;
     const int32_t wps = &native_yudi_wifi_stats ? native_yudi_wifi_stats[10] : 0;
@@ -866,8 +1174,8 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
     const uint32_t cdtr = &yudi_cdc_stats ? yudi_cdc_stats[2] : 0u;
     const uint32_t clnk = &yudi_cdc_stats ? yudi_cdc_stats[3] : 0u;
     int n = snprintf(buf + off, cap - off,
-                     "pm panel_off=%u bl=%d buttons=(st=%d rep=%d mask=0x%x wk=%d slp=%d) standby=(st=%u slp=%u wk=%u fail=%u clk=%u) wifi=(st=%d msi=%d ps=%d) cdc=(cfg=%u ev=%u dtr=0x%x lnk=%u)\\n",
-                     poff, bl, bst, brep, (unsigned)bmask, bwake, bslp, sst, sslp, swk, sfl, sclk, wst, wmsi, wps, ccfg, cev, cdtr, clnk);
+                     "pm panel_off=%u vsync_hz=%u bl=%d buttons=(st=%d rep=%d mask=0x%x wk=%d slp=%d) standby=(st=%u slp=%u wk=%u fail=%u clk=%u ulps=%u) wifi=(st=%d msi=%d ps=%d) cdc=(cfg=%u ev=%u dtr=0x%x lnk=%u)\\n",
+                     poff, eff_hz, bl, bst, brep, (unsigned)bmask, bwake, bslp, sst, sslp, swk, sfl, sclk, sulps, wst, wmsi, wps, ccfg, cev, cdtr, clnk);
     if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&native_thermal_now && &native_thermal_info) {
@@ -878,6 +1186,17 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
                      native_thermal_now[3], native_thermal_now[4], native_thermal_now[6]);
     if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
+  if (&native_heat_limit_pm) {
+    const uint32_t lpm = &sheng_power_mode ? __atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE) : 0u;
+    int n = snprintf(buf + off, cap - off,
+                     "heat_limit d0=%u d1=%u d2=%u gpu=%u lpm=%u\\n",
+                     __atomic_load_n(&native_heat_limit_pm[0], __ATOMIC_ACQUIRE),
+                     __atomic_load_n(&native_heat_limit_pm[1], __ATOMIC_ACQUIRE),
+                     __atomic_load_n(&native_heat_limit_pm[2], __ATOMIC_ACQUIRE),
+                     __atomic_load_n(&native_heat_limit_pm[3], __ATOMIC_ACQUIRE),
+                     lpm);
+    if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
+  }
   if (&native_gpu_perf_vote) {
     static const uint32_t kMHz[12] = {0, 220, 317, 439, 515, 580, 645, 710, 765, 815, 862, 900};
     const uint32_t opp = native_gpu_perf_vote[0];
@@ -885,9 +1204,11 @@ static int yudi_telemetry SYSCTL_HANDLER_ARGS {
     const uint32_t dcvs_lvl = &native_gpu_dcvs ? native_gpu_dcvs[1] : opp;
     const uint32_t dcvs_busy = &native_gpu_dcvs ? native_gpu_dcvs[4] : 0u;
     const uint32_t mhz = (dcvs_lvl < 12u) ? kMHz[dcvs_lvl] : 0u;
+    const uint32_t turnip_on = (&yudi_turnip_active && yudi_turnip_active()) ? 1u : 0u;
+    const uint32_t turnip_sub = (&yudi_turnip_submit_count && turnip_on) ? yudi_turnip_submit_count() : 0u;
     int n = snprintf(buf + off, cap - off,
-                     "gpu opp=%u bw=%u dcvs_on=%u dcvs_lvl=%u mhz=%u busy=%u\\n",
-                     opp, native_gpu_perf_vote[1], dcvs_on, dcvs_lvl, mhz, dcvs_busy);
+                     "gpu opp=%u bw=%u dcvs_on=%u dcvs_lvl=%u mhz=%u busy=%u turnip=%u tsub=%u\\n",
+                     opp, native_gpu_perf_vote[1], dcvs_on, dcvs_lvl, mhz, dcvs_busy, turnip_on, turnip_sub);
     if (n > 0 && (size_t)n < cap - off) off += (size_t)n;
   }
   if (&native_adreno_cp_aperture || &native_adreno_table_switches || &native_adreno_submit_us) {
@@ -1134,6 +1455,77 @@ CONFIG_XNU_ARMCPU_NO_PLATFORM_SLEEP=y
 """
 
 
+BRINGUP_PATCH_REPLS: list[tuple[str, str]] = [
+    (
+        "@@ -173,8 +180,14 @@ stack_init(void)\n"
+        " \t\t    (void *) kernel_stack_size, PAGE_SIZE);\n"
+        " \t}\n"
+        " \n"
+        "-\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
+        "+\t/*\n"
+        "+\t * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:\n"
+        "+\t * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask\n"
+        "+\t * never comes near zero inside a stack (see unixnu_kernel_stack_shift).\n"
+        "+\t */\n"
+        "+\tstack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;\n",
+        "@@ -173,8 +180,18 @@ stack_init(void)\n"
+        " \t\t    (void *) kernel_stack_size, PAGE_SIZE);\n"
+        " \t}\n"
+        " \n"
+        "-\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
+        "+#if !__ARM_16K_PG__\n"
+        "+\t/*\n"
+        "+\t * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:\n"
+        "+\t * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask\n"
+        "+\t * never comes near zero inside a stack (see unixnu_kernel_stack_shift).\n"
+        "+\t */\n"
+        "+\tstack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;\n"
+        "+#else\n"
+        "+\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
+        "+#endif\n",
+    ),
+    (
+        "@@ -4407,6 +4411,15 @@ native_sandbox_grant(IOService * service)\n"
+        " \treturn false;\n"
+        " }\n"
+        " \n"
+        "+/* The kobject filter grant (osfmk/device/iokit_rpc.c native_kobj_map_grant): the native GPU driver's user client only. */\n"
+        "+extern \"C\" boolean_t native_adreno_connect_granted(io_object_t obj);\n"
+        "+extern \"C\" boolean_t\n"
+        "+native_adreno_connect_granted(io_object_t obj)\n"
+        "+{\n"
+        "+\tIOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);\n"
+        "+\treturn client && 0 == strcmp(client->getMetaClass()->getClassName(), \"AGXDeviceUserClient\");\n"
+        "+}\n"
+        "+\n"
+        " kern_return_t\n"
+        " is_io_service_open_extended(\n"
+        " \tio_object_t _service,\n"
+        "@@ -6925,7 +6938,8 @@ native_mobile_graphics_client_probe(void)\n",
+        "@@ -4407,6 +4411,18 @@ native_sandbox_grant(IOService * service)\n"
+        " \treturn false;\n"
+        " }\n"
+        " \n"
+        "+/* The kobject filter grant (osfmk/device/iokit_rpc.c native_kobj_map_grant): the native GPU driver's user client only. */\n"
+        "+extern \"C\" boolean_t native_adreno_connect_granted(io_object_t obj);\n"
+        "+extern \"C\" boolean_t\n"
+        "+native_adreno_connect_granted(io_object_t obj)\n"
+        "+{\n"
+        "+\tIOUserClient * client = OSDynamicCast(IOUserClient, (OSObject *) obj);\n"
+        "+\tconst char * cname = client ? client->getMetaClass()->getClassName() : NULL;\n"
+        "+\treturn cname && (0 == strcmp(cname, \"AGXDeviceUserClient\") ||\n"
+        "+\t    0 == strcmp(cname, \"TurnipDeviceUserClient\") ||\n"
+        "+\t    0 == strcmp(cname, \"GpuWindowClient\"));\n"
+        "+}\n"
+        "+\n"
+        " kern_return_t\n"
+        " is_io_service_open_extended(\n"
+        " \tio_object_t _service,\n"
+        "@@ -6925,7 +6941,8 @@ native_mobile_graphics_client_probe(void)\n",
+    ),
+]
+
+
 def apply_replacements(path: Path, repls: list[tuple[str, str]], label: str) -> bool:
     """Apply exact 1:1 replacements idempotently; returns True if modified."""
     txt = path.read_text(encoding="utf-8")
@@ -1217,6 +1609,7 @@ def stage_device(
     build_ath11k: bool = True,
     github_env: Path | None = None,
     page_size: str = "4k",
+    turnip_dir: Path | None = None,
 ) -> Path:
     yudi_dev = ws_root / "yudi-device"
     if yudi_dev.exists():
@@ -1250,38 +1643,7 @@ def stage_device(
     # with #if !__ARM_16K_PG__ so 16K kernels keep native 16 KiB kernel_stack_size alignment.
     bringup_patch = yudi_dev / "patches" / "xnu-12377" / "zzzz-sheng-ipados27-bringup.patch"
     if bringup_patch.is_file():
-        apply_replacements(
-            bringup_patch,
-            [(
-                "@@ -173,8 +180,14 @@ stack_init(void)\n"
-                " \t\t    (void *) kernel_stack_size, PAGE_SIZE);\n"
-                " \t}\n"
-                " \n"
-                "-\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
-                "+\t/*\n"
-                "+\t * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:\n"
-                "+\t * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask\n"
-                "+\t * never comes near zero inside a stack (see unixnu_kernel_stack_shift).\n"
-                "+\t */\n"
-                "+\tstack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;\n",
-                "@@ -173,8 +180,18 @@ stack_init(void)\n"
-                " \t\t    (void *) kernel_stack_size, PAGE_SIZE);\n"
-                " \t}\n"
-                " \n"
-                "-\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
-                "+#if !__ARM_16K_PG__\n"
-                "+\t/*\n"
-                "+\t * Align the whole allocation (two guard pages below the stack, one above) rather than the stack size alone:\n"
-                "+\t * with 4 KiB pages the stack then starts at least 8 KiB above an aligned address, so sp & stack_addr_mask\n"
-                "+\t * never comes near zero inside a stack (see unixnu_kernel_stack_shift).\n"
-                "+\t */\n"
-                "+\tstack_addr_mask = roundup_pow2(kernel_stack_size + ptoa(3)) - 1;\n"
-                "+#else\n"
-                "+\tstack_addr_mask = roundup_pow2(kernel_stack_size) - 1;\n"
-                "+#endif\n",
-            )],
-            "zzzz-sheng-ipados27-bringup.patch",
-        )
+        apply_replacements(bringup_patch, BRINGUP_PATCH_REPLS, "zzzz-sheng-ipados27-bringup.patch")
 
     cam_sub = sheng_dir / "drivers" / "QcomCamera"
     if not (cam_sub / "include" / "QcomCamPipeline.h").is_file():
@@ -1331,6 +1693,22 @@ def stage_device(
         shutil.copytree(cam_sub, yudi_dev / "drivers" / "QcomCamera", dirs_exist_ok=True)
     if (iris_sub / "include" / "QcomIrisDevice.h").is_file():
         shutil.copytree(iris_sub, yudi_dev / "drivers" / "QcomIris", dirs_exist_ok=True)
+
+    # Stage TurnipMetal kernel core (patched for 16 KiB XNU + TurnipDeviceUserClient + C++17)
+    tm_src = turnip_dir if (turnip_dir and (turnip_dir / "kernel" / "GpuDevice.cpp").is_file()) else (ws_root / "TurnipMetal")
+    if not ((tm_src / "kernel" / "GpuDevice.cpp").is_file() and (tm_src / "gpu_abi.h").is_file()):
+        raise RuntimeError(
+            f"Missing TurnipMetal kernel core at {tm_src} (pass --turnip-dir or clone TurnipMetal into {ws_root / 'TurnipMetal'})"
+        )
+    tm_dst = yudi_dev / "drivers" / "TurnipMetal"
+    tm_dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(tm_src / "gpu_abi.h", tm_dst / "gpu_abi.h")
+    shutil.copytree(tm_src / "kernel", tm_dst / "kernel", dirs_exist_ok=True)
+    subprocess.run(
+        [sys.executable, str(yudi_lab / "scripts" / "patch_turnipmetal_a730.py"), "--dir", str(tm_dst), "--mode", "kernel"],
+        check=True,
+    )
+    print(f"Staged TurnipMetal kernel core at {tm_dst}")
 
     pol_src = yudi_lab / "policies" / "macos-27.3-26C5035r"
     if pol_src.is_dir():
@@ -1501,6 +1879,7 @@ def main() -> int:
     ap.add_argument("--sheng", type=Path, default=None)
     ap.add_argument("--unixnu", type=Path, default=None)
     ap.add_argument("--linux-ath11k", type=Path, default=None)
+    ap.add_argument("--turnip-dir", type=Path, default=None)
     ap.add_argument("--skip-ath11k", action="store_true")
     ap.add_argument("--page-size", choices=("4k", "16k"), default="4k")
     args = ap.parse_args()
@@ -1516,6 +1895,7 @@ def main() -> int:
         build_ath11k=not args.skip_ath11k,
         github_env=Path(gh_env_str) if gh_env_str else None,
         page_size=args.page_size,
+        turnip_dir=args.turnip_dir.resolve() if args.turnip_dir else None,
     )
     return 0
 

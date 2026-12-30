@@ -20,9 +20,11 @@ CF_REPLS = [
      '    PE_parse_boot_argn("sleep-rails", &sleepRails, sizeof sleepRails);\n'
      '    gSleepRailsEnabled = (sleepRails != 0u);'),
     ('extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));',
+     '#include "YudiHeatLimit.h"\n'
      'extern volatile uint32_t armcpu_cpu_init_completed __attribute__((weak_import));\n'
      'extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
-     'extern volatile uint32_t yudi_panel_standby_stats[8] __attribute__((weak_import));'),
+     'extern volatile uint32_t yudi_panel_standby_stats[8] __attribute__((weak_import));\n'
+     'extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));'),
     ('unsigned gGoldShedMode = 1u;',
      'unsigned gGoldShedMode = 0u;'),
     ('        for (unsigned c = 3; c <= 6; ++c) if (cpuBusy[c] >= 750u) ++d1HotCores;',
@@ -546,6 +548,15 @@ CF_REPLS = [
      '    return true;\n'
      '}\n'
      'bool applyMemBcmTier(uint32_t tier) {'),
+    ('            if (want > cur[d]) {',
+     '            if (&native_heat_limit_pm) {\n'
+     '                const uint32_t hpm = __atomic_load_n(&native_heat_limit_pm[d], __ATOMIC_ACQUIRE);\n'
+     '                if (hpm < YUDI_HEAT_FULL) {\n'
+     '                    const unsigned hTop = yudi_heat_limit_top(l.khz, 0u, nonTurboMax, hpm);\n'
+     '                    if (want > hTop) { want = hTop; thermalUrgent = true; }\n'
+     '                }\n'
+     '            }\n'
+     '            if (want > cur[d]) {'),
     ('    if (n < capacity) n += (size_t)snprintf(out + n, capacity - n,\n'
      '        "mem_bcm enabled=%u ready=%u tier=%u mc0_vote=%u sh0_vote=%u acv_vote=%u mc0_unit=%u sh0_unit=%u sends=%u\\n",\n'
      '        s.memBcm.enabled, s.memBcm.ready, s.memBcm.tier, s.memBcm.mc0Vote, s.memBcm.sh0Vote, s.memBcm.acvVote,\n'
@@ -584,9 +595,21 @@ TH_HREPLS = [
 ]
 
 TH_REPLS = [
+    ('#include "ThermalProbe.h"',
+     '#include <IOKit/IOService.h>\n'
+     '#include <IOKit/pwr_mgt/RootDomain.h>\n'
+     '#include <libkern/c++/OSBoolean.h>\n'
+     '#include "YudiHeatLimit.h"\n'
+     '#include "ThermalProbe.h"\n'
+     'extern "C" {\n'
+     'volatile uint32_t sheng_power_mode = 0;\n'
+     'volatile uint32_t native_heat_limit_pm[4] = {YUDI_HEAT_FULL, YUDI_HEAT_FULL, YUDI_HEAT_FULL, YUDI_HEAT_FULL};\n'
+     'void sheng_power_policy_set_mode(uint32_t mode, int) { __atomic_store_n(&sheng_power_mode, mode ? 1u : 0u, __ATOMIC_RELEASE); }\n'
+     '}'),
     ('constexpr unsigned kDomainFirstCpu[3] = {0, 3, 7}, kDomainCpus[3] = {3, 4, 1};',
      'constexpr unsigned kDomainFirstCpu[3] = {0, 4, 7}, kDomainCpus[3] = {4, 3, 1};\n'
-     'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));'),
+     'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
+     'bool gHeatLimitEnabled = true;'),
     ('void samplerThread(void *, wait_result_t) {\n'
      '    unsigned tickAccumMs = 500u;\n'
      '    for (;;) {\n'
@@ -594,14 +617,57 @@ TH_REPLS = [
      '        sheng_thermal_sample();\n'
      '        tickAccumMs += gPeriodMs;',
      'void samplerThread(void *, wait_result_t) {\n'
-     '    unsigned tickAccumMs = 500u;\n'
+     '    static const uint8_t kHeatGroup[4] = {THERMAL_GROUP_CPU_D0, THERMAL_GROUP_CPU_D1, THERMAL_GROUP_CPU_D2, THERMAL_GROUP_GPU};\n'
+     '    yudi_heat_limit_t hlim[4] = {{YUDI_HEAT_FULL, 0}, {YUDI_HEAT_FULL, 0}, {YUDI_HEAT_FULL, 0}, {YUDI_HEAT_FULL, 0}};\n'
+     '    unsigned tickAccumMs = 500u, heatAccumMs = 0u, lpmPollMs = 1000u;\n'
+     '    bool rootLpm = false, lastSaver = false, lastLimited = false;\n'
      '    for (;;) {\n'
      '        const bool panelOff = (&native_legacy_panel_off &&\n'
      '            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);\n'
      '        const unsigned sleepMs = panelOff ? 1000u : gPeriodMs;\n'
      '        IOSleep(sleepMs);\n'
      '        sheng_thermal_sample();\n'
-     '        tickAccumMs += sleepMs;'),
+     '        tickAccumMs += sleepMs;\n'
+     '        heatAccumMs += sleepMs;\n'
+     '        lpmPollMs += sleepMs;\n'
+     '        if (lpmPollMs >= 1000u) {\n'
+     '            lpmPollMs = 0u;\n'
+     '            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {\n'
+     '                if (OSBoolean *b = OSDynamicCast(OSBoolean, root->getProperty("LowPowerMode"))) {\n'
+     '                    rootLpm = b->isTrue();\n'
+     '                }\n'
+     '            }\n'
+     '        }\n'
+     '        if (gHeatLimitEnabled && heatAccumMs >= YUDI_HEAT_PERIOD_MS) {\n'
+     '            heatAccumMs = 0u;\n'
+     '            const bool saver = rootLpm || (__atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE) != 0u);\n'
+     '            if (saver != lastSaver) {\n'
+     '                lastSaver = saver;\n'
+     '                IOLog("[YUDI-HEAT] Low Power Mode %s\\n", saver ? "on" : "off");\n'
+     '            }\n'
+     '            int32_t mc[4];\n'
+     '            for (unsigned i = 0; i < 4u; ++i) mc[i] = native_thermal_now[kHeatGroup[i]];\n'
+     '            bool nowLimited = false;\n'
+     '            for (unsigned i = 0; i < 4u; ++i) {\n'
+     '                yudi_heat_limit_next(&hlim[i], i < 3u ? YUDI_HEAT_CPU_MC : YUDI_HEAT_GPU_MC, yudi_heat_limit_by(i, mc));\n'
+     '                const uint32_t spm = yudi_heat_limit_saver(i);\n'
+     '                const uint32_t eff = (saver && spm < hlim[i].pm) ? spm : hlim[i].pm;\n'
+     '                __atomic_store_n(&native_heat_limit_pm[i], eff, __ATOMIC_RELEASE);\n'
+     '                nowLimited |= (hlim[i].pm != YUDI_HEAT_FULL);\n'
+     '            }\n'
+     '            if (nowLimited != lastLimited) {\n'
+     '                lastLimited = nowLimited;\n'
+     '                IOLog("[YUDI-HEAT] d0=%d d1=%d d2=%d gpu=%d mC -> pm=(%u,%u,%u,%u) lpm=%u\\n",\n'
+     '                      mc[0], mc[1], mc[2], mc[3], native_heat_limit_pm[0], native_heat_limit_pm[1],\n'
+     '                      native_heat_limit_pm[2], native_heat_limit_pm[3], saver ? 1u : 0u);\n'
+     '            }\n'
+     '        }'),
+    ('    if (periodMs) gPeriodMs = periodMs < 10 ? 10 : periodMs;',
+     '    unsigned heatEn = 1u;\n'
+     '    PE_parse_boot_argn("heat-limit", &heatEn, sizeof(heatEn));\n'
+     '    gHeatLimitEnabled = (heatEn != 0u);\n'
+     '    if (!periodMs && gHeatLimitEnabled) periodMs = YUDI_HEAT_PERIOD_MS;\n'
+     '    if (periodMs) gPeriodMs = periodMs < 10 ? 10 : periodMs;'),
     ('    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'
      '        uint32_t upper = 0, critical = 0;',
      '    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {\n'

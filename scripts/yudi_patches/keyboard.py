@@ -1,12 +1,22 @@
 """Board-level (yudi) Nanosic 803 magnetic keyboard & trackpad patches."""
 
 KBP_REPLS = [
+    ('#include <IOKit/IOService.h>',
+     '#include <IOKit/IOService.h>\n'
+     '#include <IOKit/IOPlatformExpert.h>'),
     ('extern "C" const uint8_t native_keyboard_firmware[];\nextern "C" const uint32_t native_keyboard_firmware_size;',
      'extern "C" { volatile uint8_t native_keyboard_last_frame[16]; volatile uint32_t native_keyboard_diag[12]; volatile uint8_t native_keyboard_tp_multi[36]; extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import)); }\n'
      'static unsigned gKbdUseHall = 0;\n'
      'static bool gKbdProbed = false;\n'
      'static uint64_t gKbdLastInputMs = 0;\n'
-     'static bool gKbdBlAsleep = false;'),
+     'static uint64_t gKbdLastRecoverMs = 0;\n'
+     'static bool gKbdBlAsleep = false;\n'
+     'static void publishCoverAttachment(bool attached, uint32_t hallMask) {\n'
+     '    if (IOService *plat = IOService::getPlatform()) {\n'
+     '        plat->setProperty("YudiKeyboardAttached", attached ? kOSBooleanTrue : kOSBooleanFalse);\n'
+     '        plat->setProperty("YudiKeyboardHall", (uint64_t)hallMask, 32);\n'
+     '    }\n'
+     '}'),
     ('constexpr uint64_t kGcc = 0x00100000ULL, kTlmm = 0x0f100000ULL, kSe = 0x00884000ULL, kRsc = 0x17a20000ULL, kCmdDb = 0x81c60000ULL;\n'
      'constexpr uint32_t kCmdDbSize = 0x20000, kRscTcs = 0xd00, kTcs = 2;\n'
      '// gcc-sm8550.c: QUP2 branch votes in 0x52010 (bit 0 wrap2 core, 1 S AHB, 2 M AHB, 3 core 2x, 5 SE1), their halt registers, the SE1 RCG.\n'
@@ -249,17 +259,45 @@ KBP_REPLS = [
      '            __atomic_load_n(&kb->authTokenReady, __ATOMIC_ACQUIRE) != 0)\n'
      '            clear_wait(current_thread(), THREAD_AWAKENED);\n'
      '        else thread_block(THREAD_CONTINUE_NULL);',
-     '        // Adaptive low-latency poll: rising-edge latch + active-HIGH drain (catches back-to-back\n'
-     '        // 4/5-finger split continuation frames in <2 ms instead of waiting for 50 ms fallback),\n'
-     '        // 1 ms active cadence (120+ Hz gestures) for 300 ms, relaxing to 5 ms idle.\n'
+     '        // Adaptive low-latency poll + overnight standby suspend/wake recovery:\n'
+     '        // - While panelOff == true, NEVER run periodic I2C fallback polls (MCU/rails sleep overnight;\n'
+     '        //   polling hammered I2C errors until kb->reloads >= 3 permanently locked out recovery).\n'
+     '        // - On panelOff 1 -> 0 wake edge, reset reloads, pulse PinSleep (LOW 10 ms -> HIGH 25 ms),\n'
+     '        //   re-enable keyboard + touchpad over I2C, and auto-reinit MCU if it cold-reset overnight.\n'
      '        static uint64_t lastFallbackMs = 0;\n'
      '        static unsigned highDrain = 0;\n'
+     '        static bool wasPanelOff = false;\n'
      '        const bool panelOff = (&native_legacy_panel_off &&\n'
      '            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);\n'
-     '        const uint64_t fallbackMs = panelOff ? 1000u : 50u;\n'
+     '        const uint64_t pollNow = nowMs();\n'
+     '        if (wasPanelOff && !panelOff) {\n'
+     '            wasPanelOff = false;\n'
+     '            kb->reloads = 0;\n'
+     '            gKbdLastRecoverMs = 0;\n'
+     '            gKbdBlAsleep = false;\n'
+     '            setOutput(PinSleep, false);\n'
+     '            IOSleep(10);\n'
+     '            setOutput(PinSleep, true);\n'
+     '            IOSleep(25);\n'
+     '            wr32(pin(PinIrq), kIntrStatus, 0);\n'
+     '            kb->service.seen = __atomic_load_n(&kb->mcuIrqs, __ATOMIC_ACQUIRE);\n'
+     '            const bool okPwr = control(WN8030_CMD_KEYBOARD_POWER, 1);\n'
+     '            const bool okTp = control(WN8030_CMD_TOUCHPAD, 1);\n'
+     '            if (!okPwr || !okTp) {\n'
+     '                IOLog("[YUDI-KBD] panel wake i2c fail (pwr=%d tp=%d); resetting MCU\\n", okPwr ? 1 : 0, okTp ? 1 : 0);\n'
+     '                powerOn();\n'
+     '                loadImage();\n'
+     '            } else {\n'
+     '                IOLog("[YUDI-KBD] panel wake ok\\n");\n'
+     '            }\n'
+     '            kb->service.statePending = true;\n'
+     '            lastFallbackMs = nowMs();\n'
+     '            highDrain = 0;\n'
+     '        } else if (panelOff) {\n'
+     '            wasPanelOff = true;\n'
+     '        }\n'
      '        const bool edge = (rd32(pin(PinIrq), kIntrStatus) & 1u) != 0;\n'
      '        const bool pinHigh = (rd32(pin(PinIrq), kIo) & 1u) != 0;\n'
-     '        const uint64_t pollNow = nowMs();\n'
      '        if (edge) {\n'
      '            wr32(pin(PinIrq), kIntrStatus, 0);\n'
      '            __atomic_fetch_add(&kb->mcuIrqs, 1, __ATOMIC_RELEASE);\n'
@@ -271,14 +309,20 @@ KBP_REPLS = [
      '            __atomic_fetch_add(&kb->mcuIrqs, 1, __ATOMIC_RELEASE);\n'
      '            gKbdLastInputMs = pollNow;\n'
      '            lastFallbackMs = pollNow;\n'
-     '        } else if (pollNow - lastFallbackMs >= fallbackMs) {\n'
+     '        } else if (!panelOff && (pollNow - lastFallbackMs >= 50u)) {\n'
      '            lastFallbackMs = pollNow;\n'
      '            highDrain = 0;\n'
      '            __atomic_fetch_add(&kb->mcuIrqs, 1, __ATOMIC_RELEASE);\n'
      '        } else if (!pinHigh) {\n'
      '            highDrain = 0;\n'
      '        }\n'
-     '        kb->service.step(io);\n'
+     '        if (!panelOff && kb->attached && kb->inputEnabled && kb->backlight && !gKbdBlAsleep && gKbdLastInputMs && pollNow > gKbdLastInputMs + 30000ULL) {\n'
+     '            gKbdBlAsleep = true;\n'
+     '            kb->service.statePending = true;\n'
+     '        }\n'
+     '        if (!panelOff || edge || (pinHigh && highDrain > 0u)) {\n'
+     '            kb->service.step(io);\n'
+     '        }\n'
      '        if ((rd32(pin(PinIrq), kIntrStatus) & 1u) || ((rd32(pin(PinIrq), kIo) & 1u) && highDrain < 4u)) continue;\n'
      '        const bool active = gKbdLastInputMs && (nowMs() - gKbdLastInputMs < 300u);\n'
      '        if (panelOff && !active) IOSleep(100);\n'
@@ -441,9 +485,20 @@ KBP_REPLS = [
      '    stage(7);\n'
      '    publishLid(kb->lid, kb->lid);\n'
      '    { unsigned forceAtt = gKbdProbed ? 1u : 0u; PE_parse_boot_argn("keyboard-attach", &forceAtt, sizeof forceAtt); if (forceAtt && !kb->attached) attachCover(); }\n'
+     '    publishCoverAttachment(kb->attached, (uint32_t)(native_keyboard_stats[9] & 3));\n'
      '    IOLog("[YUDI-KBD] serving att=%d probed=%d\\n", kb->attached ? 1 : 0, gKbdProbed ? 1 : 0);\n'
      '    serve();\n'
      '}'),
+    ('    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);\n'
+     '    native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;',
+     '    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);\n'
+     '    native_keyboard_stats[8] = (native_keyboard_stats[8] & ~0xff) + 0x100 + 1;\n'
+     '    publishCoverAttachment(true, (uint32_t)(native_keyboard_stats[9] & 3));'),
+    ('    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);\n'
+     '    if (IOService *hid = kb->hid) {',
+     '    if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);\n'
+     '    publishCoverAttachment(false, (uint32_t)(native_keyboard_stats[9] & 3));\n'
+     '    if (IOService *hid = kb->hid) {'),
     ('void readHall() {\n'
      '    Keyboard *kb = gKb;\n'
      '    const bool wasLid = kb->lid;\n'
@@ -459,6 +514,7 @@ KBP_REPLS = [
      '    kb->lid = !level(PinLid);\n'
      '    kb->tablet = !level(PinTablet);\n'
      '    native_keyboard_stats[9] = (native_keyboard_stats[9] & ~3) | (kb->lid ? 1 : 0) | (kb->tablet ? 2 : 0);\n'
+     '    publishCoverAttachment(kb->attached, (uint32_t)(native_keyboard_stats[9] & 3));\n'
      '    publishLid(kb->lid, kb->lid != wasLid);\n'
      '    const bool enabled = !kb->lid && !kb->tablet;'),
     ('void publishLid(bool closed, bool changed) {\n'
@@ -474,6 +530,7 @@ KBP_REPLS = [
      '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX'),
     ('    if (!readFrame()) return false;\n    bump(6);',
      '    if (!readFrame()) return false;\n'
+     '    kb->reloads = 0;\n'
      '    for (unsigned i = 0; i < 16; ++i) native_keyboard_last_frame[i] = kb->frame[i];\n'
      '    bump(6);'),
     ('    ok = control(WN8030_CMD_BACKLIGHT, on ? kb->backlight : 0) && ok;',
@@ -577,18 +634,20 @@ KBP_REPLS = [
      '            }\n'
      '            bump(7, f.kind == Wn8030Keyboard ? 1 : f.kind == Wn8030Consumer ? 0x100 : 0x10000);\n'
      '        }'),
-    ('        kb->service.step(io);',
-     '        if (kb->attached && kb->inputEnabled && kb->backlight && !gKbdBlAsleep && gKbdLastInputMs && now > gKbdLastInputMs + 30000ULL) {\n'
-     '            gKbdBlAsleep = true;\n'
-     '            kb->service.statePending = true;\n'
-     '        }\n'
-     '        kb->service.step(io);'),
     ('    bool recover() const {\n'
      '        Keyboard *kb = gKb;\n'
      '        ++kb->reloads;',
      '    bool recover() const {\n'
      '        Keyboard *kb = gKb;\n'
-     '        if (kb->reloads >= 3) { IOSleep(5000); return false; }\n'
+     '        const bool panelOff = (&native_legacy_panel_off &&\n'
+     '            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);\n'
+     '        if (panelOff) { IOSleep(200); return false; }\n'
+     '        const uint64_t now = nowMs();\n'
+     '        if (kb->reloads >= 3 && gKbdLastRecoverMs && (now - gKbdLastRecoverMs) < 30000ULL) {\n'
+     '            IOSleep(500);\n'
+     '            return false;\n'
+     '        }\n'
+     '        gKbdLastRecoverMs = now;\n'
      '        ++kb->reloads;'),
     ('    unsigned khz = 1000, backlight = 0;',
      '    unsigned khz = 400, backlight = 0;'),

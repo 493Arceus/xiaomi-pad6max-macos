@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Mark the active boot slot (boot_a / boot_b) as started successfully in GPT.
+
+Qualcomm ABL starts a newly flashed slot at most 7 times unless bit 54
+(`successful`, byte 6 = 0x7F in the 8-byte GPT partition attributes) is set.
+macOS never writes Android's A/B metadata, so without setting `successful=1`
+during installation/update the tablet eventually drops back into fastboot.
+
+Adapted from yzddmr6/onepluspad-2pro-macos `boot_slot.py` for Xiaomi Pad 6 Max 14
+(yudi, 4 KiB UFS LUN4 logical sectors, supporting both boot_a and boot_b).
+
+Safety guarantees:
+  - Validates both primary (LBA 1) and backup GPT headers and entry CRCs,
+    cross-links, identical entry tables, and non-overlapping sector ranges.
+  - Verifies the target partition (PARTN, first LBA, last LBA) matches Linux sysfs.
+  - Verifies the target slot is currently ACTIVE and the peer slot is NOT ACTIVE.
+  - Saves a verified backup of both original GPT copies before modifying a byte.
+  - Updates backup GPT first -> reads back & verifies every byte -> updates primary
+    GPT -> reads back & verifies -> re-verifies backup GPT.
+  - Rolls back any modified copy on readback mismatch; raises `Damaged` if rollback
+    itself fails so the caller halts instead of rebooting.
+"""
+from __future__ import annotations
+
+from collections import namedtuple
+from contextlib import closing
+from dataclasses import dataclass
+import mmap
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import subprocess
+import sys
+import zlib
+from typing import Callable
+
+# UEFI 2.10, tables 5.5 and 5.6.
+HEADER = struct.Struct("<8sIIIIQQQQ16sQIII")
+Header = namedtuple(
+    "Header",
+    "signature revision size crc reserved lba other first last guid entries count entry_size entries_crc",
+)
+ENTRY = struct.Struct("<16s16sQQQ72s")
+Entry = namedtuple("Entry", "kind guid first last attributes name")
+
+# Byte 6 of GPT entry attributes (offset 48 + 6 inside 128-byte GPT entry):
+# Qualcomm ABL A/B bits (edk2 QcomModulePkg PartitionTableUpdate.h):
+#   bits 48..49: priority (3)
+#   bit  50:     active (1)
+#   bits 51..53: tries remaining (7)
+#   bit  54:     successful (1)
+#   bit  55:     unbootable (0)
+# 0x3F = what `fastboot flash` leaves; 0x7F = 0x3F | (1 << 6) = successful.
+SLOT = 48 + 6
+MARKED = 0x7F
+ACTIVE = 1 << 50
+
+WARNING = (
+    "WARNING {part} is not marked as started successfully: {err}.\n"
+    "The installation is complete and the tablet starts as usual, but without the mark\n"
+    "ABL starts the slot only 7 times. If it later stops in fastboot, run:\n"
+    "  fastboot set_active {slot} && fastboot reboot\n"
+    "没能把 {part} 标记为“启动成功”：{err}。安装已完成，但无此标记时 ABL 只启动 7 次。"
+)
+DAMAGED = (
+    "Do not restart or power off the tablet: {err}. The other copy of the GPT is complete.\n"
+    "不要重启或关机：分区表有一份没能恢复，另一份完整，请保留日志并反馈。"
+)
+
+
+class Damaged(Exception):
+    """A GPT copy could not be restored after a write/readback mismatch."""
+
+
+def need(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+class Disk:
+    """Whole-sector block I/O with O_DIRECT on block devices and page-aligned mmap buffers."""
+
+    def __init__(self, path: str | os.PathLike[str], sector: int, direct: bool | None = None, *, readonly: bool = False) -> None:
+        self.path = str(path)
+        self.sector = int(sector)
+        need(self.sector >= 512 and (self.sector & (self.sector - 1)) == 0, f"invalid sector size {sector}")
+        st = os.stat(self.path)
+        use_direct = stat.S_ISBLK(st.st_mode) if direct is None else bool(direct)
+        flags = os.O_RDONLY if readonly else os.O_RDWR
+        if use_direct and hasattr(os, "O_DIRECT"):
+            flags |= os.O_DIRECT
+        self.direct = bool(use_direct and hasattr(os, "O_DIRECT"))
+        self.readonly = bool(readonly)
+        self.fd = os.open(self.path, flags)
+
+    def close(self) -> None:
+        os.close(self.fd)
+
+    def read(self, lba: int, count: int) -> bytes:
+        nbytes = count * self.sector
+        if self.direct:
+            with mmap.mmap(-1, nbytes) as buf:
+                need(os.preadv(self.fd, [buf], lba * self.sector) == nbytes, f"short read at sector {lba}")
+                return buf[:]
+        data = os.pread(self.fd, nbytes, lba * self.sector)
+        need(len(data) == nbytes, f"short read at sector {lba}")
+        return data
+
+    def write(self, lba: int, data: bytes) -> None:
+        need(len(data) % self.sector == 0, f"unaligned write length {len(data)}")
+        if self.direct:
+            with mmap.mmap(-1, len(data)) as buf:
+                buf[:] = data
+                need(os.pwrite(self.fd, buf, lba * self.sector) == len(data), f"short write at sector {lba}")
+        else:
+            need(os.pwrite(self.fd, data, lba * self.sector) == len(data), f"short write at sector {lba}")
+
+    def flush(self) -> None:
+        os.fsync(self.fd)
+
+
+@dataclass(frozen=True)
+class Copy:
+    """One of the two copies of the GPT: header sector + entry array sectors."""
+
+    header: bytes
+    entries: bytes
+
+    @property
+    def fields(self) -> Header:
+        return Header._make(HEADER.unpack_from(self.header))
+
+    def runs(self) -> tuple[tuple[int, bytes], tuple[int, bytes]]:
+        return (self.fields.entries, self.entries), (self.fields.lba, self.header)
+
+    def find(self, name: str) -> tuple[int, Entry]:
+        size = self.fields.entry_size
+        entries = [Entry._make(ENTRY.unpack_from(self.entries, i * size)) for i in range(self.fields.count)]
+        found = [
+            (number, e)
+            for number, e in enumerate(entries, 1)
+            if e.name.decode("utf-16-le", "replace").split("\0")[0] == name
+        ]
+        need(len(found) == 1, f"the GPT has {len(found)} partitions named {name}")
+        return found[0]
+
+    def slot_offset(self, number: int) -> int:
+        return (number - 1) * self.fields.entry_size + SLOT
+
+    def with_slot(self, number: int, value: int) -> "Copy":
+        entries = bytearray(self.entries)
+        entries[self.slot_offset(number)] = value & 0xFF
+        header = bytearray(self.header)
+        struct.pack_into("<I", header, 88, zlib.crc32(entries[: self.fields.count * self.fields.entry_size]) & 0xFFFFFFFF)
+        struct.pack_into("<I", header, 16, header_crc(header, self.fields.size))
+        return Copy(bytes(header), bytes(entries))
+
+    def others(self, number: int) -> tuple[bytes, bytes, bytes, bytes, bytes]:
+        """Every byte except the two CRCs and partition NUMBER's A/B slot attribute byte."""
+        at = self.slot_offset(number)
+        return (
+            self.header[:16],
+            self.header[20:88],
+            self.header[92:],
+            self.entries[:at],
+            self.entries[at + 1 :],
+        )
+
+
+def header_crc(header: bytes | bytearray, size: int) -> int:
+    return zlib.crc32(bytes(header[:16]) + bytes(4) + bytes(header[20:size])) & 0xFFFFFFFF
+
+
+def read_copy(disk: Disk, lba: int) -> Copy:
+    header = disk.read(lba, 1)
+    h = Header._make(HEADER.unpack_from(header))
+    need(
+        h.signature == b"EFI PART"
+        and HEADER.size <= h.size <= disk.sector
+        and h.crc == header_crc(header, h.size)
+        and h.lba == lba
+        and h.entry_size >= ENTRY.size
+        and h.count > 0,
+        f"the GPT header at sector {lba} is damaged",
+    )
+    size = h.count * h.entry_size
+    entries = disk.read(h.entries, -(-size // disk.sector))
+    need(h.entries_crc == (zlib.crc32(entries[:size]) & 0xFFFFFFFF), f"the GPT entries at sector {h.entries} are damaged")
+    return Copy(header, entries)
+
+
+def write_copy(disk: Disk, copy: Copy, number: int) -> None:
+    """Write ONLY the single entry sector containing partition NUMBER's slot byte and the header sector."""
+    at = copy.slot_offset(number) // disk.sector
+    disk.write(copy.fields.entries + at, copy.entries[at * disk.sector : (at + 1) * disk.sector])
+    disk.write(copy.fields.lba, copy.header)
+    disk.flush()
+
+
+def put_back(disk: Disk, copies: list[Copy], number: int) -> None:
+    for copy in copies:
+        try:
+            write_copy(disk, copy, number)
+            same = read_copy(disk, copy.fields.lba) == copy
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            raise Damaged(f"the partition table copy at sector {copy.fields.lba} could not be put back")
+
+
+def mark(
+    disk: Disk,
+    boot_part: tuple[int, int, int],
+    keep: Callable[[tuple[Copy, Copy]], None],
+    slot: str = "a",
+) -> bool:
+    """Mark `boot_<slot>` as successful (0x7F) in both GPT copies on DISK.
+
+    `boot_part` is `(part_number, first_lba, last_lba)` as reported by Linux sysfs.
+    Returns True if GPT was updated, False if already marked 0x7F.
+    Raises ValueError if pre-checks fail or if write+readback fails and rollback succeeds.
+    Raises Damaged if rollback fails.
+    """
+    need(slot in ("a", "b"), f"invalid slot {slot!r}")
+    part_name = f"boot_{slot}"
+    peer_name = "boot_b" if slot == "a" else "boot_a"
+
+    primary = read_copy(disk, 1)
+    backup = read_copy(disk, primary.fields.other)
+    need(backup.fields.other == 1, "the two GPT headers do not point at each other")
+    need(backup.entries == primary.entries, "the two copies of the GPT differ")
+    sectors = [
+        lba + i
+        for copy in (backup, primary)
+        for lba, data in copy.runs()
+        for i in range(len(data) // disk.sector)
+    ]
+    need(len(set(sectors)) == len(sectors), "the two copies of the GPT overlap")
+
+    number, entry = primary.find(part_name)
+    need((number, entry.first, entry.last) == boot_part, f"{part_name} is elsewhere in the GPT than the kernel has it")
+    need(
+        bool(entry.attributes & ACTIVE) and not bool(primary.find(peer_name)[1].attributes & ACTIVE),
+        f"slot {slot.upper()} is not the active one",
+    )
+    if primary.entries[primary.slot_offset(number)] == MARKED:
+        return False
+
+    keep((backup, primary))
+    undo: list[Copy] = []
+    try:
+        # Backup GPT first, verify readback; then primary GPT, verify readback; then re-verify backup GPT.
+        for copy, do_write in ((backup, True), (primary, True), (backup, False)):
+            undo = [copy] + [c for c in undo if c is not copy]
+            if do_write:
+                write_copy(disk, copy.with_slot(number, MARKED), number)
+            now = read_copy(disk, copy.fields.lba)
+            need(
+                now.entries[now.slot_offset(number)] == MARKED and now.others(number) == copy.others(number),
+                f"the GPT copy at sector {copy.fields.lba} reads back differently",
+            )
+    except Exception as error:
+        put_back(disk, undo, number)
+        raise ValueError(f"{error}; the partition table was put back as it was") from error
+    return True
+
+
+def save_gpt_backup(backup_dir: Path, copies: tuple[Copy, Copy]) -> None:
+    """Persist verified copies of original GPT sectors before modifying the table."""
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    for copy in copies:
+        for lba, data in copy.runs():
+            path = backup_dir / f"sector-{lba}.bin"
+            with path.open("wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            need(path.read_bytes() == data, f"backup {path.name} readback mismatch")
+
+
+def resolve_live_boot_partition(slot: str = "a", part_dir: Path = Path("/dev/disk/by-partlabel")) -> tuple[Path, int, tuple[int, int, int]]:
+    """Resolve `/dev/disk/by-partlabel/boot_<slot>` to `(parent_disk, sector_size, (partn, first_lba, last_lba))`."""
+    need(slot in ("a", "b"), f"invalid slot {slot!r}")
+    part_link = part_dir / f"boot_{slot}"
+    need(part_link.exists(), f"missing {part_link}")
+    part_dev = part_link.resolve()
+    devname = part_dev.name
+    # Strip trailing partition number (handles sde11 -> sde, nvme0n1p11 -> nvme0n1, mmcblk0p11 -> mmcblk0)
+    m = re.match(r"^(.*?(?:nvme\d+n\d+|mmcblk\d+))p(\d+)$", devname) or re.match(r"^([a-zA-Z]+)(\d+)$", devname)
+    need(m is not None, f"cannot parse parent disk from {devname}")
+    parent_name, partn_str = m.group(1), m.group(2)
+
+    sys_part = Path(f"/sys/class/block/{devname}")
+    sys_disk = Path(f"/sys/class/block/{parent_name}")
+    need(sys_part.is_dir() and sys_disk.is_dir(), f"missing sysfs nodes for {devname}/{parent_name}")
+
+    uevent_map = {}
+    uevent_file = sys_part / "uevent"
+    if uevent_file.is_file():
+        for line in uevent_file.read_text(errors="ignore").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                uevent_map[k] = v
+    partn = int(uevent_map.get("PARTN", partn_str))
+    sector = int((sys_disk / "queue" / "logical_block_size").read_text().strip())
+    # Linux sysfs `start` and `size` are always expressed in 512-byte units regardless of logical_block_size.
+    start_512 = int((sys_part / "start").read_text().strip())
+    size_512 = int((sys_part / "size").read_text().strip())
+    need((start_512 * 512) % sector == 0 and (size_512 * 512) % sector == 0, "partition bounds not aligned to sector size")
+    first_lba = (start_512 * 512) // sector
+    count_lba = (size_512 * 512) // sector
+    return Path("/dev") / parent_name, sector, (partn, first_lba, first_lba + count_lba - 1)
+
+
+def mark_boot_slot(slot: str = "a", backup_dir: Path | None = None) -> tuple[bool, str]:
+    """Live helper called by yudi_assemble.py after flashing `boot_<slot>`.
+
+    Returns `(marked_ok, message)`. Re-raises `Damaged` so caller never reboots on corrupted GPT.
+    """
+    part_name = f"boot_{slot}"
+    try:
+        disk_path, sector, boot_part = resolve_live_boot_partition(slot)
+        subprocess.run(["blockdev", "--setrw", str(disk_path)], check=False)
+        bdir = backup_dir or Path("/tmp/yudi-work/gpt-backup")
+        with closing(Disk(disk_path, sector)) as disk:
+            written = mark(disk, boot_part, lambda copies: save_gpt_backup(bdir, copies), slot=slot)
+        if written:
+            return True, f"{part_name} marked successful (0x7F) in both GPT copies on {disk_path}"
+        return True, f"{part_name} already marked successful (0x7F); GPT unchanged"
+    except Damaged:
+        raise
+    except Exception as err:
+        return False, WARNING.format(part=part_name, slot=slot, err=err)
+
+
+def main(argv: list[str]) -> int:
+    slot = argv[1] if len(argv) > 1 else "a"
+    try:
+        ok, msg = mark_boot_slot(slot)
+        print(msg, flush=True)
+        return 0 if ok else 0  # Non-fatal warning matches upstream erhai installer policy
+    except Damaged as err:
+        print(DAMAGED.format(err=err), file=sys.stderr, flush=True)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

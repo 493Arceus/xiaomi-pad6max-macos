@@ -9,7 +9,7 @@ if [ -z "$FB" ]; then
 fi
 if [ ! -f "$IMG" ]; then
   echo "[DOWNLOAD] Fetching yudi-installer.img (~96 MB)..."
-  URL="https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/yudi-installer.img"
+  URL="https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.1.0/yudi-installer.img"
   DL_OK=0
   for PREFIX in "" "https://ghfast.top/" "https://gh-proxy.org/"; do
     if curl -fSL --connect-timeout 15 --retry 2 -o "$IMG.tmp" "${PREFIX}${URL}"; then
@@ -19,7 +19,7 @@ if [ ! -f "$IMG" ]; then
     rm -f "$IMG.tmp"
   done
   if [ "$DL_OK" != "1" ]; then
-    echo "[ERROR] Download failed. Please download yudi-installer.img manually from GitHub Release v1.0.2."
+    echo "[ERROR] Download failed. Please download yudi-installer.img manually from GitHub Release v1.1.0."
     exit 1
   fi
   mv -f "$IMG.tmp" "$IMG"

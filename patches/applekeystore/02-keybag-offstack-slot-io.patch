@@ -1,0 +1,129 @@
+diff --git a/NativeKeyStoreEvents.cpp b/NativeKeyStoreEvents.cpp
+index f1181dd..a297f69 100644
+--- a/NativeKeyStoreEvents.cpp
++++ b/NativeKeyStoreEvents.cpp
+@@ -394,13 +394,22 @@ IOReturn refKeyCall(IOExternalMethodArguments *args) {
+         wrapStream,
+         refKeyRandomBytes,
+     };
+-    uint8_t outRaw[3584];
+-    unixnu::aks_refkey::DerBuf outBuf{outRaw, sizeof outRaw};
++    constexpr size_t kOutCap = 3584;
++    uint8_t *heapRaw = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(kOutCap));
++#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
++    if (!heapRaw) return kIOReturnNoMemory;
++    uint8_t *outRaw = heapRaw;
++#else
++    uint8_t hostFallback[kOutCap];
++    uint8_t *outRaw = heapRaw ? heapRaw : hostFallback;
++#endif
++    unixnu::aks_refkey::DerBuf outBuf{outRaw, kOutCap};
+     int32_t bag = static_cast<int32_t>(static_cast<uint32_t>(args->scalarInput[0]));
+     int32_t rc = unixnu::aks_refkey::handleRefKeyMethod(
+         crypto, bag, static_cast<const uint8_t *>(args->structureInput), args->structureInputSize, outBuf);
+     if (rc != unixnu::aks_refkey::kReturnSuccess) {
+-        unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);
++        unixnu::aks_refkey::wipeBytes(outRaw, kOutCap);
++        if (heapRaw) native_aks_keybag_free_scratch(heapRaw, kOutCap);
+         return static_cast<IOReturn>(rc);
+     }
+     IOReturn writeRc = kIOReturnSuccess;
+@@ -411,7 +420,8 @@ IOReturn refKeyCall(IOExternalMethodArguments *args) {
+     } else {
+         args->structureOutputSize = 0;
+     }
+-    unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);
++    unixnu::aks_refkey::wipeBytes(outRaw, kOutCap);
++    if (heapRaw) native_aks_keybag_free_scratch(heapRaw, kOutCap);
+     return writeRc;
+ }
+ 
+diff --git a/NativeKeyStoreKeybag.h b/NativeKeyStoreKeybag.h
+index e851df2..6015b07 100644
+--- a/NativeKeyStoreKeybag.h
++++ b/NativeKeyStoreKeybag.h
+@@ -336,12 +336,14 @@ class KeybagEngine {
+     }
+ 
+     bool persistLocked(const KeybagCallbacks &cb, const SlotImage &next, uint32_t &targetSlot) const {
+-        if (!cb.writeSlot) return false;
++        if (!cb.writeSlot || !cb.allocScratch || !cb.freeScratch) return false;
+         targetSlot = (generation_ == 0u) ? 0u : (1u - activeSlot_);
+-        uint8_t raw[kSlotSize];
++        uint8_t *raw = static_cast<uint8_t *>(cb.allocScratch(cb.ctx, kSlotSize));
++        if (!raw) return false;
+         next.encode(raw);
+         const bool ok = cb.writeSlot(cb.ctx, targetSlot, raw);
+-        aks_crypto::wipeMemory(raw, sizeof raw);
++        aks_crypto::wipeMemory(raw, kSlotSize);
++        cb.freeScratch(cb.ctx, raw, kSlotSize);
+         return ok;
+     }
+ 
+@@ -524,14 +526,19 @@ public:
+ 
+     // Wipes both slots and returns to clean passwordless state (passcode_reset=1 recovery).
+     int32_t reset(const KeybagCallbacks &cb) {
++        uint8_t *zeros = nullptr;
++        if (cb.writeSlot) {
++            if (!cb.allocScratch || !cb.freeScratch) return kStatusNoMemory;
++            zeros = static_cast<uint8_t *>(cb.allocScratch(cb.ctx, kSlotSize));
++            if (!zeros) return kStatusNoMemory;
++        }
+         clearSecretsLocked();
+         slot_.clear();
+         if (cb.writeSlot) {
+-            uint8_t zeros[kSlotSize];
+-            memset(zeros, 0, sizeof zeros);
+-            if (!cb.writeSlot(cb.ctx, 0u, zeros) || !cb.writeSlot(cb.ctx, 1u, zeros)) {
+-                return kStatusError;
+-            }
++            memset(zeros, 0, kSlotSize);
++            const bool ok = cb.writeSlot(cb.ctx, 0u, zeros) && cb.writeSlot(cb.ctx, 1u, zeros);
++            cb.freeScratch(cb.ctx, zeros, kSlotSize);
++            if (!ok) return kStatusError;
+         }
+         initialized_ = true;
+         corrupted_ = false;
+diff --git a/NativeKeyStoreKeybagFile.h b/NativeKeyStoreKeybagFile.h
+index 025b9e2..9bd1d9b 100644
+--- a/NativeKeyStoreKeybagFile.h
++++ b/NativeKeyStoreKeybagFile.h
+@@ -11,6 +11,7 @@
+ #include "NativeKeyStoreKeybag.h"
+ 
+ #if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)
++#include <IOKit/IOLib.h>
+ #include <sys/errno.h>
+ #include <sys/fcntl.h>
+ #include <sys/mount.h>
+@@ -133,15 +134,20 @@ inline int writeSlot(dev_t expectedDev, uint32_t slotIndex,
+     uint64_t sz = 0;
+     err = checkVnode(vp, ctx, expectedDev, true, sz);
+     if (!err && sz == 0u) {
+-        uint8_t zeros[unixnu::aks_keybag::kSlotSize];
+-        memset(zeros, 0, sizeof zeros);
+-        int resid = 0;
+-        for (uint32_t s = 0; s < 2u && !err; ++s) {
+-            err = vn_rdwr(UIO_WRITE, vp, reinterpret_cast<char *>(zeros),
+-                          static_cast<int>(sizeof zeros),
+-                          static_cast<off_t>(s) * static_cast<off_t>(sizeof zeros),
+-                          UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+-            if (!err && resid != 0) err = EIO;
++        uint8_t *zeros = static_cast<uint8_t *>(IOMallocData(unixnu::aks_keybag::kSlotSize));
++        if (!zeros) {
++            err = ENOMEM;
++        } else {
++            memset(zeros, 0, unixnu::aks_keybag::kSlotSize);
++            int resid = 0;
++            for (uint32_t s = 0; s < 2u && !err; ++s) {
++                err = vn_rdwr(UIO_WRITE, vp, reinterpret_cast<char *>(zeros),
++                              static_cast<int>(unixnu::aks_keybag::kSlotSize),
++                              static_cast<off_t>(s) * static_cast<off_t>(unixnu::aks_keybag::kSlotSize),
++                              UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++                if (!err && resid != 0) err = EIO;
++            }
++            IOFreeData(zeros, unixnu::aks_keybag::kSlotSize);
+         }
+     }
+     if (!err) {

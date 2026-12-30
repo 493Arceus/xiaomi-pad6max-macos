@@ -21,18 +21,25 @@ import struct
 import subprocess
 import sys
 import tarfile
+import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, "/opt/yudi")
 sys.path.insert(0, "/opt/yudi/scripts")
+import boot_slot  # noqa: E402
 from build_yudi_v15_addon import STRIPPED_LEGACY_PLISTS, build_hidpi_override_xml, read_addon, write_addon  # noqa: E402
 
-RELEASE_BASE = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2"
-RELEASE_FALLBACK = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.1"
+RELEASE_BASE = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.1.0"
+RELEASE_FALLBACK = "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2"
 GITHUB_MIRRORS = ("", "https://ghfast.top/", "https://gh-proxy.org/")
 IPSW_URL = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
 WORK = Path("/tmp/yudi-work")
@@ -61,32 +68,171 @@ SHNG_VOLUMES = [
      54525952, 17411604480, 17602445312, 425984,
      "797bb1e07e354e80e75d3be2658d8f586b343dbdc05cb93cb880e772ab0d23d1"),
 ]
-STAGE153_KERNEL_ARGS = (
+V110_KERNEL_ARGS = (
     "kt_fixed_zones=120 use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 "
     "offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 "
     "offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 "
-    "offline-legacy-transfer=1 offline-legacy-phase=4 aks=1 uefi-watchdog=0 offline-hid-input=1 "
+    "offline-legacy-transfer=1 offline-legacy-phase=4 aks=1 uefi-watchdog=0 cdsp=0 cam=0 offline-hid-input=1 "
     "offline-hid-home=1 touch=4 touch-hid=1 touch-poll=1 keyboard=1 keyboard-rails=1 keyboard-hall=1 "
-    "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 dpu-vblank=0 cpufreq=4 "
-    "cpufreq-mem-bcm=1 cpufreq-e-min=691 vsync=120 vsync-fixed=1 gpu-dcvs=1 gpu-import-rw-coherent=1 "
-    "ir3-debug=noaliastex yudi-cdc=1 yudi-cdc-smmu=1 timebase-hz=24000000 smp=1 armcpu-spi-ipi=1 "
-    "armcpu-self-ipi=1 data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 gpu-power=9 gpu-ttbr=2 "
+    "backlight=1 panel-esd=1 wifi=1 wifi-smmu=1 dpu=2 dpu-scanout=2 cpufreq=4 "
+    "vsync=120 vsync-fixed=1 gpu-dcvs=1 gpu-import-rw-coherent=1 "
+    "ir3-debug=noaliastex yudi-cdc=1 yudi-cdc-smmu=1 smp=1 "
+    "data-persist=2 apfs-boot-shim=1 ethernet=1 no-lc=1 gpu-power=9 gpu-turnip=1 "
     "gpu-metal=1 fb-gpu=1 fb-bgra=1 fb-half=2 gpu-addon=1 ci-mps=0 ca-triple-buffer=1 buttons=1 "
-    "platform-sleep=0 bluetooth=1 slpi=1 cdsp=1 cam=1"
+    "platform-sleep=0 bluetooth=1 slpi=1"
 )
+# Backwards-compatible alias for unit tests and callers
+STAGE153_KERNEL_ARGS = V110_KERNEL_ARGS
+SHNGROOT_TOTAL_BYTES = 17603493888
+SHNGDATA_RESERVE_MIB = 1024
+SHNGDATA_GUARD_BLOCKS = 1024
+BOOT_PARTITION_MAX_BYTES = 201_326_592  # 192 MiB on Xiaomi Pad 6 Max 14 (yudi) boot_a/boot_b
+
+
+class MonotonicReporter:
+    """Wraps a UI progress callback so percent never regresses backward."""
+
+    def __init__(self, report_fn) -> None:
+        self._report = report_fn
+        self._lock = threading.Lock()
+        self.max_pct = 0
+
+    def __call__(
+        self,
+        step_id: str,
+        percent: int,
+        done_b: int = 0,
+        total_b: int = 0,
+        rate_bps: int | None = None,
+        eta_s: int | None = None,
+    ) -> None:
+        if self._report is None:
+            return
+        with self._lock:
+            clamped = max(0, min(100, int(percent)))
+            if clamped < self.max_pct:
+                clamped = self.max_pct
+            else:
+                self.max_pct = clamped
+            self._report(step_id, clamped, done_b, total_b, rate_bps, eta_s)
+
+
+def write_all(f, data: bytes | bytearray | memoryview) -> None:
+    """Loop unbuffered RawIOBase.write() until every byte is written (prevents silent short writes)."""
+    view = memoryview(data)
+    while view:
+        n = f.write(view)
+        if n is None or n <= 0:
+            raise OSError(f"Short write on {getattr(f, 'name', '<stream>')} ({len(view)} bytes remaining)")
+        view = view[n:]
+
+
+def official_apple_url(url: str) -> str:
+    """Enforce that Apple IPSW requests and any HTTP redirects stay strictly on official Apple HTTPS hosts."""
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    if (
+        parsed.scheme != "https"
+        or parsed.username
+        or parsed.password
+        or parsed.port not in (None, 443)
+        or not (
+            host in ("apple.com", "cdn-apple.com")
+            or host.endswith(".apple.com")
+            or host.endswith(".cdn-apple.com")
+        )
+    ):
+        raise ValueError(f"not an official Apple HTTPS URL: {url}")
+    return url
+
+
+class AppleRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        official_apple_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class HttpRangeFile:
-    """Minimal seekable HTTP Range reader for zipfile over Apple CDN HTTPS."""
+    """Buffered seekable HTTP Range reader with Apple-only redirect guard, partial resume & stalled-edge recovery."""
 
-    def __init__(self, url: str) -> None:
-        if not url.startswith("https://updates.cdn-apple.com/"):
-            raise ValueError(f"not an official Apple HTTPS URL: {url}")
+    READAHEAD_BYTES = 8 << 20      # 8 MiB read-ahead collapses 8,000+ ZIP_DEFLATED 4 KB reads into ~7 requests
+    READ_CHUNK_BYTES = 256 << 10   # 256 KiB inner read for responsive stall detection & progress updates
+    STALL_CHECK_S = 15.0           # Abort truly throttled CDN edges (e.g. 19 KB/s) after 15 s
+    MIN_RATE_BPS = 32 * 1024       # 32 KiB/s per worker (= 128 KiB/s aggregate across 4 workers; safe on 500 KiB/s Wi-Fi)
+    MAX_RETRIES = 8
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        size: int | None = None,
+        opener=None,
+        readahead_bytes: int | None = None,
+        stall_check_s: float | None = None,
+        min_rate_bps: int | None = None,
+        max_retries: int | None = None,
+        retry_sleep_s: float | None = None,
+        cancel_evt=None,
+    ) -> None:
+        official_apple_url(url)
         self.url = url
-        req = urllib.request.Request(self.url, method="HEAD", headers={"User-Agent": "yudi-installer/1.0"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            self.size = int(r.headers["Content-Length"])
+        self._opener = opener or urllib.request.build_opener(AppleRedirect()).open
+        self.readahead_bytes = self.READAHEAD_BYTES if readahead_bytes is None else int(readahead_bytes)
+        self.stall_check_s = self.STALL_CHECK_S if stall_check_s is None else float(stall_check_s)
+        self.min_rate_bps = self.MIN_RATE_BPS if min_rate_bps is None else int(min_rate_bps)
+        self.max_retries = self.MAX_RETRIES if max_retries is None else int(max_retries)
+        self._retry_sleep_s = retry_sleep_s
+        self.cancel_evt = cancel_evt
+        if size is None:
+            self.size = self._probe_size()
+        else:
+            self.size = int(size)
         self.pos = 0
+        self._buf = b""
+        self._buf_start = 0
+        self._buf_end = 0
+
+    def _probe_size(self) -> int:
+        """Resolve exact remote byte length via retried HEAD with Range: bytes=0-0 fallback."""
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries):
+            if self.cancel_evt and self.cancel_evt.is_set():
+                raise RuntimeError("用户取消了下载")
+            try:
+                req = urllib.request.Request(
+                    self.url, method="HEAD", headers={"User-Agent": "yudi-installer/1.1", "Accept-Encoding": "identity"}
+                )
+                with self._opener(req, timeout=30) as r:
+                    cl = r.headers.get("Content-Length")
+                    if cl and int(cl) > 0:
+                        return int(cl)
+                # HEAD omitted Content-Length: fall back to 1-byte Range probe
+                req2 = urllib.request.Request(
+                    self.url,
+                    headers={"Range": "bytes=0-0", "User-Agent": "yudi-installer/1.1", "Accept-Encoding": "identity"},
+                )
+                with self._opener(req2, timeout=30) as r2:
+                    st2 = getattr(r2, "status", None)
+                    if st2 is None and hasattr(r2, "getcode"):
+                        st2 = r2.getcode()
+                    cr = r2.headers.get("Content-Range") or ""
+                    m = re.match(r"^bytes\s+0-0/(\d+)$", cr.strip())
+                    if st2 == 206 and m:
+                        return int(m.group(1))
+                    raise OSError(f"Apple CDN probe returned status={st2}, Content-Range={cr!r}")
+            except urllib.error.HTTPError as e:
+                last_err = e
+                if 400 <= e.code < 500 and e.code != 429:
+                    raise
+            except Exception as e:
+                last_err = e
+                if self.cancel_evt and self.cancel_evt.is_set():
+                    raise
+            if attempt + 1 < self.max_retries:
+                delay = self._retry_sleep_s if self._retry_sleep_s is not None else min(8.0, 1.5 * (attempt + 1))
+                if delay > 0:
+                    time.sleep(delay)
+        raise RuntimeError(f"Apple CDN HEAD/Range size probe failed: {last_err}") from last_err
 
     def seekable(self) -> bool:
         return True
@@ -106,26 +252,111 @@ class HttpRangeFile:
     def tell(self) -> int:
         return self.pos
 
+    def fetch_range(self, start: int, end: int, *, cancel_evt=None, on_bytes=None) -> bytes:
+        """Fetch exact inclusive byte range [start, end] with strict 206 validation, partial resume & stall recovery."""
+        want = end - start + 1
+        if want <= 0:
+            return b""
+        cancel = cancel_evt or self.cancel_evt
+        got = bytearray()
+        last_err: Exception | None = None
+        for attempt in range(self.max_retries):
+            if cancel and cancel.is_set():
+                raise RuntimeError("用户取消了下载")
+            cur_start = start + len(got)
+            if cur_start > end:
+                return bytes(got)
+            attempt_got = 0
+            t0 = time.monotonic()
+            try:
+                headers = {
+                    "Range": f"bytes={cur_start}-{end}",
+                    "User-Agent": "yudi-installer/1.1",
+                    "Accept-Encoding": "identity",
+                }
+                if attempt > 0:
+                    headers["Connection"] = "close"
+                req = urllib.request.Request(self.url, headers=headers)
+                with self._opener(req, timeout=30) as r:
+                    status = getattr(r, "status", None)
+                    if status is None and hasattr(r, "getcode"):
+                        status = r.getcode()
+                    if status != 206:
+                        raise OSError(f"Expected HTTP 206 Partial Content for bytes={cur_start}-{end}, got status={status}")
+                    cr = (r.headers.get("Content-Range") or "").strip() if hasattr(r, "headers") else ""
+                    if not cr.startswith(f"bytes {cur_start}-"):
+                        raise OSError(f"Missing/unexpected Content-Range {cr!r} for bytes={cur_start}-{end}")
+                    while len(got) < want:
+                        if cancel and cancel.is_set():
+                            raise RuntimeError("用户取消了下载")
+                        piece = r.read(min(self.READ_CHUNK_BYTES, want - len(got)))
+                        if not piece:
+                            break
+                        got.extend(piece)
+                        attempt_got += len(piece)
+                        if on_bytes:
+                            on_bytes(len(piece))
+                        elapsed = time.monotonic() - t0
+                        if (
+                            (end - cur_start + 1) >= (1 << 20)
+                            and elapsed >= self.stall_check_s
+                            and (attempt_got / elapsed) < self.min_rate_bps
+                        ):
+                            raise TimeoutError(
+                                f"Apple CDN edge stalled ({attempt_got / elapsed / 1024:.1f} KiB/s < "
+                                f"{self.min_rate_bps / 1024:.0f} KiB/s after {elapsed:.1f}s)"
+                            )
+                if len(got) == want:
+                    return bytes(got)
+                raise OSError(f"Short HTTP Range read: got {len(got)}/{want} bytes at {start}..{end}")
+            except urllib.error.HTTPError as e:
+                last_err = e
+                if 400 <= e.code < 500 and e.code != 429:
+                    raise
+            except Exception as e:
+                last_err = e
+                if cancel and cancel.is_set():
+                    raise
+            if attempt + 1 < self.max_retries:
+                delay = self._retry_sleep_s if self._retry_sleep_s is not None else min(8.0, 1.5 * (attempt + 1))
+                if delay > 0:
+                    time.sleep(delay)
+        raise RuntimeError(f"Apple CDN Range read failed at {start}..{end} (got {len(got)}/{want}): {last_err}") from last_err
+
     def read(self, n: int = -1) -> bytes:
         if self.pos >= self.size:
             return b""
-        end = self.size - 1 if n < 0 else min(self.size - 1, self.pos + n - 1)
-        last_err = None
-        for attempt in range(4):
-            try:
-                req = urllib.request.Request(
-                    self.url,
-                    headers={"Range": f"bytes={self.pos}-{end}", "User-Agent": "yudi-installer/1.0"},
-                )
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    data = r.read()
-                self.pos += len(data)
-                return data
-            except Exception as e:
-                last_err = e
-                if attempt < 3:
-                    time.sleep(2 * (attempt + 1))
-        raise RuntimeError(f"Apple CDN Range read failed at {self.pos}: {last_err}") from last_err
+        if n < 0:
+            want = self.size - self.pos
+        elif n == 0:
+            return b""
+        else:
+            want = min(n, self.size - self.pos)
+
+        # Serve directly from read-ahead buffer whenever pos falls inside cached span
+        if self._buf_start <= self.pos < self._buf_end:
+            rel = self.pos - self._buf_start
+            avail = self._buf_end - self.pos
+            if want <= avail:
+                out = self._buf[rel : rel + want]
+                self.pos += want
+                return out
+
+        # For sequential small reads (e.g. ZipExtFile reading 4 KiB..64 KiB on ZIP_DEFLATED App DMG),
+        # fill an 8 MiB read-ahead window in one Range request.
+        if want < self.readahead_bytes:
+            fetch_len = min(self.size - self.pos, self.readahead_bytes)
+            data = self.fetch_range(self.pos, self.pos + fetch_len - 1)
+            self._buf = data
+            self._buf_start = self.pos
+            self._buf_end = self.pos + len(data)
+            out = data[:want]
+            self.pos += len(out)
+            return out
+
+        data = self.fetch_range(self.pos, self.pos + want - 1)
+        self.pos += len(data)
+        return data
 
 
 def parse_im4p_payload(raw: bytes) -> bytes:
@@ -177,13 +408,45 @@ def decompress_im4p_lzfse(im4p_path: Path, out_path: Path, max_out: int) -> Path
 
 
 def current_slot() -> str:
-    cmdline = Path("/run/yudi/cmdline").read_text(errors="ignore") if Path("/run/yudi/cmdline").is_file() else ""
-    for tok in cmdline.split():
-        if tok.startswith("androidboot.slot_suffix=_"):
-            s = tok.split("_", 1)[1].strip()
-            if s in ("a", "b"):
-                return s
-    return "a"
+    for p in (Path("/run/yudi/cmdline"), Path("/proc/cmdline")):
+        if not p.is_file():
+            continue
+        cmdline = p.read_text(errors="ignore")
+        for tok in cmdline.split():
+            if tok.startswith("androidboot.slot_suffix=_"):
+                s = tok.split("_", 1)[1].strip()
+                if s in ("a", "b"):
+                    return s
+    # Fallback: read-only inspect live GPT ACTIVE bits on boot_a vs boot_b (trying primary then backup GPT)
+    active: list[str] = []
+    try:
+        disk_path = None
+        sector = 0
+        for probe_slot in ("a", "b"):
+            try:
+                disk_path, sector, _ = boot_slot.resolve_live_boot_partition(probe_slot, part_dir=PART_DIR)
+                break
+            except Exception:
+                continue
+        if disk_path is None:
+            raise RuntimeError("neither boot_a nor boot_b found under by-partlabel")
+        with closing(boot_slot.Disk(disk_path, sector, direct=False, readonly=True)) as disk:
+            try:
+                gpt = boot_slot.read_copy(disk, 1)
+            except Exception:
+                disk_bytes = os.lseek(disk.fd, 0, os.SEEK_END)
+                if disk_bytes < sector * 2:
+                    raise
+                gpt = boot_slot.read_copy(disk, (disk_bytes // sector) - 1)
+        for s in ("a", "b"):
+            _, ent = gpt.find(f"boot_{s}")
+            if ent.attributes & boot_slot.ACTIVE:
+                active.append(s)
+    except Exception as err:
+        raise RuntimeError(f"Unable to determine active A/B slot from cmdline or GPT: {err}") from err
+    if len(active) == 1:
+        return active[0]
+    raise RuntimeError(f"Ambiguous active A/B slot in GPT (active={active}); refusing to guess boot slot")
 
 
 def extract_stock_dtb_from_vendor_boot(slot: str, out_dtb: Path) -> Path:
@@ -378,11 +641,22 @@ def fetch_github_prebuilts(work: Path, need_userland: bool = True, report=None, 
     }
 
 
-def extract_ipsw_member(zf: zipfile.ZipFile, member: str, dest: Path, report=None, cancel_evt=None, base_done=0, grand_total=1) -> Path:
+def extract_ipsw_member(
+    zf: zipfile.ZipFile,
+    member: str,
+    dest: Path,
+    report=None,
+    cancel_evt=None,
+    base_done: int = 0,
+    grand_total: int = 1,
+    pct_start: int = 10,
+    pct_end: int = 14,
+) -> Path:
     info = zf.getinfo(member)
     dest.parent.mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
     done = 0
+    span = max(0, pct_end - pct_start)
     with zf.open(info) as src, dest.open("wb") as dst:
         while True:
             if cancel_evt and cancel_evt.is_set():
@@ -390,22 +664,109 @@ def extract_ipsw_member(zf: zipfile.ZipFile, member: str, dest: Path, report=Non
             chunk = src.read(2 << 20)
             if not chunk:
                 break
-            dst.write(chunk)
+            write_all(dst, chunk)
             done += len(chunk)
             if report:
                 dt = max(0.5, time.monotonic() - t0)
                 rate = int(done / dt)
-                pct = 10 + int(55 * (base_done + done) / max(1, grand_total))
+                frac = min(1.0, done / max(1, info.file_size))
+                pct = pct_start + int(span * frac)
                 rem = max(0, grand_total - (base_done + done))
                 eta = int(rem / rate) if rate > 0 else None
                 report("download", pct, base_done + done, grand_total, rate, eta)
     return dest
 
 
-def stream_ipsw_member_to_dev(zf: zipfile.ZipFile, member: str, dev: Path, offset: int, report=None, cancel_evt=None, base_done=0, grand_total=1) -> int:
-    """Stream a large IPSW member straight to a block device offset (avoids tmpfs RAM exhaustion)."""
+def stream_ipsw_member_to_dev(
+    zf: zipfile.ZipFile,
+    member: str,
+    dev: Path,
+    offset: int,
+    report=None,
+    cancel_evt=None,
+    base_done: int = 0,
+    grand_total: int = 1,
+    pct_start: int = 14,
+    pct_end: int = 75,
+    rf: HttpRangeFile | None = None,
+    workers: int = 4,
+    piece_bytes: int = 8 << 20,
+) -> int:
+    """Stream a large IPSW member straight to a block device offset (avoids tmpfs RAM exhaustion).
+
+    For ZIP_STORED members backed by HttpRangeFile (OS, SystemOS), uses a 4-worker parallel 8 MiB
+    sliding-window prefetcher (modeled after liuqin apple.py Remote) for maximum Apple CDN throughput
+    and automatic stalled-edge recovery. For ZIP_DEFLATED members (App), streams through HttpRangeFile's
+    8 MiB read-ahead buffer so ZipExtFile never issues thousands of tiny Range requests.
+    """
     info = zf.getinfo(member)
+    total_sz = info.file_size
     t0 = time.monotonic()
+    span = max(0, pct_end - pct_start)
+
+    if rf is not None and info.compress_type == zipfile.ZIP_STORED and total_sz > 0:
+        # Resolve exact local data offset inside the remote ZIP archive
+        lfh = rf.fetch_range(info.header_offset, info.header_offset + 29, cancel_evt=cancel_evt)
+        if lfh[:4] != b"PK\x03\x04":
+            raise RuntimeError(f"Bad ZIP local file header for {member}")
+        fname_len, extra_len = struct.unpack_from("<HH", lfh, 26)
+        data_start = info.header_offset + 30 + fname_len + extra_len
+
+        rx_lock = threading.Lock()
+        rx_bytes = 0
+        last_ui = 0.0
+
+        def on_rx(n: int) -> None:
+            nonlocal rx_bytes, last_ui
+            if not report:
+                return
+            now = time.monotonic()
+            with rx_lock:
+                rx_bytes += n
+                if now - last_ui < 0.35 and rx_bytes < total_sz:
+                    return
+                last_ui = now
+                cur = min(rx_bytes, total_sz)
+            dt = max(0.5, now - t0)
+            rate = int(cur / dt)
+            pct = pct_start + int(span * (cur / max(1, total_sz)))
+            rem = max(0, grand_total - (base_done + cur))
+            eta = int(rem / rate) if rate > 0 else None
+            report("download", pct, base_done + cur, grand_total, rate, eta)
+
+        ahead = max(workers + 2, 6)
+        done = 0
+        asked = 0
+        pending = deque()
+        with ThreadPoolExecutor(max_workers=workers) as pool, dev.open("r+b", buffering=0) as dst:
+            dst.seek(offset)
+            try:
+                while done < total_sz:
+                    if cancel_evt and cancel_evt.is_set():
+                        raise RuntimeError("用户取消了下载")
+                    while len(pending) < ahead and asked < total_sz:
+                        sz = min(piece_bytes, total_sz - asked)
+                        s = data_start + asked
+                        e = s + sz - 1
+                        pending.append(pool.submit(rf.fetch_range, s, e, cancel_evt=cancel_evt, on_bytes=on_rx))
+                        asked += sz
+                    chunk = pending.popleft().result()
+                    write_all(dst, chunk)
+                    done += len(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+            except BaseException:
+                for fut in pending:
+                    fut.cancel()
+                raise
+        if report:
+            dt = max(0.5, time.monotonic() - t0)
+            rate = int(done / dt)
+            rem = max(0, grand_total - (base_done + done))
+            report("download", pct_end, base_done + done, grand_total, rate, int(rem / rate) if rate > 0 else None)
+        return done
+
+    # Fallback path (ZIP_DEFLATED App DMG or local ZipFile): uses buffered HttpRangeFile read-ahead
     done = 0
     with zf.open(info) as src, dev.open("r+b", buffering=0) as dst:
         dst.seek(offset)
@@ -415,12 +776,12 @@ def stream_ipsw_member_to_dev(zf: zipfile.ZipFile, member: str, dev: Path, offse
             chunk = src.read(4 << 20)
             if not chunk:
                 break
-            dst.write(chunk)
+            write_all(dst, chunk)
             done += len(chunk)
             if report:
                 dt = max(0.5, time.monotonic() - t0)
                 rate = int(done / dt)
-                pct = 10 + int(55 * (base_done + done) / max(1, grand_total))
+                pct = pct_start + int(span * min(1.0, done / max(1, total_sz)))
                 rem = max(0, grand_total - (base_done + done))
                 eta = int(rem / rate) if rate > 0 else None
                 report("download", pct, base_done + done, grand_total, rate, eta)
@@ -429,8 +790,183 @@ def stream_ipsw_member_to_dev(zf: zipfile.ZipFile, member: str, dev: Path, offse
     return done
 
 
-def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, cancel_evt) -> Path:
-    """Download/decrypt OS, SystemOS, App directly onto userdata, vroot-hash & sign with fresh RSA-3072 key."""
+def build_shngroot_v2_header(
+    window_entries: list[tuple[str, int, int, bytes]],
+    object_entries: list[tuple[str, int, int, bytes]],
+    total_img_bytes: int = SHNGROOT_TOTAL_BYTES,
+) -> bytes:
+    """Pack exact 4096-byte SHNGROOT v2 manifest matching UniXNU NativeUfs / userdata.py.
+
+    Format (little-endian):
+      0..23     "SHNGROOT", u32 version=2, u32 count, u64 image_bytes
+      24 + 128*i  128-byte entry: <32sQQII32s40s
+                  {name[32], offset, size, block_size, flags, sha256[32], reserved[40]}
+                  windows: block_size=512, flags=1; data objects (.vroot): block_size=4096, flags=3
+      4064..4095  SHA-256 of bytes 0..4063
+    """
+    rows = [(e, 512, 1) for e in window_entries] + [(e, 4096, 3) for e in object_entries]
+    if not rows or len(rows) > 8 or len(window_entries) > 4 or len(object_entries) > 4:
+        raise ValueError(f"Invalid SHNGROOT v2 entry counts: windows={len(window_entries)}, objects={len(object_entries)}")
+    shng = bytearray(4096)
+    struct.pack_into("<8sIIQ", shng, 0, b"SHNGROOT", 2, len(rows), total_img_bytes)
+    for idx, ((ename, eoff, esz, esha), blk, flg) in enumerate(rows):
+        raw_name = ename.encode("ascii")
+        if not raw_name or len(raw_name) > 31:
+            raise ValueError(f"Invalid SHNGROOT entry name: {ename!r}")
+        if len(esha) != 32:
+            raise ValueError(f"Invalid SHA-256 digest length for {ename}: {len(esha)}")
+        struct.pack_into(
+            "<32sQQII32s40s",
+            shng,
+            24 + 128 * idx,
+            raw_name.ljust(32, b"\x00"),
+            eoff,
+            esz,
+            blk,
+            flg,
+            esha,
+            bytes(40),
+        )
+    shng[4064:4096] = hashlib.sha256(shng[:4064]).digest()
+    return bytes(shng)
+
+
+def verify_shngroot_v2_header(hdr: bytes, expected_total: int = SHNGROOT_TOTAL_BYTES) -> list[dict]:
+    """Strict SHNGROOT v2 structural + SHA-256 + bounds validator mirroring NativeUfs RootLayout.h."""
+    if len(hdr) != 4096 or hdr[:8] != b"SHNGROOT":
+        raise RuntimeError("SHNGROOT v2 verification failed: bad magic or length")
+    ver, cnt, total = struct.unpack_from("<IIQ", hdr, 8)
+    if ver != 2 or cnt != 6 or total != expected_total:
+        raise RuntimeError(f"SHNGROOT v2 verification failed: ver={ver}, count={cnt}, total={total}")
+    if hashlib.sha256(hdr[:4064]).digest() != hdr[4064:4096]:
+        raise RuntimeError("SHNGROOT v2 verification failed: header SHA-256 mismatch")
+    parsed = []
+    seen_names: set[str] = set()
+    ranges: list[tuple[int, int, str]] = []
+    for idx in range(cnt):
+        rec = hdr[24 + 128 * idx : 24 + 128 * (idx + 1)]
+        name = rec[:32].split(b"\x00", 1)[0].decode("ascii")
+        eoff, esz, blk, flg = struct.unpack_from("<QQII", rec, 32)
+        if not name or name in seen_names:
+            raise RuntimeError(f"SHNGROOT v2 verification failed: duplicate/empty name {name!r}")
+        seen_names.add(name)
+        if (eoff & 4095) or eoff < 4096 or esz == 0 or (esz & 511) or eoff + ((esz + 4095) & ~4095) > total:
+            raise RuntimeError(f"SHNGROOT v2 verification failed: bad bounds for {name} (off={eoff}, sz={esz})")
+        if idx < 3:
+            if (blk, flg) != (512, 1):
+                raise RuntimeError(f"SHNGROOT v2 verification failed: window {name} has blk={blk}, flags={flg} != (512, 1)")
+        else:
+            if (blk, flg) != (4096, 3):
+                raise RuntimeError(f"SHNGROOT v2 verification failed: object {name} has blk={blk}, flags={flg} != (4096, 3)")
+        end_4k = eoff + ((esz + 4095) & ~4095)
+        for p_start, p_end, p_name in ranges:
+            if eoff < p_end and p_start < end_4k:
+                raise RuntimeError(f"SHNGROOT v2 verification failed: {name} overlaps {p_name}")
+        ranges.append((eoff, end_4k, name))
+        parsed.append({"name": name, "offset": eoff, "size": esz, "block_size": blk, "flags": flg})
+    return parsed
+
+
+def extract_vroot_key_from_kernel(kernel_macho: Path) -> bytes:
+    """Extract the unique 395-byte VROOTKEY trust anchor from an existing prelinked kernel.macho."""
+    data = kernel_macho.read_bytes()
+    first = data.find(b"VROOTKEY")
+    if first < 0 or data.find(b"VROOTKEY", first + 1) >= 0 or first + 395 > len(data):
+        raise RuntimeError(f"Cannot locate unique 395-byte VROOTKEY anchor inside {kernel_macho}")
+    anchor = data[first : first + 395]
+    if not (anchor[8] & 0x80) or not (anchor[391] & 1) or anchor[392:395] != b"\x01\x00\x01":
+        raise RuntimeError(f"Corrupt VROOTKEY anchor inside {kernel_macho}")
+    return anchor
+
+
+def verify_kernel_vroot_binding(
+    kernel_macho: Path,
+    root_policies: Path,
+    trusted_key: Path,
+    pub_pem: Path | None = None,
+) -> None:
+    """Hard gate: prove kernel.macho embeds trusted_key and authenticates all VROOT01 headers in root_policies."""
+    anchor = trusted_key.read_bytes()
+    if len(anchor) != 395 or anchor[:8] != b"VROOTKEY":
+        raise RuntimeError(f"Invalid trusted_key {trusted_key}")
+    key_sha = hashlib.sha256(anchor).digest()
+    kbytes = kernel_macho.read_bytes()
+    if kbytes.count(anchor) != 1:
+        raise RuntimeError(f"ABORT: kernel.macho does not embed expected VROOTKEY anchor (count={kbytes.count(anchor)})")
+
+    rp = root_policies.read_bytes()
+    if len(rp) < 32 or rp[:8] != b"VROOTB01":
+        raise RuntimeError("ABORT: root-policies.bin missing VROOTB01 magic")
+    ver, cnt, tot = struct.unpack_from("<QQQ", rp, 8)
+    if ver != 1 or cnt != 3 or tot != len(rp):
+        raise RuntimeError(f"ABORT: invalid VROOTB01 header (ver={ver}, cnt={cnt}, tot={tot}, len={len(rp)})")
+    cursor = 32 + 16 * cnt
+    for i in range(cnt):
+        off, sz = struct.unpack_from("<QQ", rp, 32 + 16 * i)
+        if off != cursor or sz != 544 or off + sz > len(rp):
+            raise RuntimeError(f"ABORT: invalid VROOTB01 entry[{i}] (off={off}, sz={sz})")
+        hdr = rp[off : off + 160]
+        sig = rp[off + 160 : off + 544]
+        if hdr[:8] != b"VROOT01\x00" or struct.unpack_from("<4I", hdr, 8) != (1, 160, 4096, 0):
+            raise RuntimeError(f"ABORT: invalid VROOT01 header in entry[{i}]")
+        if hdr[120:152] != key_sha:
+            raise RuntimeError(
+                f"ABORT: VROOTB01 entry[{i}] key_sha mismatch ({hdr[120:152].hex()[:16]} != {key_sha.hex()[:16]})"
+            )
+        if pub_pem is not None and pub_pem.is_file():
+            h_tmp = root_policies.parent / f".verify-hdr-{i}.bin"
+            s_tmp = root_policies.parent / f".verify-sig-{i}.bin"
+            try:
+                h_tmp.write_bytes(hdr)
+                s_tmp.write_bytes(sig)
+                subprocess.run(
+                    ["openssl", "dgst", "-sha256", "-verify", str(pub_pem), "-signature", str(s_tmp), str(h_tmp)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            finally:
+                h_tmp.unlink(missing_ok=True)
+                s_tmp.unlink(missing_ok=True)
+        cursor += sz
+    if cursor != len(rp):
+        raise RuntimeError("ABORT: trailing bytes in VROOTB01 bundle")
+
+
+def extract_macho_pagesize(body: bytes) -> int | None:
+    """Return AMFI CodeDirectory page size (e.g. 16384 or 4096) for an arm64 Mach-O, or None if not Mach-O."""
+    if len(body) < 64 or body[:4] != b"\xcf\xfa\xed\xfe":
+        return None
+    ncmds = struct.unpack_from("<I", body, 16)[0]
+    off = 32
+    for _ in range(ncmds):
+        if off + 8 > len(body):
+            break
+        cmd, cmdsize = struct.unpack_from("<II", body, off)
+        if cmd == 0x1D and off + 16 <= len(body):
+            doff, dsz = struct.unpack_from("<II", body, off + 8)
+            sb = body[doff : doff + dsz]
+            if len(sb) >= 12 and sb[:4] == b"\xfa\xde\x0c\xc0":
+                nb = struct.unpack_from(">I", sb, 8)[0]
+                for bi in range(nb):
+                    btype, boff = struct.unpack_from(">II", sb, 12 + bi * 8)
+                    if btype == 0 and boff + 40 <= len(sb):
+                        return 1 << sb[boff + 39]
+        off += cmdsize
+    return 0
+
+
+def build_root_policies_and_shngroot(
+    zf: zipfile.ZipFile,
+    work: Path,
+    report,
+    cancel_evt,
+    rf: HttpRangeFile | None = None,
+) -> tuple[Path, Path, Path]:
+    """Download/decrypt OS, SystemOS, App directly onto userdata, vroot-hash & sign with fresh RSA-3072 key.
+
+    Returns `(root_policies_bin, trusted_key_bin, owner_pub_pem)`.
+    """
     ud = PART_DIR / "userdata"
     if not ud.exists():
         raise RuntimeError("Missing /dev/disk/by-partlabel/userdata")
@@ -440,105 +976,153 @@ def build_root_policies_and_shngroot(zf: zipfile.ZipFile, work: Path, report, ca
     if scratch_off < 32 << 30:
         raise RuntimeError(f"userdata too small ({ud_bytes} B) for in-place AEA staging")
 
-    # Generate fresh local ephemeral owner RSA-3072 key
+    # Generate fresh local ephemeral owner RSA-3072 key (always unlinked in finally!)
     priv = work / "owner.pem"
     pub = work / "owner-pub.pem"
-    subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out", str(priv)], check=True)
-    subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)], check=True)
-    mod_line = subprocess.check_output(["openssl", "rsa", "-pubin", "-in", str(pub), "-modulus", "-noout"], text=True)
-    modulus = bytes.fromhex(mod_line.strip().split("=", 1)[1])
-    anchor = b"VROOTKEY" + modulus + b"\x01\x00\x01"
-    key_bin = work / "trusted-key.bin"
-    key_bin.write_bytes(anchor)
+    lba0_zeroed = False
 
-    grand_total = 13_950_000_000
-    base_done = 50 << 20
-    signed_headers = []
-    manifest_entries = []
+    def ensure_lba0_invalidated() -> None:
+        nonlocal lba0_zeroed
+        if lba0_zeroed:
+            return
+        if cancel_evt and cancel_evt.is_set():
+            raise RuntimeError("用户取消了下载")
+        with ud.open("r+b", buffering=0) as f:
+            f.seek(0)
+            write_all(f, bytes(4096))
+            f.flush()
+            os.fsync(f.fileno())
+        lba0_zeroed = True
 
-    for name, member, is_aea, vol_uuid, plain_sz, win_off, tbl_off, tbl_sz, expected_sha in SHNG_VOLUMES:
-        if is_aea:
-            aea_sz = stream_ipsw_member_to_dev(zf, member, ud, scratch_off, report, cancel_evt, base_done, grand_total)
-            base_done += aea_sz
-            report("assemble", 70)
+    try:
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out", str(priv)], check=True)
+        subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)], check=True)
+        mod_line = subprocess.check_output(["openssl", "rsa", "-pubin", "-in", str(pub), "-modulus", "-noout"], text=True)
+        modulus = bytes.fromhex(mod_line.strip().split("=", 1)[1])
+        if len(modulus) != 384 or not (modulus[0] & 0x80) or not (modulus[-1] & 1):
+            raise RuntimeError(f"Invalid RSA-3072 modulus length/bits ({len(modulus)} B)")
+        anchor = b"VROOTKEY" + modulus + b"\x01\x00\x01"
+        key_bin = work / "trusted-key.bin"
+        key_bin.write_bytes(anchor)
+
+        grand_total = 13_950_000_000
+        base_done = 50 << 20
+        signed_headers = []
+        window_entries: list[tuple[str, int, int, bytes]] = []
+        object_entries: list[tuple[str, int, int, bytes]] = []
+
+        # Strictly monotonic per-volume percent bands:
+        # OS download 14..50, decrypt+hash 50..60; SystemOS download 60..70, decrypt+hash 70..74; App 74..77.
+        vol_pct_bands = {
+            "OS": (14, 50, 56, 60),
+            "SystemOS": (60, 70, 72, 74),
+            "App": (74, 76, 76, 77),
+        }
+
+        for name, member, is_aea, vol_uuid, plain_sz, win_off, tbl_off, tbl_sz, expected_sha in SHNG_VOLUMES:
+            dl_s, dl_e, dec_p, hash_p = vol_pct_bands.get(name, (14, 70, 72, 76))
+            if is_aea:
+                aea_sz = stream_ipsw_member_to_dev(
+                    zf, member, ud, scratch_off, report, cancel_evt, base_done, grand_total,
+                    pct_start=dl_s, pct_end=dl_e, rf=rf,
+                )
+                base_done += aea_sz
+                report("assemble", dec_p)
+                ensure_lba0_invalidated()
+                subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
+                subprocess.run(["/bin/losetup", "-r", "-o", str(scratch_off), "--sizelimit", str(aea_sz), "/dev/loop1", str(ud)], check=True)
+                try:
+                    import apple_aea
+                    _, _, vals = apple_aea.metadata("/dev/loop1")
+                    pem = apple_aea.fcs_key_pem(vals)
+                    key = apple_aea.archive_key(vals, pem)
+                    dec_sz, dec_sha = apple_aea.decrypt("/dev/loop1", str(ud), key, offset=win_off)
+                finally:
+                    subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
+                if dec_sz != plain_sz or dec_sha != expected_sha:
+                    raise RuntimeError(f"{name}: decrypted mismatch ({dec_sz} B, {dec_sha})")
+            else:
+                ensure_lba0_invalidated()
+                got_sz = stream_ipsw_member_to_dev(
+                    zf, member, ud, win_off, report, cancel_evt, base_done, grand_total,
+                    pct_start=dl_s, pct_end=dl_e, rf=rf,
+                )
+                base_done += got_sz
+                if got_sz != plain_sz:
+                    raise RuntimeError(f"{name}: size mismatch ({got_sz} != {plain_sz})")
+
+            # Hash window directly off UFS via /dev/loop1 with native ARM64 C vroot_fast!
+            report("assemble", hash_p)
             subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
-            subprocess.run(["/bin/losetup", "-r", "-o", str(scratch_off), "--sizelimit", str(aea_sz), "/dev/loop1", str(ud)], check=True)
+            subprocess.run(["/bin/losetup", "-r", "-o", str(win_off), "--sizelimit", str(plain_sz), "/dev/loop1", str(ud)], check=True)
             try:
-                import apple_aea
-                _, _, vals = apple_aea.metadata("/dev/loop1")
-                pem = apple_aea.fcs_key_pem(vals)
-                key = apple_aea.archive_key(vals, pem)
-                dec_sz, dec_sha = apple_aea.decrypt("/dev/loop1", str(ud), key, offset=win_off)
+                vroot_tbl = work / f"{name}.vroot"
+                hdr_bin = work / f"{name}.hdr"
+                sig_bin = work / f"{name}.sig"
+                subprocess.run(["/bin/vroot_fast", "hash", "/dev/loop1", str(key_bin), vol_uuid, "1", str(vroot_tbl), str(hdr_bin)], check=True)
+                subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(priv), "-out", str(sig_bin), str(hdr_bin)], check=True)
+                sig_bytes = sig_bin.read_bytes()
+                if len(sig_bytes) != 384:
+                    raise RuntimeError(f"{name}: unexpected RSA-3072 signature size {len(sig_bytes)}")
+                signed_hdr = hdr_bin.read_bytes() + sig_bytes
+                signed_headers.append(signed_hdr)
+                # Write .vroot hash table directly to its SHNGROOT v2 slot
+                tbl_data = vroot_tbl.read_bytes()
+                if len(tbl_data) != tbl_sz:
+                    raise RuntimeError(f"{name}.vroot size mismatch: {len(tbl_data)} != {tbl_sz}")
+                with ud.open("r+b", buffering=0) as f:
+                    f.seek(tbl_off)
+                    write_all(f, tbl_data)
+                    os.fsync(f.fileno())
+                window_entries.append((name, win_off, plain_sz, bytes.fromhex(expected_sha)))
+                object_entries.append((f"{name}.vroot", tbl_off, len(tbl_data), hashlib.sha256(tbl_data).digest()))
+                vroot_tbl.unlink(missing_ok=True)
             finally:
                 subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
-            if dec_sz != plain_sz or dec_sha != expected_sha:
-                raise RuntimeError(f"{name}: decrypted mismatch ({dec_sz} B, {dec_sha})")
-        else:
-            got_sz = stream_ipsw_member_to_dev(zf, member, ud, win_off, report, cancel_evt, base_done, grand_total)
-            base_done += got_sz
-            if got_sz != plain_sz:
-                raise RuntimeError(f"{name}: size mismatch ({got_sz} != {plain_sz})")
 
-        # Hash window directly off UFS via /dev/loop1 with native ARM64 C vroot_fast!
-        subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
-        subprocess.run(["/bin/losetup", "-r", "-o", str(win_off), "--sizelimit", str(plain_sz), "/dev/loop1", str(ud)], check=True)
-        try:
-            vroot_tbl = work / f"{name}.vroot"
-            hdr_bin = work / f"{name}.hdr"
-            sig_bin = work / f"{name}.sig"
-            subprocess.run(["/bin/vroot_fast", "hash", "/dev/loop1", str(key_bin), vol_uuid, "1", str(vroot_tbl), str(hdr_bin)], check=True)
-            subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(priv), "-out", str(sig_bin), str(hdr_bin)], check=True)
-            signed_hdr = hdr_bin.read_bytes() + sig_bin.read_bytes()
-            signed_headers.append(signed_hdr)
-            # Write .vroot hash table directly to its SHNGROOT v2 slot
-            tbl_data = vroot_tbl.read_bytes()
-            with ud.open("r+b", buffering=0) as f:
-                f.seek(tbl_off)
-                f.write(tbl_data)
-                os.fsync(f.fileno())
-            manifest_entries.append((name, win_off, plain_sz, bytes.fromhex(expected_sha)))
-            manifest_entries.append((f"{name}.vroot", tbl_off, len(tbl_data), hashlib.sha256(tbl_data).digest()))
-            vroot_tbl.unlink(missing_ok=True)
-        finally:
-            subprocess.run(["/bin/losetup", "-d", "/dev/loop1"], stderr=subprocess.DEVNULL)
+        # Atomically write exact 128-byte-entry 4096-byte SHNGROOT v2 header at offset 0 LAST, then read back & verify!
+        shng = build_shngroot_v2_header(window_entries, object_entries, SHNGROOT_TOTAL_BYTES)
+        verify_shngroot_v2_header(shng, SHNGROOT_TOTAL_BYTES)
+        with ud.open("r+b", buffering=0) as f:
+            f.seek(0)
+            write_all(f, shng)
+            f.flush()
+            os.fsync(f.fileno())
+            f.seek(0)
+            readback = f.read(4096)
+        if readback != shng:
+            raise RuntimeError("SHNGROOT v2 readback mismatch after fsync on userdata")
+        verify_shngroot_v2_header(readback, SHNGROOT_TOTAL_BYTES)
 
-    # Atomically write 4096-byte SHNGROOT v2 header at offset 0 LAST!
-    total_img_bytes = 17603493888
-    shng = bytearray(4096)
-    struct.pack_into("<8sIIQ", shng, 0, b"SHNGROOT", 2, len(manifest_entries), total_img_bytes)
-    pos = 24
-    for ename, eoff, esz, esha in manifest_entries:
-        raw_name = ename.encode("ascii")[:32]
-        struct.pack_into("<32sQQ32s", shng, pos, raw_name.ljust(32, b"\x00"), eoff, esz, esha)
-        pos += 80
-    shng[4064:4096] = hashlib.sha256(shng[:4064]).digest()
-    with ud.open("r+b", buffering=0) as f:
-        f.seek(0)
-        f.write(shng)
-        f.flush()
-        os.fsync(f.fileno())
-
-    # Pack VROOTB01 root-policies.bin (1712 B)
-    hdr_bytes = 32 + 16 * len(signed_headers)
-    cursor = hdr_bytes
-    vroot_bundle = bytearray(struct.pack("<8sQQQ", b"VROOTB01", 1, len(signed_headers), hdr_bytes + sum(len(x) for x in signed_headers)))
-    for item in signed_headers:
-        vroot_bundle.extend(struct.pack("<QQ", cursor, len(item)))
-        cursor += len(item)
-    for item in signed_headers:
-        vroot_bundle.extend(item)
-    out_rp = work / "root-policies.bin"
-    out_rp.write_bytes(bytes(vroot_bundle))
-    return out_rp
+        # Pack VROOTB01 root-policies.bin (1712 B)
+        hdr_bytes = 32 + 16 * len(signed_headers)
+        cursor = hdr_bytes
+        vroot_bundle = bytearray(struct.pack("<8sQQQ", b"VROOTB01", 1, len(signed_headers), hdr_bytes + sum(len(x) for x in signed_headers)))
+        for item in signed_headers:
+            vroot_bundle.extend(struct.pack("<QQ", cursor, len(item)))
+            cursor += len(item)
+        for item in signed_headers:
+            vroot_bundle.extend(item)
+        out_rp = work / "root-policies.bin"
+        out_rp.write_bytes(bytes(vroot_bundle))
+        return out_rp, key_bin, pub
+    finally:
+        priv.unlink(missing_ok=True)
 
 
-def prelink_kernel_on_tablet(unprelinked: Path, kc_im4p: Path, out_macho: Path, work: Path) -> Path:
+def prelink_kernel_on_tablet(
+    unprelinked: Path,
+    kc_im4p: Path,
+    out_macho: Path,
+    work: Path,
+    vroot_key: Path | None = None,
+) -> Path:
     kc_raw = decompress_im4p_lzfse(kc_im4p, work / "kernelcache.decompressed", 200 << 20)
     nvt_fw = FW_DIR / "novatek_nt36532_m80_fw_csot.bin"
     zap_fw = FW_DIR / "a730_zap.mbn"
     if not nvt_fw.is_file() or not zap_fw.is_file():
         raise RuntimeError(f"Missing tablet vendor firmware ({nvt_fw.is_file()=}, {zap_fw.is_file()=})")
-    subprocess.run([
+    cmd = [
         sys.executable, "/opt/yudi/scripts/local_prelink_yudi.py",
         "--unprelinked", str(unprelinked),
         "--unixnu-dir", str(UNIXNU_DIR),
@@ -547,62 +1131,155 @@ def prelink_kernel_on_tablet(unprelinked: Path, kc_im4p: Path, out_macho: Path, 
         "--zap-fw", str(zap_fw),
         "--page-size", "16384",
         "--output", str(out_macho),
-    ], check=True)
+    ]
+    if vroot_key is not None:
+        cmd += ["--vroot-key", str(vroot_key)]
+    subprocess.run(cmd, check=True)
     kc_raw.unlink(missing_ok=True)
+    if b"__NATIVE_DATA\x00" in out_macho.read_bytes():
+        raise RuntimeError(
+            "ABORT: prelinked kernel.macho spilled native __DATA into LETHAL __NATIVE_DATA segment!"
+        )
     return out_macho
 
 
+def verify_boot_image_before_flash(boot_img: Path) -> None:
+    """Hard pre-flash gate verifying Android boot v4 header, 192 MiB ceiling, and PONGFAT1 CRC32."""
+    import zlib
+    raw = boot_img.read_bytes()
+    if len(raw) > BOOT_PARTITION_MAX_BYTES:
+        raise RuntimeError(f"Refusing unsafe boot image ({len(raw)} B > {BOOT_PARTITION_MAX_BYTES} B)")
+    if len(raw) < 8192 or raw[:8] != b"ANDROID!":
+        raise RuntimeError("Refusing boot image with invalid ANDROID! header")
+    ksz, rsz, _osv, hsz = struct.unpack_from("<4I", raw, 8)
+    hver = struct.unpack_from("<I", raw, 40)[0]
+    sigsz = struct.unpack_from("<I", raw, 1580)[0]
+    if hver != 4 or hsz != 1584 or sigsz != 4096:
+        raise RuntimeError(f"Invalid Android boot v4 fields (ver={hver}, hsz={hsz}, sigsz={sigsz})")
+    roff = 4096 + ((ksz + 4095) // 4096) * 4096
+    rd = raw[roff : roff + rsz]
+    if len(rd) < 4096 or rd[:8] != b"PONGFAT1":
+        raise RuntimeError("Boot image ramdisk missing PONGFAT1 header")
+    _, pver, phdr, flen, fcrc = struct.unpack_from("<8sIIQI", rd, 0)
+    fat = rd[phdr : phdr + flen]
+    if pver != 1 or len(fat) != flen or (zlib.crc32(fat) & 0xFFFFFFFF) != fcrc:
+        raise RuntimeError("Boot image PONGFAT1 CRC32 verification failed")
+
+
 def write_boot_partition(boot_img: Path, slot: str) -> None:
+    verify_boot_image_before_flash(boot_img)
     target = PART_DIR / f"boot_{slot}"
     if not target.exists():
         raise RuntimeError(f"Missing target partition {target}")
     raw = boot_img.read_bytes()
-    if len(raw) > 201_326_592 or raw[:8] != b"ANDROID!":
-        raise RuntimeError(f"Refusing unsafe boot image ({len(raw)} B)")
     subprocess.run(["blockdev", "--setrw", str(target)], check=False)
     with target.open("r+b", buffering=0) as f:
-        f.write(raw)
+        write_all(f, raw)
         f.flush()
         os.fsync(f.fileno())
 
 
-def run_update(report, cancel_evt) -> None:
-    """Lossless on-tablet update: rebuilds & flashes ONLY boot_<slot> without touching userdata."""
+def run_update(report, cancel_evt) -> bool:
+    """Lossless on-tablet update: rebuilds & flashes ONLY boot_<slot> without touching userdata.
+
+    Preserves the tablet's existing VROOTKEY trust anchor (so per-device freshly-installed tablets
+    never break VROOTB01 authentication on update) and upgrades GPU/userland addon + trustcache
+    to TurnipMetal A730 while keeping NativeAdrenoMetal as fallback.
+    Returns `unmarked` (True if GPT slot-successful could not be marked, False on full success).
+    """
+    import merge_addon_trustcache as mtc
+    report = MonotonicReporter(report)
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(WORK / "boot-out", ignore_errors=True)
     report("check", 5)
     dtb = extract_stock_dtb_from_vendor_boot(slot, WORK / "yudi-stock.dtb")
     existing = extract_existing_boot_payload(slot, WORK)
+    if "kernel.macho" not in existing or "kernel.macho.vroot" not in existing:
+        raise RuntimeError("Existing boot payload missing kernel.macho or kernel.macho.vroot; use full install")
+    existing_vroot_key = WORK / "existing-trusted-key.bin"
+    existing_vroot_key.write_bytes(extract_vroot_key_from_kernel(existing["kernel.macho"]))
+    verify_kernel_vroot_binding(existing["kernel.macho"], existing["kernel.macho.vroot"], existing_vroot_key)
     report("check", 10)
 
-    pre = fetch_github_prebuilts(WORK, need_userland=False, report=report, cancel_evt=cancel_evt)
+    pre = fetch_github_prebuilts(WORK, need_userland=True, report=report, cancel_evt=cancel_evt)
     kc_total = 32_709_948
     report("download", 12, 0, kc_total, None, 10)
-    rf = HttpRangeFile(IPSW_URL)
+    rf = HttpRangeFile(IPSW_URL, cancel_evt=cancel_evt)
     with zipfile.ZipFile(rf) as zf:
-        kc_im4p = extract_ipsw_member(zf, IPSW_SMALL["kernelcache"][0], WORK / "kernelcache.release.mac17j", report, cancel_evt, 0, kc_total)
+        kc_im4p = extract_ipsw_member(
+            zf, IPSW_SMALL["kernelcache"][0], WORK / "kernelcache.release.mac17j",
+            report, cancel_evt, 0, kc_total, pct_start=12, pct_end=68,
+        )
         if hashlib.sha256(kc_im4p.read_bytes()).hexdigest() != IPSW_SMALL["kernelcache"][1]:
             raise RuntimeError("Apple kernelcache SHA-256 mismatch!")
 
     report("assemble", 70)
-    kernel_macho = prelink_kernel_on_tablet(pre["unprelinked"], kc_im4p, WORK / "kernel.macho", WORK)
+    kernel_macho = prelink_kernel_on_tablet(
+        pre["unprelinked"], kc_im4p, WORK / "kernel.macho", WORK, vroot_key=existing_vroot_key
+    )
+    verify_kernel_vroot_binding(kernel_macho, existing["kernel.macho.vroot"], existing_vroot_key)
 
     report("assemble", 88)
-    # Patch existing ADT to ensure maxvnodes=131072 + zero-cutout + SoC name
+    # Patch existing ADT: maxvnodes=131072 + zero-cutout + SoC name + strip any legacy outside-memory
+    # (clean Multi-RAM FD c3909726 auto-sizes high bank across 8/12/16 GB and does NOT implement outside-kept!)
     adt_out = WORK / "kernel.macho.adt"
     subprocess.run([
         sys.executable, "/opt/yudi/scripts/patch_yudi_adt.py",
         str(existing["kernel.macho.adt"]), "-o", str(adt_out),
         "--no-camera-housing", "--soc-name", "Snapdragon 8+ Gen 1",
-        "--fairplay-defaults", "--maxvnodes", "131072", "--macos27-text-fixups",
+        "--fairplay-defaults", "--no-effaceable-storage", "--strip-outside-memory", "--maxvnodes", "131072", "--macos27-text-fixups",
     ], check=True)
 
-    # Clean existing gpuaddon (strip any legacy org.unixnu.* plists)
+    # Merge new open-source 16K GPU/userland entries (incl. TurnipMetal.bundle) onto existing addon,
+    # preserving any existing device-side extras (e.g. BT firmware / bluetoothd), and merge CDHashes into trustcache!
     addon_out = WORK / "desktop-addon-clean.bin"
-    if "kernel.macho.gpuaddon" in existing:
-        entries = [e for e in read_addon(existing["kernel.macho.gpuaddon"]) if e[0] not in STRIPPED_LEGACY_PLISTS]
-        write_addon(addon_out, entries)
+    tc_out = WORK / "kernel.macho.trustcache"
+    existing_entries = (
+        [e for e in read_addon(existing["kernel.macho.gpuaddon"]) if e[0] not in STRIPPED_LEGACY_PLISTS]
+        if "kernel.macho.gpuaddon" in existing
+        else []
+    )
+    new_entries, new_cdhashes = collect_userland_addon_entries(pre["userland_dir"], include_modem_bt=True)
+    # If updating an older install whose addon lacked on-tablet Type0-patched bluetoothd, extract & patch it now.
+    have_bt_daemon = any(e[0] == "sbin/bluetoothd" for e in existing_entries) or any(e[0] == "sbin/bluetoothd" for e in new_entries)
+    if not have_bt_daemon:
+        ud = PART_DIR / "userdata"
+        if ud.exists():
+            import yudi_bt_patcher
+            subprocess.run(["modprobe", "apfs"], check=False)
+            os_mp = WORK / "mnt-os-upd"
+            os_mp.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["/bin/losetup", "-d", "/dev/loop3"], stderr=subprocess.DEVNULL)
+            rc_lo = subprocess.run(
+                ["/bin/losetup", "-r", "-o", str(SHNG_VOLUMES[0][5]), "--sizelimit", str(SHNG_VOLUMES[0][4]), "/dev/loop3", str(ud)],
+                check=False,
+            ).returncode
+            if rc_lo == 0:
+                try:
+                    if subprocess.run(["mount", "-t", "apfs", "-o", "ro", "/dev/loop3", str(os_mp)], check=False).returncode == 0:
+                        try:
+                            bt_src = os_mp / "usr/sbin/bluetoothd"
+                            if bt_src.is_file():
+                                bt_signed, bt_cdhash = yudi_bt_patcher.patch_and_sign_bluetoothd(bt_src, WORK / "bt-patch-upd", page_size=16384)
+                                new_entries.append(("sbin/bluetoothd", 0o755, bt_signed))
+                                new_cdhashes.append(bt_cdhash)
+                                print(f"[bluetooth] update patched tablet bluetoothd ({len(bt_signed)} B, cdhash={bt_cdhash.hex()})", flush=True)
+                        finally:
+                            subprocess.run(["umount", str(os_mp)], check=False)
+                finally:
+                    subprocess.run(["/bin/losetup", "-d", "/dev/loop3"], stderr=subprocess.DEVNULL)
+    new_names = {e[0] for e in new_entries}
+    merged_entries = [e for e in existing_entries if e[0] not in new_names] + new_entries
+    write_addon(addon_out, merged_entries)
+    if new_cdhashes:
+        cdh_json = WORK / "update-cdhashes.json"
+        cdh_json.write_text(json.dumps({"cdhashes": sorted({h.hex() for h in new_cdhashes})}), encoding="utf-8")
+        mtc.merge_trustcache(existing["kernel.macho.trustcache"], cdh_json, tc_out, replace_owner=False)
+    else:
+        shutil.copy2(existing["kernel.macho.trustcache"], tc_out)
+    if not mtc.valid_like_the_loader(tc_out.read_bytes()):
+        raise RuntimeError("Updated trustcache failed ValidTrustCaches loader check")
 
     report("boot", 92)
     cmd = [
@@ -613,20 +1290,26 @@ def run_update(report, cancel_evt) -> None:
         "--kernel-macho", str(kernel_macho),
         "--adt", str(adt_out),
         "--root-policies", str(existing["kernel.macho.vroot"]),
-        "--trustcache", str(existing["kernel.macho.trustcache"]),
+        "--trustcache", str(tc_out),
         "--mkbootimg", "/opt/yudi/mkbootimg_v4.py",
         "--out-dir", str(WORK / "boot-out"),
         "--size-mib", "188",
-        "--kernel-args", STAGE153_KERNEL_ARGS,
+        "--kernel-args", f"{V110_KERNEL_ARGS} aks-data-identity=1",
     ]
     if addon_out.is_file():
         cmd += ["--gpu-addon", str(addon_out)]
     if "scratch-data.img" in existing:
         cmd += ["--data-ramdisk", str(existing["scratch-data.img"])]
     subprocess.run(cmd, check=True)
-    report("boot", 97)
+    report("boot", 96)
+    if cancel_evt and cancel_evt.is_set():
+        raise RuntimeError("用户取消了更新")
     write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)
+    report("boot", 98)
+    marked_ok, mark_msg = boot_slot.mark_boot_slot(slot, backup_dir=WORK / "gpt-backup")
+    print(f"[boot_slot] {mark_msg}", flush=True)
     report("boot", 100)
+    return not marked_ok
 
 
 def extract_macho_cdhash(body: bytes) -> bytes | None:
@@ -655,6 +1338,122 @@ def extract_macho_cdhash(body: bytes) -> bytes | None:
     return None
 
 
+def compute_dbr_seed_identity(dbr_path: Path) -> tuple[int, str]:
+    """Compute `(disk_bytes, sha256_hex)` matching RamBlock `SeedDisk.h` / liuqin `seed.py` (`SHNGSEED2`)."""
+    blob = dbr_path.read_bytes()
+    if len(blob) < 32:
+        raise RuntimeError(f"DBRDISK1 seed too small: {dbr_path}")
+    magic, version, page, size, count = struct.unpack_from("<8sIIQQ", blob, 0)
+    if magic != b"DBRDISK1" or version != 1 or page != 4096 or count > 65536:
+        raise RuntimeError(f"Invalid DBRDISK1 header in {dbr_path}: magic={magic!r}, ver={version}, page={page}, count={count}")
+    pages: dict[int, bytes] = {}
+    at, end = 32 + 16 * count, 0
+    for idx in range(count):
+        offset, length = struct.unpack_from("<QQ", blob, 32 + 16 * idx)
+        if not length or ((offset | length) & 4095) or offset < end or offset + length > size or at + length > len(blob):
+            raise RuntimeError(f"Corrupt DBRDISK1 run[{idx}] in {dbr_path}")
+        for step in range(0, length, 4096):
+            chunk = blob[at + step : at + step + 4096]
+            if any(chunk):
+                pages[(offset + step) // 4096] = chunk
+        at += length
+        end = offset + length
+    if at != len(blob):
+        raise RuntimeError(f"DBRDISK1 trailing bytes in {dbr_path}: {at} != {len(blob)}")
+    digest = hashlib.sha256(b"SHNGSEED2" + struct.pack("<Q", size))
+    for pno in sorted(pages):
+        digest.update(struct.pack("<Q", pno) + pages[pno])
+    return size, digest.hexdigest()
+
+
+def init_shngdata_store(
+    userdata_dev: Path,
+    seed_bytes: int,
+    identity_hex: str,
+    *,
+    userdata_bytes: int | None = None,
+    root_img_bytes: int = SHNGROOT_TOTAL_BYTES,
+    reserve_mib: int = SHNGDATA_RESERVE_MIB,
+) -> int:
+    """Initialize and CRC32-verify an empty SHNGDATA v1 store at the tail of `userdata` (liuqin `system.py:new_store`).
+
+    Returns `first_lba` (4096-byte block index of the SHNGDATA header).
+    """
+    import zlib
+
+    block = 4096
+    if seed_bytes <= 0 or (seed_bytes % block) != 0:
+        raise RuntimeError(f"Invalid SHNGDATA seed_bytes={seed_bytes}")
+    ident_bytes = bytes.fromhex(identity_hex)
+    if len(ident_bytes) != 32:
+        raise RuntimeError(f"Invalid SHNGDATA identity length: {len(ident_bytes)}")
+
+    fd = os.open(str(userdata_dev), os.O_RDWR)
+    try:
+        ud_bytes = userdata_bytes if userdata_bytes is not None else os.lseek(fd, 0, os.SEEK_END)
+        pages = seed_bytes // block
+        bitmap_blocks = (pages + 8 * block - 1) // (8 * block)
+        reserve_blocks = (reserve_mib * 1024 * 1024) // block
+        first = (ud_bytes // block) - reserve_blocks - (1 + bitmap_blocks + pages)
+        min_first = ((root_img_bytes + block - 1) // block) + SHNGDATA_GUARD_BLOCKS
+        if first < min_first:
+            raise RuntimeError(
+                f"SHNGDATA store overlaps SHNGROOT (first={first} < min={min_first}, ud={ud_bytes}, seed={seed_bytes})"
+            )
+
+        def pwrite_all(data: bytes, offset: int) -> None:
+            view = memoryview(data)
+            pos = offset
+            while view:
+                written = os.pwrite(fd, view, pos)
+                if written <= 0:
+                    raise RuntimeError(f"Short pwrite to {userdata_dev} at {pos}")
+                view = view[written:]
+                pos += written
+
+        at = first * block
+        # 0. Invalidate any stale legacy 200 GiB SHNGDATA header if different from our new first_lba
+        legacy_pages = (200 << 30) // block
+        legacy_bm = (legacy_pages + 8 * block - 1) // (8 * block)
+        legacy_first = (ud_bytes // block) - reserve_blocks - (1 + legacy_bm + legacy_pages)
+        if legacy_first != first and legacy_first >= min_first:
+            if os.pread(fd, 8, legacy_first * block) == b"SHNGDATA":
+                pwrite_all(bytes(block), legacy_first * block)
+                os.fsync(fd)
+        # 1. Invalidate any prior header first and flush
+        pwrite_all(bytes(block), at)
+        os.fsync(fd)
+        # 2. Zero the entire dirty-page bitmap
+        for start in range(0, bitmap_blocks, 1024):
+            chunk_blocks = min(1024, bitmap_blocks - start)
+            pwrite_all(bytes(chunk_blocks * block), at + block * (1 + start))
+        os.fsync(fd)
+        # 3. Write signed SHNGDATA v1 header (gen=1, CRC32 over bytes 0..59) and flush
+        header = struct.pack("<8sIIQ32sI", b"SHNGDATA", 1, 64, pages, ident_bytes, 1)
+        crc = zlib.crc32(header) & 0xFFFFFFFF
+        hdr_block = (header + struct.pack("<I", crc)).ljust(block, b"\x00")
+        pwrite_all(hdr_block, at)
+        os.fsync(fd)
+        # 4. Readback verification gate
+        rb = os.pread(fd, 64, at)
+        if (
+            len(rb) != 64
+            or rb[:8] != b"SHNGDATA"
+            or (zlib.crc32(rb[:60]) & 0xFFFFFFFF) != struct.unpack_from("<I", rb, 60)[0]
+            or struct.unpack_from("<Q", rb, 16)[0] != pages
+            or rb[24:56] != ident_bytes
+        ):
+            raise RuntimeError(f"SHNGDATA readback verification FAILED at first_lba={first}")
+        print(
+            f"[SHNGDATA] initialized clean persistent store at first_lba={first} "
+            f"(pages={pages} [{seed_bytes >> 30} GiB], bitmap={bitmap_blocks} blks, id={identity_hex[:16]}...)",
+            flush=True,
+        )
+        return first
+    finally:
+        os.close(fd)
+
+
 def build_owner_trustcache_module(hashes: list[bytes]) -> bytes:
     """Build a strictly-sorted DarwinBoot v2 owner trustcache module from 20-byte CDHashes."""
     uniq = sorted({h for h in hashes if len(h) == 20})
@@ -662,8 +1461,68 @@ def build_owner_trustcache_module(hashes: list[bytes]) -> bytes:
     return struct.pack("<I16sI", 2, uid.bytes, len(uniq)) + b"".join(h + bytes([2, 0, 0, 0]) for h in uniq)
 
 
-def run_install(report, cancel_evt) -> None:
-    """Full clean on-tablet install: fetches Apple 26C5035r + GitHub v1.0.1, writes SHNGROOT v2 + boot_<slot>."""
+def collect_userland_addon_entries(u_dir: Path, include_modem_bt: bool = True) -> tuple[list[tuple[str, int, bytes]], list[bytes]]:
+    """Collect verified 16K open-source userland addon entries + all Mach-O CDHashes for trustcache."""
+    addon_entries: list[tuple[str, int, bytes]] = []
+    owner_cdhashes: list[bytes] = []
+    seen_names: set[str] = set()
+    for rel in sorted(u_dir.rglob("*")):
+        if not rel.is_file():
+            continue
+        rstr = rel.relative_to(u_dir).as_posix().lstrip("./")
+        body = rel.read_bytes()
+        pg = extract_macho_pagesize(body)
+        if pg is not None and pg != 16384:
+            raise RuntimeError(
+                f"ABORT: userland Mach-O {rstr} has AMFI codesign page={pg} (16K XNU requires page=16384)"
+            )
+        cdh = extract_macho_cdhash(body)
+        if cdh:
+            owner_cdhashes.append(cdh)
+        if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "lib/", "sbin/")) or rstr in (
+            "bin/unixnu-osk",
+            "bin/yudi-npu-cli",
+            "bin/unixnu-absentd",
+        ):
+            if rstr not in STRIPPED_LEGACY_PLISTS:
+                addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
+                seen_names.add(rstr)
+    hidpi_rel = "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e"
+    if hidpi_rel not in seen_names:
+        addon_entries.append((hidpi_rel, 0o644, build_hidpi_override_xml()))
+    if "GPUBundles/NativeAdrenoMetal.publish" not in seen_names and "gpu-turnip=1" not in V110_KERNEL_ARGS.split():
+        addon_entries.append(("GPUBundles/NativeAdrenoMetal.publish", 0o644, b"1\n"))
+    if "Library/User Template/Non_localized/.skipbuddy" not in seen_names:
+        addon_entries.append(("Library/User Template/Non_localized/.skipbuddy", 0o644, b"\n"))
+    if include_modem_bt:
+        # Xiaomi Pad 6 Max 14 stores WCN6855 BT firmware (hpbtfw21.tlv + hpnv21g.*) in bluetooth_a:/image/
+        # (fallback to /mnt/modem/image/ if present).
+        bt_added: set[str] = set()
+        searched = (Path("/mnt/bluetooth/image"), Path("/mnt/modem/image"))
+        for fw_root in searched:
+            if not fw_root.is_dir():
+                continue
+            for fw in sorted(fw_root.glob("hp*")):
+                if fw.is_file() and fw.name not in bt_added:
+                    addon_entries.append((f"firmware/qca/{fw.name}", 0o755, fw.read_bytes()))
+                    bt_added.add(fw.name)
+        print(f"[bluetooth] collected {len(bt_added)} WCN6855 BT firmware file(s): {sorted(bt_added)[:8]}", flush=True)
+        if "hpbtfw21.tlv" not in bt_added:
+            print(
+                f"[bluetooth] WARN: hpbtfw21.tlv missing under {[str(p) for p in searched]} (collected={len(bt_added)}); "
+                "Bluetooth controller firmware may fail to load until bluetooth_<slot> is accessible",
+                flush=True,
+            )
+    return addon_entries, owner_cdhashes
+
+
+def run_install(report, cancel_evt) -> bool:
+    """Full clean on-tablet install: fetches Apple 26C5035r + prebuilts, writes SHNGROOT v2 + boot_<slot>.
+
+    Returns `unmarked` (True if GPT slot-successful could not be marked, False on full success).
+    """
+    import merge_addon_trustcache as mtc
+    report = MonotonicReporter(report)
     slot = current_slot()
     WORK.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(WORK / "boot-out", ignore_errors=True)
@@ -672,18 +1531,26 @@ def run_install(report, cancel_evt) -> None:
 
     report("download", 10, 0, 13_950_000_000, None, 900)
     pre = fetch_github_prebuilts(WORK, need_userland=True, report=report, cancel_evt=cancel_evt)
-    rf = HttpRangeFile(IPSW_URL)
+    rf = HttpRangeFile(IPSW_URL, cancel_evt=cancel_evt)
     with zipfile.ZipFile(rf) as zf:
         small = {}
-        for key, (member, sha) in IPSW_SMALL.items():
-            p = extract_ipsw_member(zf, member, WORK / Path(member).name, report, cancel_evt, 15 << 20, 13_950_000_000)
+        for idx, (key, (member, sha)) in enumerate(IPSW_SMALL.items()):
+            p = extract_ipsw_member(
+                zf, member, WORK / Path(member).name, report, cancel_evt,
+                15 << 20, 13_950_000_000, pct_start=10 + idx, pct_end=11 + idx,
+            )
             if hashlib.sha256(p.read_bytes()).hexdigest() != sha:
                 raise RuntimeError(f"Apple IPSW {member} SHA-256 mismatch!")
             small[key] = p
-        root_policies = build_root_policies_and_shngroot(zf, WORK, report, cancel_evt)
+        root_policies, trusted_key_bin, owner_pub_pem = build_root_policies_and_shngroot(
+            zf, WORK, report, cancel_evt, rf=rf,
+        )
 
     report("assemble", 78)
-    kernel_macho = prelink_kernel_on_tablet(pre["unprelinked"], small["kernelcache"], WORK / "kernel.macho", WORK)
+    kernel_macho = prelink_kernel_on_tablet(
+        pre["unprelinked"], small["kernelcache"], WORK / "kernel.macho", WORK, vroot_key=trusted_key_bin
+    )
+    verify_kernel_vroot_binding(kernel_macho, root_policies, trusted_key_bin, pub_pem=owner_pub_pem)
 
     # Build clean 128K-vnode multi-RAM ADT from open-source UniXNU yudi-base.adt with fresh per-tablet identity
     adt_out = WORK / "kernel.macho.adt"
@@ -711,40 +1578,48 @@ def run_install(report, cancel_evt) -> None:
         sys.executable, "/opt/yudi/scripts/patch_yudi_adt.py",
         str(adt_src), "-o", str(adt_out),
         "--no-camera-housing", "--soc-name", "Snapdragon 8+ Gen 1",
-        "--fairplay-defaults", "--maxvnodes", "131072", "--macos27-text-fixups",
+        "--fairplay-defaults", "--no-effaceable-storage", "--strip-outside-memory", "--maxvnodes", "131072", "--macos27-text-fixups",
     ], check=True)
 
-    # Build clean NGPUADD2 addon from open-source userland + HiDPI override + tablet's own modem BT firmware
+    # Build real ~20 MiB DBRDISK1 APFS Data seed from userdata's decrypted OS window (via apfs.ko + mkapfs)
+    # and simultaneously extract the tablet's own Apple usr/sbin/bluetoothd for pure-Python Type0 patching!
+    import yudi_bt_patcher
+    import yudi_data_seed
     u_dir = pre["userland_dir"]
-    addon_entries = []
-    owner_cdhashes: list[bytes] = []
-    seen_names: set[str] = set()
-    for rel in sorted(u_dir.rglob("*")):
-        if not rel.is_file():
-            continue
-        rstr = rel.relative_to(u_dir).as_posix().lstrip("./")
-        body = rel.read_bytes()
-        cdh = extract_macho_cdhash(body)
-        if cdh:
-            owner_cdhashes.append(cdh)
-        if rstr.startswith(("GPUBundles/", "Library/", "bootshim/", "lib/", "sbin/")) or rstr in ("bin/yudi-npu-cli", "bin/unixnu-absentd"):
-            if rstr not in STRIPPED_LEGACY_PLISTS:
-                addon_entries.append((rstr, rel.stat().st_mode & 0o777, body))
-                seen_names.add(rstr)
-    hidpi_rel = "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e"
-    if hidpi_rel not in seen_names:
-        addon_entries.append((hidpi_rel, 0o644, build_hidpi_override_xml()))
-    addon_entries.append(("GPUBundles/NativeAdrenoMetal.publish", 0o644, b"1\n"))
-    addon_entries.append(("Library/User Template/Non_localized/.skipbuddy", 0o644, b"\n"))
-    modem_img = Path("/mnt/modem/image")
-    if modem_img.is_dir():
-        for fw in sorted(modem_img.glob("hp*")):
-            if fw.is_file():
-                addon_entries.append((f"firmware/qca/{fw.name}", 0o755, fw.read_bytes()))
+    ud = PART_DIR / "userdata"
+    ud_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(ud)], text=True).strip())
+    apple_bt_orig = WORK / "apple-bluetoothd-orig"
+    apple_bt_orig.unlink(missing_ok=True)
+    seed_out = yudi_data_seed.build_data_seed_from_os_window(
+        userdata_dev=ud,
+        os_win_off=SHNG_VOLUMES[0][5],
+        os_win_sz=SHNG_VOLUMES[0][4],
+        userdata_bytes=ud_bytes,
+        out_dbr=WORK / "scratch-data.img",
+        work_dir=WORK,
+        userland_dir=u_dir,
+        extract_bluetoothd_to=apple_bt_orig,
+    )
+    # Initialize clean CRC32-signed SHNGDATA v1 persistent store at the tail of userdata matching seed_out!
+    seed_disk_bytes, seed_identity = compute_dbr_seed_identity(seed_out)
+    init_shngdata_store(ud, seed_disk_bytes, seed_identity, userdata_bytes=ud_bytes)
+
+    # Build clean NGPUADD2 addon from open-source 16K userland + HiDPI override + tablet's own BT firmware
+    # + on-tablet Type0-patched & 16K-signed Apple bluetoothd (zero Apple binaries shipped in installer!).
+    addon_entries, owner_cdhashes = collect_userland_addon_entries(u_dir, include_modem_bt=True)
+    if apple_bt_orig.is_file():
+        bt_signed, bt_cdhash = yudi_bt_patcher.patch_and_sign_bluetoothd(apple_bt_orig, WORK / "bt-patch", page_size=16384)
+        addon_entries = [e for e in addon_entries if e[0] != "sbin/bluetoothd"]
+        addon_entries.append(("sbin/bluetoothd", 0o755, bt_signed))
+        owner_cdhashes.append(bt_cdhash)
+        apple_bt_orig.unlink(missing_ok=True)
+        print(f"[bluetooth] patched & 16K-signed tablet's own bluetoothd ({len(bt_signed)} B, cdhash={bt_cdhash.hex()})", flush=True)
+    else:
+        raise RuntimeError("Missing usr/sbin/bluetoothd on decrypted Apple OS volume")
     addon_out = WORK / "desktop-addon-clean.bin"
     write_addon(addon_out, addon_entries)
 
-    # Build clean multi-module TrustCache (Apple's 3 IM4P trustcaches + owner CDHashes for addon/userland Mach-Os)
+    # Build clean multi-module TrustCache (Apple's 3 IM4P trustcaches + owner CDHashes for ALL 16K userland Mach-Os)
     tc_mods = [parse_im4p_payload(small[k].read_bytes()) for k in ("tc_os", "tc_sys", "tc_app")]
     if owner_cdhashes:
         tc_mods.append(build_owner_trustcache_module(owner_cdhashes))
@@ -753,21 +1628,11 @@ def run_install(report, cancel_evt) -> None:
     for m in tc_mods:
         starts.append(cursor)
         cursor += len(m)
+    tc_blob = struct.pack(f"<{1 + len(tc_mods)}I", len(tc_mods), *starts) + b"".join(tc_mods)
+    if not mtc.valid_like_the_loader(tc_blob):
+        raise RuntimeError("Generated TrustCache failed ValidTrustCaches loader check")
     tc_out = WORK / "kernel.macho.trustcache"
-    tc_out.write_bytes(struct.pack(f"<{1 + len(tc_mods)}I", len(tc_mods), *starts) + b"".join(tc_mods))
-
-    # Build real ~20 MiB DBRDISK1 APFS Data seed from userdata's decrypted OS window (via apfs.ko + mkapfs)
-    import yudi_data_seed
-    ud = PART_DIR / "userdata"
-    ud_bytes = int(subprocess.check_output(["blockdev", "--getsize64", str(ud)], text=True).strip())
-    seed_out = yudi_data_seed.build_data_seed_from_os_window(
-        userdata_dev=ud,
-        os_win_off=SHNG_VOLUMES[0][5],
-        os_win_sz=SHNG_VOLUMES[0][4],
-        userdata_bytes=ud_bytes,
-        out_dbr=WORK / "scratch-data.img",
-        work_dir=WORK,
-    )
+    tc_out.write_bytes(tc_blob)
 
     report("boot", 92)
     subprocess.run([
@@ -784,7 +1649,14 @@ def run_install(report, cancel_evt) -> None:
         "--mkbootimg", "/opt/yudi/mkbootimg_v4.py",
         "--out-dir", str(WORK / "boot-out"),
         "--size-mib", "188",
-        "--kernel-args", STAGE153_KERNEL_ARGS,
+        "--kernel-args", f"{V110_KERNEL_ARGS} aks-data-identity=2",
     ], check=True)
+    report("boot", 96)
+    if cancel_evt and cancel_evt.is_set():
+        raise RuntimeError("用户取消了安装")
     write_boot_partition(WORK / "boot-out/boot-yudi-macos-26C5035r.img", slot)
+    report("boot", 98)
+    marked_ok, mark_msg = boot_slot.mark_boot_slot(slot, backup_dir=WORK / "gpt-backup")
+    print(f"[boot_slot] {mark_msg}", flush=True)
     report("boot", 100)
+    return not marked_ok

@@ -476,7 +476,7 @@ jobs:
           echo "Pinned Adreno740      @ $(git -C UniXNU/drivers/Adreno740 rev-parse --short HEAD)"
           # Refresh driver archives inside persistent out/ when driver SHAs change (preserves build/xnu cache!)
           STAMP_FILE="UniXNU/out/.yudi_drv_stamp"
-          NEW_STAMP="${GOP_SHA}_${ADRENO_SHA}_stage149_sp_nc"
+          NEW_STAMP="${GOP_SHA}_${ADRENO_SHA}_stage149_sp_nc_v110_rc8_bt_aks_stack"
           if [ ! -f "$STAMP_FILE" ] || [ "$(cat "$STAMP_FILE" 2>/dev/null || true)" != "$NEW_STAMP" ]; then
             echo "Driver SHA changed -> refreshing cached ShengUfs/Adreno740/GopFramebuffer objects (preserving build/xnu)..."
             find UniXNU/out/yudi -maxdepth 5 -type d \( -name "adreno740" -o -name "sheng-ufs" -o -name "native-legacy-display" \) -exec rm -rf {} + 2>/dev/null || true
@@ -540,6 +540,18 @@ jobs:
             fi
           done
 
+          # 4b. TurnipMetal v1.0.1 pinned checkout (aligned with erhai fb82bb2: heap texture buffers, vertex attr > 4095, compiler OOM)
+          TURNIP_SHA="20f51840c8c2849e208c6e60def9065c5ec51d14"
+          if [ ! -d TurnipMetal/.git ]; then
+            rm -rf TurnipMetal
+            git_retry git clone https://github.com/yzddmr6/TurnipMetal.git TurnipMetal
+          elif ! git -C TurnipMetal cat-file -e "${TURNIP_SHA}^{commit}" 2>/dev/null; then
+            git_retry git -C TurnipMetal fetch --prune origin
+          fi
+          git -C TurnipMetal checkout --force "$TURNIP_SHA"
+          git -C TurnipMetal clean -fdx
+          echo "Synced TurnipMetal   @ $(git -C TurnipMetal rev-parse --short HEAD)"
+
           # 4. Linux v7.0 ath11k + mhi + include sparse checkout (~5s via TUNA mirror)
           if [ ! -d linux-ath11k/.git ]; then
             rm -rf linux-ath11k
@@ -565,10 +577,34 @@ jobs:
           echo "YUDI_OUT_SUBDIR=$OUT_SUBDIR" >> "$GITHUB_ENV"
           echo "YUDI_HAL_PAGESIZE=$HAL_PAGESIZE" >> "$GITHUB_ENV"
 
+          XNU_CFG_STAMP_FILE="UniXNU/out/.yudi_xnu_cfg_stamp_${OUT_SUBDIR}"
+          NEW_XNU_CFG_STAMP=$(python3 - <<'PYSTAMP'
+          import hashlib
+          from pathlib import Path
+          h = hashlib.sha256()
+          for pat in sorted(Path("yudi-port-lab/patches/xnu-12377").glob("*.patch")):
+              h.update(pat.name.encode())
+              h.update(pat.read_bytes())
+          for p in (
+              Path("yudi-port-lab/scripts/stage_yudi_device.py"),
+              Path("UniXNU/profiles/os/macos-27.3-26C5035r/patches/xnu/series"),
+          ):
+              if p.is_file():
+                  h.update(p.name.encode())
+                  h.update(p.read_bytes())
+          print(h.hexdigest()[:24])
+          PYSTAMP
+          )
+          XNU_BUILD_DIR="UniXNU/out/yudi/macos-27.3-26C5035r/${OUT_SUBDIR}/tree/build/xnu"
           if [ "${{ inputs.clean_build }}" = "true" ]; then
             echo "Clean build requested: removing cached XNU build tree ($OUT_SUBDIR)..."
-            rm -rf "UniXNU/out/yudi/macos-27.3-26C5035r/${OUT_SUBDIR}/tree/build/xnu"
+            rm -rf "$XNU_BUILD_DIR"
+          elif [ ! -f "$XNU_CFG_STAMP_FILE" ] || [ "$(cat "$XNU_CFG_STAMP_FILE" 2>/dev/null || true)" != "$NEW_XNU_CFG_STAMP" ]; then
+            echo "XNU patch/config ABI stamp changed -> auto-cleaning $XNU_BUILD_DIR (prevents mixed-ABI ipc_port/MASTER builds!)..."
+            rm -rf "$XNU_BUILD_DIR"
           fi
+          mkdir -p UniXNU/out
+          printf '%s\n' "$NEW_XNU_CFG_STAMP" > "$XNU_CFG_STAMP_FILE"
 
           echo "Synced yudi-port-lab @ $(git -C yudi-port-lab rev-parse --short HEAD)"
           echo "Synced UniXNU        @ $(git -C UniXNU rev-parse --short HEAD)"
@@ -596,11 +632,13 @@ jobs:
           PY
 
       - name: Stage yudi device definition and build YudiAth11k
+        if: ${{ inputs.extra_tag != 'turnip-bundle-only' }}
         run: |
           set -euo pipefail
-          python3 "$WS_ROOT/yudi-port-lab/scripts/stage_yudi_device.py" --ws-root "$WS_ROOT" --page-size "$YUDI_PAGE_MODE"
+          python3 "$WS_ROOT/yudi-port-lab/scripts/stage_yudi_device.py" --ws-root "$WS_ROOT" --page-size "$YUDI_PAGE_MODE" --turnip-dir "$WS_ROOT/TurnipMetal"
 
       - name: Configure, fetch feeds, and apply SM8475 patches
+        if: ${{ inputs.extra_tag != 'turnip-bundle-only' }}
         run: |
           set -euo pipefail
           cd "$WS_ROOT/UniXNU"
@@ -680,6 +718,7 @@ jobs:
 
       - name: Compile XNU 12377.121.6 kernel (--skip-prelink)
         id: build-kernel
+        if: ${{ inputs.extra_tag != 'turnip-bundle-only' }}
         run: |
           set -euo pipefail
           cd "$WS_ROOT/UniXNU"
@@ -705,6 +744,31 @@ jobs:
           OUT_DIR="UniXNU/out/yudi/macos-27.3-26C5035r/${YUDI_OUT_SUBDIR}"
           find "$OUT_DIR" -maxdepth 6 \( -name "mach.development.bcm2837.unstripped.noctf" -o -name "xnu-inputs.json" \) -type f -print0 \
             | xargs -0 -I{} cp -v "{}" artifacts/
+          # Hard gate: unprelinked __DATA MUST fit inside XnuPrelink root __DATA hole (<= 0x280000) so prelink NEVER spills into LETHAL __NATIVE_DATA!
+          python3 - <<'PYDATA'
+          import pathlib, struct
+          kb = pathlib.Path("artifacts/mach.development.bcm2837.unstripped.noctf").read_bytes()
+          ncmds = struct.unpack_from("<I", kb, 16)[0]
+          off = 32
+          data_sz = 0
+          for _ in range(ncmds):
+              cmd, csz = struct.unpack_from("<II", kb, off)
+              if cmd == 0x19 and kb[off + 8 : off + 24].split(b"\x00", 1)[0] == b"__DATA":
+                  data_sz = struct.unpack_from("<Q", kb, off + 32)[0]
+              off += csz
+          print(f"Unprelinked __DATA vmsize = {data_sz:#x} ({data_sz / 1048576:.3f} MiB)")
+          assert 0 < data_sz <= 0x280000, f"LETHAL: unprelinked __DATA {data_sz:#x} > 0x280000 (spills into __NATIVE_DATA!)"
+          assert b"uefi-watchdog=0" in kb, "Missing uefi-watchdog=0 in PE_builtin_boot_args"
+          bidx = kb.find(b"owner-staged-apps=1")
+          assert bidx >= 0, "Missing PE_builtin_boot_args in unprelinked kernel"
+          builtin_str = kb[bidx : kb.index(b"\x00", bidx)].decode("ascii", "ignore")
+          builtin_toks = set(builtin_str.split())
+          assert "cdsp=1" not in builtin_toks and "cam=1" not in builtin_toks, (
+              f"FATAL: PE_builtin_boot_args silently enables unverified peripherals: {builtin_str}"
+          )
+          assert b"App+Store" in kb and b"AMPDevicesAgent" in kb, "Missing full vmm-hide list in unprelinked kernel"
+          assert b"[YUDI-TURNIP] starting GPU hang recovery" in kb, "Missing TurnipMetal GPU hang recovery in kernel"
+          PYDATA
 
           # Build updated 4K ShengAudio.driver with responsive perceptual volume curve (fixes barely-audible bars 1-5)
           if [ -f "UniXNU-sheng/scripts/build-sheng-audio-hal.py" ]; then
@@ -740,12 +804,12 @@ jobs:
             git -C UniXNU-sheng checkout -- hal/ShengAudioPlugIn.c || true
           fi
 
-          # Build YudiStats v3.10 directly on M1 Pro (2s, zero cloud queue)
+          # Build YudiStats v4.0 + yudi-sleepd directly on M1 Pro (3s, zero cloud queue)
           if [ -f "yudi-port-lab/tools/YudiStatsV3.swift" ]; then
             mkdir -p artifacts/YudiStats.app/Contents/MacOS
             swiftc -O -target arm64-apple-macos15.0 \
               -framework SwiftUI -framework AppKit -framework IOKit -framework CoreWLAN \
-              yudi-port-lab/tools/YudiStatsV3.swift -o artifacts/YudiStats.app/Contents/MacOS/YudiStats || true
+              yudi-port-lab/tools/YudiStatsV3.swift -o artifacts/YudiStats.app/Contents/MacOS/YudiStats
             if [ -x "artifacts/YudiStats.app/Contents/MacOS/YudiStats" ]; then
               cat > artifacts/YudiStats.app/Contents/Info.plist <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
@@ -755,14 +819,24 @@ jobs:
             <key>CFBundleIdentifier</key><string>com.yudi.YudiStats</string>
             <key>CFBundleName</key><string>YudiStats</string>
             <key>CFBundleExecutable</key><string>YudiStats</string>
-            <key>CFBundleVersion</key><string>3.10</string>
-            <key>CFBundleShortVersionString</key><string>3.10</string>
+            <key>CFBundleVersion</key><string>4.0</string>
+            <key>CFBundleShortVersionString</key><string>4.0</string>
             <key>LSUIElement</key><true/>
           </dict>
           </plist>
           PLIST
               codesign --force --sign - --pagesize "$YUDI_HAL_PAGESIZE" artifacts/YudiStats.app 2>/dev/null || codesign --force --sign - artifacts/YudiStats.app || true
             fi
+          fi
+          if [ -f "yudi-port-lab/tools/yudi-sleepd.c" ]; then
+            clang -O2 -Wall -Wextra -Werror -target arm64-apple-macos15.0 \
+              -framework IOKit -framework CoreFoundation -framework SystemConfiguration \
+              yudi-port-lab/tools/yudi-sleepd.c -o artifacts/yudi-sleepd
+            codesign --force --sign - --pagesize "$YUDI_HAL_PAGESIZE" artifacts/yudi-sleepd 2>/dev/null || codesign --force --sign - artifacts/yudi-sleepd || true
+            cp -f yudi-port-lab/tools/com.yudi.sleepd.plist artifacts/com.yudi.sleepd.plist
+          fi
+          if [ -f "yudi-port-lab/scripts/build_yudi_osk.py" ]; then
+            python3 yudi-port-lab/scripts/build_yudi_osk.py --output artifacts/osk --pagesize "$YUDI_HAL_PAGESIZE"
           fi
 
           (cd artifacts && shasum -a 256 mach.* xnu-inputs.json 2>/dev/null > SHA256SUMS.txt || true)
@@ -808,6 +882,82 @@ jobs:
               rel = api("POST", f"https://api.github.com/repos/{repo}/releases", payload)
 
           # Delete same-name asset if rerunning
+          for asset in rel.get("assets", []):
+              if asset["name"] == os.path.basename(tarball):
+                  req = urllib.request.Request(asset["url"], headers=headers, method="DELETE")
+                  urllib.request.urlopen(req, timeout=60).read()
+
+          upload_url = rel["upload_url"].split("{")[0] + f"?name={os.path.basename(tarball)}"
+          with open(tarball, "rb") as f:
+              blob = f.read()
+          res = api("POST", upload_url, blob, content_type="application/zstd")
+          print(f"UPLOADED: {res['browser_download_url']} ({len(blob)} bytes)")
+          PY
+
+      - name: Build and upload TurnipMetal.bundle (Adreno 730 <A7XX>) when tag includes turnip
+        if: ${{ contains(inputs.extra_tag, 'turnip') }}
+        run: |
+          set -euo pipefail
+          TOOLS="$HOME/yudi-tools"
+          VENV="$TOOLS/turnip-venv"
+          if [ ! -x "$VENV/bin/meson" ]; then
+            echo "Bootstrapping isolated Python Meson venv at $VENV ..."
+            python3 -m venv "$VENV"
+            "$VENV/bin/pip" install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple || "$VENV/bin/pip" install --upgrade pip
+            "$VENV/bin/pip" install meson mako pyyaml packaging -i https://pypi.tuna.tsinghua.edu.cn/simple \
+              || "$VENV/bin/pip" install meson mako pyyaml packaging
+          fi
+          export PATH="$VENV/bin:$PATH"
+
+          # Keep a clean build copy of TurnipMetal so kernel staging and userspace patching stay isolated
+          TM_SRC="$WS_ROOT/TurnipMetal-userspace-src"
+          rm -rf "$TM_SRC"
+          cp -a "$WS_ROOT/TurnipMetal" "$TM_SRC"
+
+          JOBS=$(sysctl -n hw.ncpu)
+          OUT="$WS_ROOT/turnipmetal-out"
+          rm -rf "$OUT"
+          "$VENV/bin/python3" "$WS_ROOT/yudi-port-lab/scripts/build_turnipmetal_macos.py" \
+            --turnip-dir "$TM_SRC" \
+            --cache-dir "$WS_ROOT/TurnipMetal-cache" \
+            --output "$OUT" \
+            --pagesize "$YUDI_HAL_PAGESIZE" \
+            --jobs "$JOBS"
+
+          ls -lh "$OUT/TurnipMetal.bundle/Contents/MacOS/TurnipMetal" \
+                 "$OUT/TurnipMetal.bundle/Contents/Resources/libAdrenoCompiler.dylib" \
+                 "$OUT/programs/"
+          cat "$OUT/trust.json"
+
+          cd "$WS_ROOT"
+          SHORT_SHA=$(git -C yudi-port-lab rev-parse --short HEAD)
+          TAG_SFX="${{ inputs.extra_tag }}"
+          TARBALL="yudi-turnipmetal-${GITHUB_RUN_ID}-${SHORT_SHA}-${TAG_SFX}.tar.zst"
+          tar -cf - -C "$OUT" . | zstd -T0 -3 -o "$TARBALL"
+          ls -lh "$TARBALL"
+
+          python3 - "$TARBALL" <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+
+          tarball = sys.argv[1]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GITHUB_TOKEN"]
+          tag = "ci-artifacts"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "yudi-selfhosted-ci",
+          }
+
+          def api(method, url, data=None, content_type="application/json"):
+              hdrs = dict(headers)
+              if data is not None:
+                  hdrs["Content-Type"] = content_type
+              req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+              with urllib.request.urlopen(req, timeout=300) as resp:
+                  return json.loads(resp.read().decode())
+
+          rel = api("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
           for asset in rel.get("assets", []):
               if asset["name"] == os.path.basename(tarball):
                   req = urllib.request.Request(asset["url"], headers=headers, method="DELETE")

@@ -6,7 +6,15 @@ on:
       tag_suffix:
         description: "Optional artifact tag suffix"
         required: false
-        default: "installer-v1"
+        default: "installer-v1.1.0"
+      prebuilt_release:
+        description: "GitHub Release tag hosting yudi-prebuilt-* & PREBUILT-SHA256SUMS (e.g. v1.1.0 or ci-artifacts)"
+        required: false
+        default: "v1.1.0"
+      prebuilt_version:
+        description: "Version suffix of yudi-prebuilt-* archives (e.g. v1.1.0)"
+        required: false
+        default: "v1.1.0"
 
 permissions:
   contents: write
@@ -27,7 +35,7 @@ jobs:
             build-essential clang lld ninja-build device-tree-compiler \
             python3 python3-cryptography python3-pip \
             busybox-static dosfstools mtools wpasupplicant openssl \
-            util-linux udev liblzfse1 linux-firmware curl unzip xz-utils
+            util-linux udev liblzfse1 linux-firmware wireless-regdb curl unzip xz-utils
 
       - name: Restore cached ARM64 yudi installer kernel (if installer/kernel unchanged)
         id: kernel-cache
@@ -82,6 +90,8 @@ jobs:
               b"nxp,eusb2-repeater",
               b"qcom,dwc3",
               b"qcom,pmk8350-pon",
+              b"qcom,spmi-sdam",
+              b"nvmem-reboot-mode",
               b"acm",
               b"EFI stub:",
               b"efifb",
@@ -152,7 +162,7 @@ jobs:
           cp /tmp/ui-build/yudi-installer-ui /tmp/out/yudi-installer-ui
           # Headless 2880x1800 screenshot smoke test!
           printf '%s\n%s\n' \
-            '{"screen":"welcome","device":{"model":"yudi (SM8475)","ram_gb":12,"disk_gb":256,"battery":85,"charging":true,"systems":["android"]},"version":"1.0.2","macos":"27.3 (26C5035r)","installed":null,"modes":["install"],"change":null,"update_check":null}' \
+            '{"screen":"welcome","device":{"model":"yudi (SM8475)","ram_gb":12,"disk_gb":256,"battery":85,"charging":true,"systems":["android"]},"version":"1.1.0","macos":"27.3 (26C5035r)","installed":null,"modes":["install"],"change":null,"update_check":null}' \
             '{"shot":"/tmp/out/ui_welcome_2880x1800.ppm"}' \
             | /tmp/out/yudi-installer-ui --headless --lang zh --font /tmp/out/NotoSansCJKsc-Regular.otf
           head -n 3 /tmp/out/ui_welcome_2880x1800.ppm
@@ -338,15 +348,19 @@ jobs:
               cp -L "/lib/firmware/${rf}" "$ROOT/lib/firmware/${rf}"
             fi
           done
-          ls -lh "$ROOT/lib/firmware/ath11k/WCN6855/" "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/"
+          # Hard CI gate: regulatory.db + signature MUST be present (without them 5 GHz stays passive/NO_IR!)
+          test -s "$ROOT/lib/firmware/regulatory.db"
+          test -s "$ROOT/lib/firmware/regulatory.db.p7s"
+          ls -lh "$ROOT/lib/firmware/regulatory.db"* "$ROOT/lib/firmware/ath11k/WCN6855/" "$ROOT/lib/firmware/ath11k/WCN6855/hw2.0/"
 
           # Installer scripts, UI font, UniXNU XnuPrelink, backend & assembly scripts
           cp installer/backend/init "$ROOT/init"
           cp installer/backend/yudi-net "$ROOT/bin/yudi-net"
           cp installer/backend/udhcpc.script "$ROOT/etc/udhcpc.script"
           chmod 0755 "$ROOT/init" "$ROOT/bin/yudi-net" "$ROOT/etc/udhcpc.script"
-          cp installer/backend/apple_aea.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py installer/backend/mkbootimg_v4.py installer/backend/packed_ramdisk.py installer/backend/yudi_data_seed.py "$ROOT/opt/yudi/"
-          chmod 0755 "$ROOT/opt/yudi/mkbootimg_v4.py"
+          cp installer/backend/apple_aea.py installer/backend/boot_slot.py installer/backend/yudi_setup.py installer/backend/yudi_assemble.py installer/backend/yudi_bt_patcher.py installer/backend/mkbootimg_v4.py installer/backend/packed_ramdisk.py installer/backend/yudi_data_seed.py "$ROOT/opt/yudi/"
+          cp -a installer/backend/qca_bt_tools "$ROOT/opt/yudi/"
+          chmod 0755 "$ROOT/opt/yudi/mkbootimg_v4.py" "$ROOT/opt/yudi/boot_slot.py"
           cp /tmp/out/NotoSansCJKsc-Regular.otf "$ROOT/opt/yudi/"
           cp scripts/build_yudi_boot_image.py scripts/build_yudi_v15_addon.py scripts/patch_yudi_adt.py scripts/merge_addon_trustcache.py scripts/local_prelink_yudi.py "$ROOT/opt/yudi/scripts/"
 
@@ -363,17 +377,119 @@ jobs:
           test -f "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink/fixtures/fileset-26C5035r-symbols.json"
           python3 "$ROOT/opt/yudi/UniXNU/kits/XnuPrelink/emit_prelink.py" --help >/dev/null
 
-          # Pure open-source v1.0.2 prebuilts bundled locally inside /opt/yudi/prebuilts/ so mainland China
+          # Pure open-source prebuilts bundled locally inside /opt/yudi/prebuilts/ so mainland China
           # users without a GitHub proxy only need direct Apple CDN (updates.cdn-apple.com) — zero Apple/Xiaomi blobs!
+          PREBUILT_REL="${{ inputs.prebuilt_release || 'v1.1.0' }}"
+          PREBUILT_VER="${{ inputs.prebuilt_version || 'v1.1.0' }}"
+          PREBUILT_BASE="https://github.com/${{ github.repository }}/releases/download/${PREBUILT_REL}"
           mkdir -p "$ROOT/opt/yudi/prebuilts"
           curl -fSL --retry 5 --retry-all-errors -o "$ROOT/opt/yudi/prebuilts/PREBUILT-SHA256SUMS" \
-            https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/PREBUILT-SHA256SUMS
-          for pkg in yudi-prebuilt-kernel-v1.0.1.tar.zst yudi-prebuilt-boot-v1.0.2.tar.gz yudi-prebuilt-userland-v1.0.2.tar.gz; do
+            "${PREBUILT_BASE}/PREBUILT-SHA256SUMS"
+          for pkg in "yudi-prebuilt-kernel-${PREBUILT_VER}.tar.zst" "yudi-prebuilt-boot-${PREBUILT_VER}.tar.gz" "yudi-prebuilt-userland-${PREBUILT_VER}.tar.gz"; do
             curl -fSL --retry 5 --retry-all-errors -o "$ROOT/opt/yudi/prebuilts/${pkg}" \
-              "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/download/v1.0.2/${pkg}"
+              "${PREBUILT_BASE}/${pkg}"
           done
           (cd "$ROOT/opt/yudi/prebuilts" && grep -E 'yudi-prebuilt-(kernel|boot|userland)-' PREBUILT-SHA256SUMS | sha256sum -c -)
           ls -lh "$ROOT/opt/yudi/prebuilts/"
+
+          # Hard CI gate: verify bundled prebuilts & installer scripts have zero known bootloop/AMFI defects!
+          python3 - "$ROOT" "$PREBUILT_VER" <<'PY'
+          import lzma, pathlib, re, struct, subprocess, sys, tarfile, tempfile
+          root = pathlib.Path(sys.argv[1])
+          ver = sys.argv[2]
+          pb = root / "opt/yudi/prebuilts"
+          for req in ("boot_slot.py", "yudi_assemble.py", "yudi_bt_patcher.py", "yudi_data_seed.py", "yudi_setup.py", "mkbootimg_v4.py"):
+              assert (root / "opt/yudi" / req).is_file(), f"Missing /opt/yudi/{req}"
+          assert (root / "opt/yudi/qca_bt_tools/native_macos27.py").is_file(), "Missing qca_bt_tools/native_macos27.py"
+          asm_txt = (root / "opt/yudi/yudi_assemble.py").read_text(encoding="utf-8")
+          assert "<32sQQII32s40s" in asm_txt, "SHNGROOT v2 128-byte layout missing in yudi_assemble.py"
+          assert "--vroot-key" in asm_txt, "VROOTKEY injection missing in yudi_assemble.py"
+          assert "verify_kernel_vroot_binding" in asm_txt, "VROOTKEY binding gate missing in yudi_assemble.py"
+          assert "init_shngdata_store" in asm_txt, "SHNGDATA init missing in yudi_assemble.py"
+          assert "uefi-watchdog=0" in asm_txt, "FATAL: SM8475 yudi has no Gunyah EL2 WDT; uefi-watchdog=0 must be set in yudi_assemble.py!"
+          assert "cdsp=0" in asm_txt and "cam=0" in asm_txt, "FATAL: yudi_assemble.py must explicitly disable cdsp=0 cam=0 on default boot!"
+          assert "--strip-outside-memory" in asm_txt, "FATAL: yudi_assemble.py must strip unsafe darwinboot-memory-outside!"
+          assert (root / "lib/firmware/regulatory.db").stat().st_size > 1000, "regulatory.db missing or empty"
+          assert (root / "lib/firmware/regulatory.db.p7s").stat().st_size > 100, "regulatory.db.p7s missing or empty"
+          with tempfile.TemporaryDirectory() as td:
+              tdp = pathlib.Path(td)
+              # 1. Verify boot UEFI FD uses clean Multi-RAM high-bank discovery with ZERO unsafe low-bank HLOS overrides
+              bdir = tdp / "boot"; bdir.mkdir()
+              with tarfile.open(pb / f"yudi-prebuilt-boot-{ver}.tar.gz", "r:gz") as tf:
+                  tf.extractall(bdir)
+              fd = next(bdir.rglob("SILICIUM_UEFI_yudi_darwinboot_multiram_16k.fd")).read_bytes()
+              lz_guid = bytes.fromhex("98584eee143959429d6edc7bd79403cf")
+              pos = fd.find(lz_guid)
+              assert pos > 0, "UEFI FD missing LZMA section"
+              doff = struct.unpack_from("<H", fd, pos + 16)[0]
+              fv = lzma.decompress(fd[(pos - 4) + doff :], format=lzma.FORMAT_ALONE)
+              assert b"High Bank Low" in fv, "UEFI FD missing High Bank Low region"
+              for bad_region in (b"HLOS Modem", b"HLOS Middle", b"HLOS Trusted UI"):
+                  assert bad_region not in fv, f"FATAL: UEFI FD contains unsafe low-bank override {bad_region!r}"
+              if re.search(r"['\"]--outside-memory['\"]", asm_txt):
+                  assert b"darwinboot-memory-outside-kept" in fv, (
+                      "FATAL: yudi_assemble.py passes --outside-memory but UEFI FD lacks darwinboot-memory-outside-kept!"
+                  )
+              # 2. Verify unprelinked kernel has unique VROOTKEY + NVT + ZAP placeholders
+              kdir = tdp / "kernel"; kdir.mkdir()
+              subprocess.run(["sh", "-c", f"zstd -dc '{pb}/yudi-prebuilt-kernel-{ver}.tar.zst' | tar -xf - -C '{kdir}'"], check=True)
+              kb = next(kdir.rglob("mach.development.bcm2837.unstripped.noctf")).read_bytes()
+              assert kb.count(b"VROOTKEY") == 1, f"Expected 1 VROOTKEY in unprelinked kernel, got {kb.count(b'VROOTKEY')}"
+              assert kb.count(b"YUDI_OSS_PLACEHOLDER_NVT_245760!") == 1, "Missing NVT placeholder"
+              assert kb.count(b"YUDI_OSS_PLACEHOLDER_ZAP_011608!") == 1, "Missing ZAP placeholder"
+              assert b"gpu-turnip" in kb, "Kernel missing TurnipMetal A730 support"
+              assert b"uefi-watchdog=0" in kb, "Kernel PE_builtin_boot_args missing uefi-watchdog=0"
+              bidx = kb.find(b"owner-staged-apps=1")
+              assert bidx >= 0, "Kernel missing PE_builtin_boot_args"
+              builtin_str = kb[bidx : kb.index(b"\x00", bidx)].decode("ascii", "ignore")
+              builtin_toks = set(builtin_str.split())
+              assert "cdsp=1" not in builtin_toks and "cam=1" not in builtin_toks, (
+                  f"FATAL: PE_builtin_boot_args silently enables unverified bring-up peripherals: {builtin_str}"
+              )
+              # Verify unprelinked __DATA fits inside XnuPrelink root __DATA hole (<= 0x280000, ZERO __NATIVE_DATA spillover!)
+              k_ncmds = struct.unpack_from("<I", kb, 16)[0]
+              k_off = 32
+              k_data_sz = 0
+              for _ in range(k_ncmds):
+                  k_cmd, k_csz = struct.unpack_from("<II", kb, k_off)
+                  if k_cmd == 0x19 and kb[k_off + 8 : k_off + 24].split(b"\x00", 1)[0] == b"__DATA":
+                      k_data_sz = struct.unpack_from("<Q", kb, k_off + 32)[0]
+                  k_off += k_csz
+              assert 0 < k_data_sz <= 0x280000, f"LETHAL: unprelinked __DATA vmsize={k_data_sz:#x} > 0x280000 (spills into __NATIVE_DATA!)"
+              # 3. Verify EVERY Mach-O in userland is 16K-signed (zero 4K binaries!)
+              udir = tdp / "userland"; udir.mkdir()
+              with tarfile.open(pb / f"yudi-prebuilt-userland-{ver}.tar.gz", "r:gz") as tf:
+                  tf.extractall(udir)
+              assert (udir / "GPUBundles/TurnipMetal.bundle/Contents/MacOS/TurnipMetal").is_file(), "Missing TurnipMetal.bundle"
+              assert (udir / "bin/unixnu-osk").is_file(), "Missing bin/unixnu-osk"
+              assert (udir / "Library/LaunchAgents/org.unixnu.osk.plist").is_file(), "Missing org.unixnu.osk.plist"
+              assert (udir / "Library/Input Methods/UnixNUTouchKeyboard.app/Contents/MacOS/UnixNUTouchKeyboard").is_file(), "Missing UnixNUTouchKeyboard.app"
+              machos = 0
+              for f in sorted(udir.rglob("*")):
+                  if not f.is_file():
+                      continue
+                  data = f.read_bytes()
+                  if len(data) < 64 or data[:4] != b"\xcf\xfa\xed\xfe":
+                      continue
+                  machos += 1
+                  ncmds = struct.unpack_from("<I", data, 16)[0]
+                  off = 32
+                  pg = 0
+                  for _ in range(ncmds):
+                      cmd, csz = struct.unpack_from("<II", data, off)
+                      if cmd == 0x1D:
+                          doff, dsz = struct.unpack_from("<II", data, off + 8)
+                          sb = data[doff : doff + dsz]
+                          nb = struct.unpack_from(">I", sb, 8)[0]
+                          for bi in range(nb):
+                              bt, bo = struct.unpack_from(">II", sb, 12 + bi * 8)
+                              if bt == 0:
+                                  pg = 1 << sb[bo + 39]
+                      off += csz
+                  assert pg == 16384, f"Userland Mach-O {f.relative_to(udir)} has page={pg} != 16384"
+              assert machos >= 10, f"Unexpectedly few Mach-Os in userland ({machos})"
+              print(f"Prebuilt CI gate PASS: UEFI low-bank OK, kernel VROOTKEY/placeholders OK, {machos} userland Mach-Os all 16K-signed")
+          PY
 
           printf '127.0.0.1 localhost\n' > "$ROOT/etc/hosts"
           printf 'hosts: files dns\n' > "$ROOT/etc/nsswitch.conf"
@@ -388,7 +504,7 @@ jobs:
           # Pack UEFI Boot v4 yudi-installer.img (BootShim + SILICIUM_UEFI + PONGFAT1 UniXNU type="linux")
           # Verified on Xiaomi Pad 6 Max 14 (yudi) Android 13 ABL: UEFI injects sm8475-xiaomi-yudi.dtb + initrd cleanly!
           mkdir -p /tmp/uefi-boot /tmp/fat-stage/EFI/UniXNU/Payloads
-          cp "$ROOT/opt/yudi/prebuilts/yudi-prebuilt-boot-v1.0.2.tar.gz" /tmp/uefi-boot/prebuilt-boot.tar.gz
+          cp "$ROOT/opt/yudi/prebuilts/yudi-prebuilt-boot-${PREBUILT_VER}.tar.gz" /tmp/uefi-boot/prebuilt-boot.tar.gz
           tar -xzf /tmp/uefi-boot/prebuilt-boot.tar.gz -C /tmp/uefi-boot
           cp /tmp/out/Image /tmp/fat-stage/EFI/UniXNU/Payloads/Image
           cp /tmp/out/initramfs.cpio.gz /tmp/fat-stage/EFI/UniXNU/Payloads/initramfs.cpio.gz

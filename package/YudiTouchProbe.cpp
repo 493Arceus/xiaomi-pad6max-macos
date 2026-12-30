@@ -364,7 +364,11 @@ bool geniTransfer(const uint8_t *tx, uint8_t *rx, uint32_t len) {
     gSe.w(kSpiRxTransLen, len);
     gSe.w(kGeniMCmd0, kSpiFullDuplex);
 
+    unsigned idlePolls = 0;
+    uint64_t nextYield = 0;
+    clock_interval_to_deadline(8u, NSEC_PER_MSEC, &nextYield);
     while (mach_absolute_time() < deadline) {
+        const uint32_t sentBefore = sent, gotBefore = got;
         while (sent < len) {
             const uint32_t used = gSe.r(kGeniTxFifoStatus) & 0x01ffffffu;
             if (used >= gFifoDepth) break;
@@ -382,7 +386,23 @@ bool geniTransfer(const uint8_t *tx, uint8_t *rx, uint32_t len) {
             geniDrain(rx, len, &got);
             return got == len;
         }
-        spinUs(1);
+        if (mach_absolute_time() >= nextYield) {
+            /* Bound continuous CPU residency to <=8 ms even when the SPI FIFO makes steady
+             * forward progress (large FW downloads), preventing XNU's 1 s fixed-priority
+             * scheduler fail-safe from ever firing on yudi-touch. */
+            idlePolls = 0;
+            IOSleep(1);
+            clock_interval_to_deadline(8u, NSEC_PER_MSEC, &nextYield);
+        } else if (sent != sentBefore || got != gotBefore) {
+            idlePolls = 0;
+            spinUs(1);
+        } else if (++idlePolls >= 64u) {
+            idlePolls = 0;
+            IOSleep(1);
+            clock_interval_to_deadline(8u, NSEC_PER_MSEC, &nextYield);
+        } else {
+            spinUs(1);
+        }
     }
     geniRecover();
     return false;
@@ -575,10 +595,12 @@ bool imageDownload(const uint8_t *fw, uint32_t size) {
             uint32_t left = gParts[i].size, sram = gParts[i].sram, bin = gParts[i].bin;
             if (!left) continue;
             if ((uint64_t)bin + left + 1 <= size) left++;
+            unsigned chunks = 0;
             while (left) {
                 const uint32_t n = left < kNvtChunk ? left : kNvtChunk;
                 if (!nvtWrite(sram, fw + bin, n)) goto retry;
                 sram += n; bin += n; left -= n;
+                if ((++chunks & 3u) == 0u) IOSleep(1);
             }
         }
         if (gImageCascadeHeader) {

@@ -3,38 +3,40 @@
   <a href="#支持状态与真实情况"><img alt="Device" src="https://img.shields.io/badge/device-Xiaomi%20Pad%206%20Max%2014%20(yudi)-FF6900"></a>
   <a href="#支持状态与真实情况"><img alt="SoC" src="https://img.shields.io/badge/SoC-Snapdragon%208+%20Gen%201%20(SM8475)-3253DC"></a>
   <a href="#支持状态与真实情况"><img alt="OS" src="https://img.shields.io/badge/OS-macOS%2027.3%2016K%20(26C5035r)-0A84FF"></a>
-  <a href="https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/tag/v1.0.2"><img alt="Release" src="https://img.shields.io/badge/release-v1.0.2-238636"></a>
+  <a href="https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/tag/v1.1.0"><img alt="Release" src="https://img.shields.io/badge/release-v1.1.0-238636"></a>
   <a href="#赞赏支持"><img alt="Sponsor" src="https://img.shields.io/badge/sponsor-WeChat-07C160?logo=wechat&logoColor=white"></a>
 </p>
 
-# xiaomi-pad6max-macos (`v1.0.2`)
-
-> [!WARNING]
-> **【暂停刷入公告】当前 `v1.0.2` 平板端一键在线安装器存在已知问题（全新安装后引导重启循环 / 首次登录卡在管理员授权弹窗），正在加急修复与实机全量验证中，暂时请勿使用 `v1.0.2` 一键刷入！**
-> 修复版（`v1.1.0`：已修复 `VROOTKEY`/`SHNGROOT v2` 重启循环、支持无键盘自动直进桌面与触控虚拟键盘、集成 `TurnipMetal A730`）将在全量实机冒烟测试通过后正式发布，请耐心等待。
+# xiaomi-pad6max-macos (`v1.1.0`)
 
 **小米平板 6 Max 14（`yudi` / 骁龙 8+ Gen 1 / SM8475）裸机原生运行 macOS 27.3（`26C5035r`，16 KiB 页，XNU `12377.121.6`）。**
 
-不是虚拟机、不是远程串流：macOS 的 XNU 内核直接驱动平板硬件，支持 14 英寸 2.8K 120 Hz 触控屏、五档 Retina HiDPI、Adreno 730 Metal GPU、8 扬声器、Wi-Fi/蓝牙、磁吸键盘盖以及前置 10-bit 摄像头与原生面容 ID 刷脸解锁。
+不是虚拟机、不是远程串流：macOS 的 XNU 内核直接驱动平板硬件，支持 14 英寸 2.8K 120 Hz 触控屏、五档 Retina HiDPI、Adreno 730 TurnipMetal GPU、8 扬声器、5 GHz Wi-Fi/蓝牙、原生触控虚拟键盘与磁吸键盘盖。
 
 > **合规与诚实声明：**
 > 1. **纯 GitHub 零编译安装、零专有文件、零个人隐私**：本公开仓库与 GitHub Release 仅发布纯开源代码、平板端在线安装器 `yudi-installer.img` 与开源预构建件，**绝不包含** Apple 系统镜像、小米/高通闭源固件或任何个人账号/隐私数据。
-> 2. **全部数据来自真机实测**：下方的「支持状态与真实情况」严格区分 **✅ 已跑通**、**🟡 部分可用/有局限**、**❌ 暂不支持**，不回避待机功耗、快充、多内存 SKU、视频硬解、外接屏等当前真实短板。
+> 2. **全部数据来自真机实测**：下方的「支持状态与真实情况」严格区分 **✅ 已跑通**、**🟡 部分可用/有局限**、**❌ 暂不支持**，不回避首次开机着色器编译耗时、待机功耗、快充、多内存 SKU、视频硬解、外接屏等当前真实短板。
 
-[核心更新 (`v1.0.2`)](#v102-核心更新纯-github-零编译平板端在线安装器) · [支持状态与真实情况](#支持状态与真实情况) · [小白一键刷机指南](docs/INSTALL.md) · [实机截图](#实机截图) · [合规与致谢](#合规与安全声明)
+[核心更新 (`v1.1.0`)](#v110-核心更新turnipmetal-a730--零重启循环--免代理一键刷机) · [支持状态与真实情况](#支持状态与真实情况) · [小白一键刷机指南](docs/INSTALL.md) · [实机截图](#实机截图) · [合规与致谢](#合规与安全声明)
 
 ---
 
-## `v1.0.2` 核心更新（纯 GitHub 零编译平板端在线安装器）
+## `v1.1.0` 核心更新（TurnipMetal A730 + 零重启循环 + 免代理一键刷机）
 
-- **对标 [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的平板端图形化触控安装器（`yudi-installer.img`）**：
-  - 电脑只需下载 [`yudi-installer-launcher-v1.0.2.zip`](https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/tag/v1.0.2) 双击运行（自动校验 `product=yudi` + `unlocked=yes`，仅 2 秒纯内存启动 `fastboot boot yudi-installer.img`，**零编译、零 Python、零命令行**）。
-  - 平板点亮原生 **`2880×1800` 中文 LVGL 9.6.1 触控安装界面**（实机跑通 UFS 3.1 @ 300 MHz + NT36532 触控 + SM8475 PCIe0 WCN6855 `hw2.1` 2.4G/5G Wi-Fi）：在平板上直接连 Wi-Fi（支持 HTTP 代理），从 Apple 官方服务器直拉 `macOS 27.3 (26C5035r)`，从平板自身只读分区提取合法固件与 DTB，就地完成 `apple_aea` 解密、`vroot_fast` 哈希签名、`UniXNU/XnuPrelink` 链接与写入；已装机用户自动支持 **保留数据无损更新**。
-- **单固件多内存动态 UEFI 适配（8 GB / 12 GB / 16 GB）**：
-  - 移除原 `SILICIUM_UEFI` 静态硬编码的 12 GB 高内存表，新增 `PongBootMemoryDxe` 启动期实时解析高通 ABL FDT `/memory` 并扣除 `/reserved-memory`、动态注册 64 KiB 对齐干净 DRAM + `DarwinBoot` 动态高窗（支持至 16 GiB）；**12 GB 实机已验证通过**（Linux 安装器可用 `9.54 GiB`，比静态表多出 `+324 MiB`），8 GB / 16 GB 由同一份固件动态适配（详见下方状态表）。
-- **内置 `v1.0.1` 全部实机优化**：原生面容 ID（`RecognizeMe-yudi`）、Wi-Fi 3.2× 极速扫描（`1.87 s`）、纯净无代码引导与 `0` 次 `shutdown_stall`、`kern.maxvnodes=131,072`、A730 马赛克修复 + 五档 2x HiDPI + Display P3、Apple TV 9099 修复、霍尔合盖休眠与极简登录项。
+- **彻底修复全新安装与热重启无限重启循环（实机全链路验证）**：
+  - 修复首次/重置 `Data` 卷下 `aks-keybag=1` 的 8 KiB 内核栈溢出（将 `AppleKeyStoreState` 4 KiB 槽位 I/O 迁至堆分配，`__DATA` 零增量；实测 `/private/var/.unixnu-aks-keybag-v1` 与 `identity-v1` 跨正常重启逐字节持久化）；
+  - 修复热重启高 `CNTPCT >= 40s` 下蓝牙探针抢跑与 GCC `0x62010` 无锁并发投票，改为启动锚点单调计时并等待 CDC / Wi-Fi / Audio 就绪；
+  - 同步修复满电 USB CDC 误断连、触控 SPI 8 ms 让出、未预链接 `__DATA <= 0x280000` 溢出门禁与 `uefi-watchdog=0`；实机完成 **从零 14 GB 一键全新安装 -> 自动重启免键盘直进桌面 -> 正常二次重启（35s 回桌面）** 全闭环。
+- **Adreno 730 `TurnipMetal` 16K GPU 驱动（默认启用，保留 `NativeAdrenoMetal` 后备）**：
+  - 移植开源 `TurnipMetal` 至 Adreno 730（`IR3_SINGLE_ONLY` 64 宽波前 + 16K 签名），`WindowServer` 实机加载运行；真机实测 `metal-conformance` **`353/360 = 98.06%`**、`metal-bench` 连续提交中位 **`36.21 us`**（GPU **`2.79 us`**）。
+- **无键盘平板友好体验 + 全套 16K 开源用户态**：
+  - 全新安装自动跳过首次管理员黑屏授权弹窗（移除 `DisabledTags;SecureToken`），免键盘自动登录直进桌面（默认账户 `yudi` / 密码 `1234`，进桌面后请自行修改密码）；
+  - 预装 16K 原生触控虚拟键盘（`unixnu-osk` + `UnixNUTouchKeyboard.app`）、`YudiStats.app`、`ShengAudio.driver`、`yudi-sleepd`、`yudi-powerbtn` 与本机提取 16K Type0 签名 `bluetoothd`。
+- **平板端一键在线安装器全面加固（国内免代理直连）**：
+  - 电脑下载 [`yudi-installer-launcher-v1.1.0.zip`](https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/tag/v1.1.0) 双击启动 `yudi-installer.img`（`104.44 MiB`，内置全部纯开源预构建件，安装期间**无需访问 GitHub**，仅直连 Apple 官方 CDN）；
+  - 安装器支持本机 `bd_m80.elf` + `regulatory.db` **5 GHz Wi-Fi 满格连接**、4 线程 × 8 MiB 并发下载与停滞重连、修复 `vroot_fast` `/dev/loop*` 块设备大小读取（`BLKGETSIZE64`）、128 B `SHNGROOT v2` + 每机独立随机 RSA-3072 `VROOTKEY` + CRC32 `SHNGDATA` 持久化；老用户支持 **保留数据无损更新**。
 
-## `v1.0.1` 底层与日用优化摘要
+## `v1.0.2` / `v1.0.1` 历史基线摘要
 
 相比 `v1.0-ultimate-16k`，本版聚焦 **日常可用性、速度与系统减负**：
 
@@ -58,16 +60,16 @@
 
 ## 支持状态与真实情况
 
-> 严格按 2026-12-28 `stage153-16k-daily-gold` 真机实测填写：✅ = 日常稳定可用，🟡 = 可用但有客观局限，❌ = 暂不支持。
+> 严格按 2026-12-30 `v1.1.0` (`5d7e4cb`) 真机实测填写：✅ = 日常稳定可用，🟡 = 可用但有客观局限，❌ = 暂不支持。
 
 ### 系统、存储与性能
 
 | 状态 | 项目 | 实测情况与客观说明 |
 | :---: | --- | --- |
-| ✅ | **核心与内存** | 骁龙 8+ Gen 1 8 核全开，16 KiB 页模式；**12 GB 机型**实机满血跑通（动态多内存 UEFI `SILICIUM_UEFI_yudi_darwinboot_multiram_16k.fd`，`Swapouts = 0`）；`kern.maxvnodes = 131,072` |
+| ✅ | **核心与内存** | 骁龙 8+ Gen 1 8 核全开，16 KiB 页模式；**12 GB 机型**实机满血跑通（动态多内存 UEFI，macOS 可用 `10.13 GB`，`SIP: enabled`）；`kern.maxvnodes = 131,072` |
 | 🟡 | **多内存版本适配** | 单份动态 FDT UEFI 固件自动按高通 ABL `/memory` 扩展高内存（`DarwinBoot` 动态高窗最高支持 16 GiB）：**12 GB** ✅ 实机验证通过；**8 GB / 16 GB** 🟡 架构已动态适配（作者仅持 12 GB 真机，暂未手测 8 GB / 16 GB 物理机，欢迎先纯内存启动验证反馈） |
-| ✅ | **开关机体验** | 纯黑极简启动进度条直达锁屏；已根治 `shutdown_stall` 关机卡死（`0` 份 stall 日志） |
-| ✅ | **面容 ID 解锁** | `RecognizeMe-yudi`（`4f/300ms`），开机自启、重启保留已录入人脸与权限 |
+| ✅ | **开关机与持久性** | 免键盘自动登录直进桌面（全新安装首次进桌面头 2–3 分钟内因 TurnipMetal 着色器首次编译与 Spotlight 索引会暂时偏慢，随后恢复流畅；正常二次重启约 35s 回桌面，AKS keybag/identity 跨重启持久化） |
+| 🟡 | **前置摄像头 & 面容 ID** | `v1.1.0` 默认启动参数为稳定性关闭 `cdsp=0 cam=0`；手动开启后可通过 `RecognizeMe-yudi` 实现 30 fps 前摄与面容解锁 |
 | ✅ | **Apple TV / Music** | 内核持久化 `AMPLibraryAgent` + `vmm-hide`，Apple TV 播放正常（不再报 `9099`） |
 | 🟡 | **Apple ID / App Store** | 受苹果服务端 Absinthe / FairPlay 硬件校验策略限制，非 Apple 芯片设备登录部分云服务仍可能受限，属社区共性现象 |
 | ❌ | **OTA 更新 / FileVault / x86** | 暂不支持系统在线更新、FileVault 磁盘加密与 Rosetta 2 (x86_64) 应用；仅支持原生 `arm64` 应用 |
@@ -78,7 +80,7 @@
 | 状态 | 项目 | 实测情况与客观说明 |
 | :---: | --- | --- |
 | ✅ | **内置屏幕** | 14 英寸 `2880×1800` **真 120 Hz** 硬件直出（`dpu81 err=0`）、五档 2x Retina HiDPI、Display P3 广色域、零刘海占位 |
-| ✅ | **Adreno 730 GPU** | `NativeAdrenoMetal V2` (v16 16K) 硬件加速，已修复马赛克；活跃底频 `415 MHz`，空闲回落 `220 MHz` |
+| ✅ | **Adreno 730 GPU** | **`TurnipMetal` (16K, `IR3_SINGLE_ONLY`)** 默认启用，`metal-conformance` 实测 **`353/360 = 98.06%`**，`metal-bench` 提交中位 `36.21 us`；保留 `NativeAdrenoMetal` 后备 |
 | ✅ | **8 扬声器 + 4 麦克风** | Hexagon ADSP + 8× `CS35L43` SmartPA + 4× DMIC + `ShengAudio.driver` CoreAudio 全双工收放 |
 | ✅ | **前置摄像头** | Sony IMX596 10-bit RAW10 -> 3×3 CCM 彩色 ISP -> 虚拟 UVC，Photo Booth / Face ID 实测 **`30 fps`**，与 CDSP NPU 零冲突共存 |
 | 🟡 | **视频播放与解码** | 网页与本地视频通过软件 VideoToolbox 在 120 Hz 流畅播放；高通 Venus VPU 2.0 硬件编解码闭环尚未完全打通 |
@@ -88,7 +90,7 @@
 
 | 状态 | 项目 | 实测情况与客观说明 |
 | :---: | --- | --- |
-| ✅ | **Wi-Fi (WCN6855)** | 5 GHz 开机自连，全信道扫描 **`1.87 s`**，定向重连 ~`0.1 s`，实测下载 `127.8 Mbps` / 上传 `104.0 Mbps` |
+| ✅ | **Wi-Fi (WCN6855)** | 5 GHz 开机自连（实测信道 149 `-33 dBm` / `866 Mbps` 协商速率），安装器内同步支持 `bd_m80.elf` 满格 5 GHz 扫描直连 |
 | ✅ | **蓝牙 (WCN6855)** | 3.2 Mbps HCI，原生识别 `State: On`，支持 A2DP 音频 / HID 键鼠 / GATT |
 | ✅ | **触控屏与实体按键** | NT36532 精准触控；音量+/音量-/电源键 PDC v2.7 轮询零冲突，支持电源键短按熄屏/唤醒 |
 | ✅ | **传感器与 NPU** | SLPI 光感（自动亮度）+ 重力（自动旋转）；Hexagon v69 CDSP NPU（`FastRPC 2.9–3.7 ms`，1 MiB 零拷贝 SMMU Tensor） |
@@ -103,11 +105,11 @@
 
 请阅读完整的新手向导：[**安装、一键刷机与恢复指南 (`docs/INSTALL.md`)**](docs/INSTALL.md)
 
-- **公开 GitHub Release [`v1.0.2`](https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/tag/v1.0.2)** 提供：
-  - **`yudi-installer-launcher-v1.0.2.zip`**（Windows / macOS / Linux 小白双击启动包，内置官方 `fastboot` 并支持自动拉取 `yudi-installer.img`）
-  - **`yudi-installer.img`**（纯开源平板端 `2880×1800` 中文触控在线安装器：Wi-Fi 直连 Apple 官方 CDN 下载组装，支持全新安装与保留数据更新）
-  - **`yudi-prebuilt-kernel-v1.0.1.tar.zst`** / **`yudi-prebuilt-boot-v1.0.2.tar.gz`**（多内存动态 UEFI + 干净基础 ADT）/ **`yudi-prebuilt-userland-v1.0.2.tar.gz`**（纯开源预构建件，由平板端安装器自动按 SHA-256 校验拉取）
-  - **`yudi-faceid-arm64-v1.0.1.tar.gz`**（开源 `RecognizeMe-yudi` 面容 ID）
+- **公开 GitHub Release [`v1.1.0`](https://github.com/a414339491-source/xiaomi-pad6max-macos/releases/tag/v1.1.0)** 提供：
+  - **`yudi-installer-launcher-v1.1.0.zip`**（Windows / macOS / Linux 小白双击启动包，内置官方 `fastboot` 并支持自动拉取 `yudi-installer.img`）
+  - **`yudi-installer.img`**（`104.44 MiB`，纯开源平板端 `2880×1800` 中文触控在线安装器：内置全部纯开源 16K 预构建件、支持 5 GHz Wi-Fi 直连 Apple 官方 CDN 下载组装，支持全新安装与保留数据更新）
+  - **`yudi-prebuilt-kernel-v1.1.0.tar.zst`** / **`yudi-prebuilt-boot-v1.1.0.tar.gz`**（多内存动态 UEFI + 干净基础 ADT）/ **`yudi-prebuilt-userland-v1.1.0.tar.gz`**（纯开源 16K `TurnipMetal` / 虚拟键盘 / 音频 / 工具预构建件）+ **`PREBUILT-SHA256SUMS`**
+  - **`yudi-faceid-arm64-v1.0.1.tar.gz`** + **`install_yudi_faceid_and_tune.sh`**（可选开源 `RecognizeMe-yudi` 面容 ID）
 - 仅需解压启动包、平板进 Fastboot、双击 **`00-Windows一键启动平板在线安装器(小白双击这个).bat`** 或 **`00-macOS一键启动平板在线安装器(小白双击这个).command`**，余下全在平板触控屏完成。
 
 ---

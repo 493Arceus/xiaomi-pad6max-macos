@@ -19,6 +19,7 @@ extern "C" {
 #include "TouchBoard.h"
 bool sm8550_apps_smmu_lock(void) __attribute__((weak_import));
 void sm8550_apps_smmu_unlock(void) __attribute__((weak_import));
+bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set) __attribute__((weak_import));
 }
 
 namespace {
@@ -189,8 +190,16 @@ int probeAudioCs35l43(char *out, size_t cap) {
     }
 
     // SM8450/SM8475 QUPv3 Wrap2 (GCC 0x62010): bits 0(core),1(s_ahb),2(m_ahb),3(core_2x),4(se0/qup15),6(se2/qup17)
-    gcc.w(0x62018u, gcc.r(0x62018u) | 1u); // GPLL0
-    gcc.w(0x62010u, gcc.r(0x62010u) | 0x5fu);
+    if (&sm8550_gcc_update32) {
+        if (!sm8550_gcc_update32(reinterpret_cast<volatile uint32_t *>(gcc.va + 0x62018u), 0u, 1u) ||
+            !sm8550_gcc_update32(reinterpret_cast<volatile uint32_t *>(gcc.va + 0x62010u), 0u, 0x5fu)) {
+            snprintf(out, cap, "qup2 gcc vote fail");
+            return -5;
+        }
+    } else {
+        gcc.w(0x62018u, gcc.r(0x62018u) | 1u); // GPLL0
+        gcc.w(0x62010u, gcc.r(0x62010u) | 0x5fu);
+    }
     static const uint32_t kHalts[6] = {0x33280u, 0x3328cu, 0x2e004u, 0x2e008u, 0x2e00cu, 0x2e274u};
     bool clksOk = false;
     for (unsigned i = 0; i < 2000 && !clksOk; ++i) {

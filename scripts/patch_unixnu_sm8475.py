@@ -357,6 +357,28 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
             pub_cpp.write_text(ptxt.replace(old_mb, new_mb, 1), encoding="utf-8")
             print(f"Patched {pub_cpp} (gpu-mailbox panel_off 25 ms throttle)")
 
+    # Dual-backend Metal dispatch: when gpu-turnip=1 is active, route AGXAccelerator::newUserClient
+    # to TurnipMetal's TurnipDeviceUserClient / GpuWindowClient instead of NativeAdrenoMetal.
+    for acc_cpp in unixnu.rglob("NativeAdrenoAccelerator.cpp"):
+        atxt = acc_cpp.read_text(encoding="utf-8")
+        if "yudi_turnip_new_user_client" in atxt:
+            continue
+        old_decl = 'extern "C" IOReturn native_adreno_new_user_client(IOService *,task_t,void *,UInt32,OSDictionary *,IOUserClient **,unsigned);'
+        new_decl = (
+            'extern "C" IOReturn native_adreno_new_user_client(IOService *,task_t,void *,UInt32,OSDictionary *,IOUserClient **,unsigned);\n'
+            'extern "C" bool yudi_turnip_active(void) __attribute__((weak_import));\n'
+            'extern "C" IOReturn yudi_turnip_new_user_client(IOService *,task_t,void *,UInt32,OSDictionary *,IOUserClient **) __attribute__((weak_import));'
+        )
+        old_body = '    unsigned limit=0;   /* gpu-metal-opens: connections granted to each process name (0 = unlimited, as on Apple GPUs) */'
+        new_body = (
+            '    if(&yudi_turnip_active && yudi_turnip_active() && &yudi_turnip_new_user_client)\n'
+            '        return yudi_turnip_new_user_client(this,owningTask,securityID,type,properties,handler);\n'
+            '    unsigned limit=0;   /* gpu-metal-opens: connections granted to each process name (0 = unlimited, as on Apple GPUs) */'
+        )
+        if old_decl in atxt and old_body in atxt:
+            acc_cpp.write_text(atxt.replace(old_decl, new_decl, 1).replace(old_body, new_body, 1), encoding="utf-8")
+            print(f"Patched {acc_cpp} (dual-backend TurnipMetal newUserClient dispatch)")
+
 
 def patch_bootstrap_and_sectalign(unixnu: Path) -> None:
     for bp in (
@@ -489,28 +511,56 @@ def patch_outside_window_cache_sync(unixnu: Path) -> None:
 
 
 def patch_apple_keystore_pr10(unixnu: Path) -> None:
-    """Apply upstream UniXNU/AppleKeyStoreState PR #10 (macOS 27.3 keybag passcode + cku/dku classes).
+    """Apply upstream UniXNU/AppleKeyStoreState PR #10 and off-stack slot I/O patches.
 
-    Fixes `mapProtectionClass()` missing class 10 (cku) and 11 (dku) and mis-mapped 7..9,
-    selector 9 scalar passcode copyin, selector 42 ACM handle guard, and uptime backoff deadline
-    so macOS 27.3 Apple Account & App Store sign-in succeed with `aks-keybag=1`.
+    - 01-pr10-macos27-keybag-passcode-classes.patch: fixes `mapProtectionClass()` missing class 10 (cku)
+      and 11 (dku) and mis-mapped 7..9, selector 9 scalar passcode copyin, selector 42 ACM handle guard,
+      and uptime backoff deadline so macOS 27.3 Apple Account & App Store sign-in succeed with `aks-keybag=1`.
+    - 02-keybag-offstack-slot-io.patch: moves 4 KiB slot encode/zero buffers in `persistLocked()`,
+      `reset()`, `writeSlot(sz == 0u)`, and 3.5 KiB `refKeyCall()` output buffer off the 16 KiB kernel stack
+      to prevent arm64 kernel stack overflow during first-boot keybag creation and passcode commits.
     """
     aks_dir = unixnu / "drivers" / "AppleKeyStoreState"
     kb_h = aks_dir / "NativeKeyStoreKeybag.h"
+    kbf_h = aks_dir / "NativeKeyStoreKeybagFile.h"
+    ev_cpp = aks_dir / "NativeKeyStoreEvents.cpp"
     if not kb_h.is_file():
         return
-    if "AfterFirstUnlock (3, 7, 10)" in kb_h.read_text(encoding="utf-8"):
-        return
-    patch_file = Path(__file__).resolve().parents[1] / "patches" / "applekeystore" / "01-pr10-macos27-keybag-passcode-classes.patch"
-    assert patch_file.is_file(), f"Missing AKS PR #10 patch: {patch_file}"
-    subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_file)], check=True)
-    # Invalidate cached AppleKeyStoreState archive under out/ so incremental builds recompile it.
-    out_dir = unixnu / "out"
-    if out_dir.is_dir():
-        for arc in out_dir.rglob("libAppleKeyStoreState.a"):
-            shutil.rmtree(arc.parent, ignore_errors=True)
-            print(f"Cleared cached AKS archive dir {arc.parent}")
-    print(f"Patched {aks_dir} with AppleKeyStoreState PR #10 (keyclass 6..12 + sel 9/42)")
+    patch_dir = Path(__file__).resolve().parents[1] / "patches" / "applekeystore"
+    applied_any = False
+
+    if "AfterFirstUnlock (3, 7, 10)" not in kb_h.read_text(encoding="utf-8"):
+        patch_01 = patch_dir / "01-pr10-macos27-keybag-passcode-classes.patch"
+        assert patch_01.is_file(), f"Missing AKS PR #10 patch: {patch_01}"
+        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_01)], check=True)
+        applied_any = True
+        print(f"Patched {aks_dir} with AppleKeyStoreState PR #10 (keyclass 6..12 + sel 9/42)")
+
+    kb_txt = kb_h.read_text(encoding="utf-8")
+    kbf_txt = kbf_h.read_text(encoding="utf-8") if kbf_h.is_file() else ""
+    ev_txt = ev_cpp.read_text(encoding="utf-8") if ev_cpp.is_file() else ""
+    if ("cb.allocScratch(cb.ctx, kSlotSize)" not in kb_txt or
+            "IOMallocData(unixnu::aks_keybag::kSlotSize)" not in kbf_txt or
+            (ev_cpp.is_file() and "native_aks_keybag_alloc_scratch(kOutCap)" not in ev_txt)):
+        patch_02 = patch_dir / "02-keybag-offstack-slot-io.patch"
+        assert patch_02.is_file(), f"Missing AKS off-stack slot I/O patch: {patch_02}"
+        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_02)], check=True)
+        applied_any = True
+        print(f"Patched {aks_dir} with off-stack keybag slot I/O (02-keybag-offstack-slot-io.patch)")
+
+    if applied_any:
+        # Invalidate cached AppleKeyStoreState archive and KeyStoreProbe/NativeKeyStoreEvents objects under out/.
+        out_dir = unixnu / "out"
+        if out_dir.is_dir():
+            for arc in list(out_dir.rglob("libAppleKeyStoreState.a")):
+                if arc.parent.exists():
+                    shutil.rmtree(arc.parent, ignore_errors=True)
+                    print(f"Cleared cached AKS archive dir {arc.parent}")
+            for pattern in ("KeyStoreProbe.o", "NativeKeyStoreEvents*.o"):
+                for obj in list(out_dir.rglob(pattern)):
+                    if obj.exists() and obj.is_file():
+                        obj.unlink()
+                        print(f"Cleared cached AKS object {obj}")
 
 
 def patch_vmm_hide_1024_and_plus_space(unixnu: Path) -> None:
@@ -710,6 +760,73 @@ def patch_vmm_hide_1024_and_plus_space(unixnu: Path) -> None:
                 print(f"Patched cached {hvg_c} (vmm_hide[1024] + '+'->' ' matching)")
 
 
+def patch_ramblock_internal_ufs(unixnu: Path) -> None:
+    """Apply GuangYiDing/RamBlock#1: report UFS + Internal in Protocol Characteristics on macOS.
+
+    Without this, macOS Disk Arbitration treats the packed >2 GiB APFS Data disk as an external
+    virtual disk image instead of an internal UFS SSD.
+    """
+    rb_dir = unixnu / "drivers" / "RamBlock"
+    rb_cpp = rb_dir / "NativeRamBlock.cpp"
+    if not rb_cpp.is_file():
+        return
+    sp_h = rb_dir / "StorageProtocol.h"
+    sp_src = (
+        "// SPDX-License-Identifier: BSD-2-Clause-Patent\n"
+        "#pragma once\n"
+        "#include <IOKit/storage/IOStorageProtocolCharacteristics.h>\n"
+        "\n"
+        "// APFS probes the seed before attachStore(). Only a large seed requires the UFS store for writes.\n"
+        "// Reporting Virtual Interface would classify Data as a disk image.\n"
+        "static void ramBlockPublishProtocol(IOService *device, bool isBig) {\n"
+        "  if (!isBig) return;\n"
+        "  OSDictionary *protocol = OSDictionary::withCapacity(2);\n"
+        "  if (!protocol) return;\n"
+        "  OSString *type = OSString::withCString(\"UFS\");\n"
+        "  OSString *location = OSString::withCString(kIOPropertyInternalKey);\n"
+        "  if (type && location && protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, type) &&\n"
+        "      protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, location)) {\n"
+        "    device->setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);\n"
+        "  }\n"
+        "  OSSafeReleaseNULL(location);\n"
+        "  OSSafeReleaseNULL(type);\n"
+        "  protocol->release();\n"
+        "}\n"
+    )
+    changed = False
+    if not sp_h.is_file() or sp_h.read_text(encoding="utf-8") != sp_src:
+        sp_h.write_text(sp_src, encoding="utf-8")
+        changed = True
+    txt = rb_cpp.read_text(encoding="utf-8")
+    if "ramBlockPublishProtocol" not in txt:
+        inc_old = '#include <pexpert/pexpert.h>\n#include "SparseDisk.h"'
+        inc_new = (
+            '#include <pexpert/pexpert.h>\n'
+            '#if XNU_TARGET_OS_OSX\n'
+            '#include "StorageProtocol.h"\n'
+            '#endif\n'
+            '#include "SparseDisk.h"'
+        )
+        call_old = "  OSSafeReleaseNULL(medium);\n  OSSafeReleaseNULL(characteristics);"
+        call_new = (
+            "  OSSafeReleaseNULL(medium);\n"
+            "  OSSafeReleaseNULL(characteristics);\n"
+            "#if XNU_TARGET_OS_OSX\n"
+            "  ramBlockPublishProtocol(this, isBig);\n"
+            "#endif"
+        )
+        assert inc_old in txt and call_old in txt, f"Unexpected NativeRamBlock.cpp layout in {rb_cpp}"
+        rb_cpp.write_text(txt.replace(inc_old, inc_new, 1).replace(call_old, call_new, 1), encoding="utf-8")
+        changed = True
+    if changed:
+        out_dir = unixnu / "out"
+        if out_dir.is_dir():
+            for arc in out_dir.rglob("libRamBlock.a"):
+                shutil.rmtree(arc.parent, ignore_errors=True)
+                print(f"Cleared cached RamBlock archive dir {arc.parent}")
+        print(f"Patched {rb_dir} (RamBlock UFS + Internal Protocol Characteristics)")
+
+
 def patch_launchd_removable_view(unixnu: Path) -> None:
     """Idempotently patch cached bsd/vfs/vfs_syscalls.c for incremental builds (UniXNU-sheng#296)."""
     out_dir = unixnu / "out"
@@ -762,6 +879,7 @@ def main() -> int:
         patch_profile_toml(unixnu)
         patch_outside_window_cache_sync(unixnu)
         patch_apple_keystore_pr10(unixnu)
+        patch_ramblock_internal_ufs(unixnu)
         patch_vmm_hide_1024_and_plus_space(unixnu)
     if args.mode in ("post-fetch", "all"):
         patch_native_ufs_and_smmu(unixnu)
@@ -769,6 +887,7 @@ def main() -> int:
         patch_bootstrap_and_sectalign(unixnu)
         patch_outside_window_cache_sync(unixnu)
         patch_apple_keystore_pr10(unixnu)
+        patch_ramblock_internal_ufs(unixnu)
         patch_vmm_hide_1024_and_plus_space(unixnu)
         patch_launchd_removable_view(unixnu)
         patch_prepare_xnu_source_mirrors(unixnu)

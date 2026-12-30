@@ -18,15 +18,48 @@ NOTCH_PROPERTIES = (
     "has-round-cornered-mac-display",
 )
 
+# SM8475 (yudi) low-bank (< 4 GiB) reserved ranges that XNU must NEVER adopt from
+# /chosen/darwinboot-memory-outside, regardless of UEFI memory map flags:
+#   - 0x80000000 + 0x0BC00000: HYP, DT, AOP, CMD_DB, SMEM, CPUCP, CDSP secure, Video, SLPI, CDSP, IPA, GPU zap, SPSS, SPU
+#   - 0x9EE00000 + 0x1C200000: CVP, Camera, ADSP, Demura, DBI, UEFI FD/Stack/Heap, ramoops, ABL Kernel load, Display cont_splash
+#   - 0xE0000000 + 0x00B00000: QHEE BSP, CPUSYS VM, HYP reserved
+#   - 0xE5500000 + 0x00200000: TrustUI VM QRTR/vblk/swiotlb
+#   - 0xE8800000 + 0x08C00000: TZ stats, tags, QTEE, TZApps
+#   - 0xF8000000 + 0x08000000: Audio DSP fixed low DMA (0xF9000000/0xFB000000) + SM8475 0xF8000000 SError guard
+SM8475_OUTSIDE_SLOTS = 64
+SM8475_DRAM_BASE = 0x80000000
+SM8475_DRAM_SIZE = 0x80000000
+SM8475_DARWINBOOT_MEMORY_SIZE = 0x180000000
+SM8475_OUTSIDE_KEPT: Tuple[Tuple[int, int], ...] = (
+    (0x80000000, 0x0BC00000),
+    (0x8BC00000, 0x13200000),  # stock.dtb mpss_region@8bc00000 (no-map XPU-protected)
+    (0x9EE00000, 0x1C200000),
+    (0xBB000000, 0x25000000),  # OEM VM + ABL initrd load band
+    (0xE0000000, 0x00B00000),
+    (0xE5500000, 0x00200000),
+    (0xE8800000, 0x08C00000),
+    (0xF8000000, 0x08000000),
+)
+
 MACOS27_TEXT_FIXUPS = (
     b"dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5\x00"
     b"dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a\x00"
     b"appstoreagent,6d3388,412a009021801f91,c12a009021803391\x00"
     b"dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294\x00"
-    b"MenuBarAgent,cf9698,04b00094,20008052\x00"
-    b"MenuBarAgent,cff278,0c990094,20008052\x00"
-    b"MenuBarAgent,57e134,55b40094,20008052\x00"
-    b"MenuBarAgent,583d94,3d9d0094,20008052\x00"
+    # MenuBarAgent (macOS 27.3 26C5035r, from liuqin board.toml):
+    # Enable Live Activities on non-notched displays while hiding BOTH black notch-pill layers when idle.
+    b"MenuBarAgent,1fba74,48fd0736,1f2003d5\x00"
+    b"MenuBarAgent,138008,5b079f1a,3b008052\x00"
+    b"MenuBarAgent,1b3c50,e9179f1a,29008052\x00"
+    b"MenuBarAgent,138388,3ccd1194,1f2003d5\x00"
+    b"MenuBarAgent,1b8694,218300ad,cb024039\x00"
+    b"MenuBarAgent,1b869c,a80314f8,6b010012\x00"
+    b"MenuBarAgent,1b86a4,2203803d,2c008052\x00"
+    b"MenuBarAgent,1b86e8,2800805248c51539,4cc515394bc91539\x00"
+    # macOS 27.3 26C5035r loginwindow (LWRegisterForSleepWakeNotifications):
+    # keep retrying WindowServer sleep-wake registration every 0.5 s instead of giving up after 10 s.
+    b"loginwindow,7e53c,65050054,1f2003d5\x00"
+    b"loginwindow,7e5f0,44b1ff54,8afdff17\x00"
 )
 
 
@@ -144,7 +177,12 @@ def main() -> int:
     ap.add_argument(
         "--fairplay-defaults",
         action="store_true",
-        help="Ensure /defaults has insecure_hpr=1 and fp-identity-scrambler-version=2 for ACM KE[0] and FairPlay Streaming",
+        help="Ensure /defaults has insecure_hpr=1, fp-identity-scrambler-version=2, and no-effaceable-storage=1",
+    )
+    ap.add_argument(
+        "--no-effaceable-storage",
+        action="store_true",
+        help="Set /defaults/no-effaceable-storage=1 so apfs.kext wraps container keybags without SEP (fixes Error 92 / SecureToken)",
     )
     ap.add_argument(
         "--maxvnodes",
@@ -155,7 +193,17 @@ def main() -> int:
     ap.add_argument(
         "--macos27-text-fixups",
         action="store_true",
-        help="Install all 26C5035r signed-text fixups (QuartzCore BGRA/clone, appstoreagent Data catalog, Launchpad ATX, and zero-cutout MenuBarAgent CenterHUD)",
+        help="Install all 26C5035r signed-text fixups (QuartzCore BGRA/clone, appstoreagent Data catalog, Launchpad ATX, MenuBarAgent CenterHUD, and loginwindow sleep-wake retry)",
+    )
+    ap.add_argument(
+        "--outside-memory",
+        action="store_true",
+        help="Populate /chosen/darwinboot-memory-outside and darwinboot-memory-outside-kept (ONLY for UEFI FDs that implement darwinboot-memory-outside-kept!)",
+    )
+    ap.add_argument(
+        "--strip-outside-memory",
+        action="store_true",
+        help="Remove darwinboot-memory-outside* properties and restore proven high-bank dram-base=0x800000000, dram-size=0x280000000, darwinboot-memory-size=0x280000000",
     )
     ap.add_argument(
         "--verify-roundtrip",
@@ -206,7 +254,16 @@ def main() -> int:
             root.children.append(defaults)
         defaults.set_property("insecure_hpr", struct.pack("<I", 1))
         defaults.set_property("fp-identity-scrambler-version", struct.pack("<I", 2))
-        print("Set /defaults/insecure_hpr=1 and /defaults/fp-identity-scrambler-version=2")
+        defaults.set_property("no-effaceable-storage", struct.pack("<I", 1))
+        print("Set /defaults/insecure_hpr=1, fp-identity-scrambler-version=2, no-effaceable-storage=1")
+
+    if args.no_effaceable_storage:
+        defaults = root.find("/defaults")
+        if defaults is None:
+            defaults = AdtNode(properties=[("name", 0, b"defaults\x00")])
+            root.children.append(defaults)
+        defaults.set_property("no-effaceable-storage", struct.pack("<I", 1))
+        print("Set /defaults/no-effaceable-storage=1")
 
     if args.maxvnodes is not None:
         if args.maxvnodes < 16384 or args.maxvnodes > 262144:
@@ -224,7 +281,46 @@ def main() -> int:
             chosen = AdtNode(properties=[("name", 0, b"chosen\x00")])
             root.children.append(chosen)
         chosen.set_property("text-fixups", MACOS27_TEXT_FIXUPS)
-        print(f"Set /chosen/text-fixups ({len(MACOS27_TEXT_FIXUPS)} bytes, 8 entries)")
+        n_entries = len([x for x in MACOS27_TEXT_FIXUPS.split(b"\x00") if x])
+        print(f"Set /chosen/text-fixups ({len(MACOS27_TEXT_FIXUPS)} bytes, {n_entries} entries)")
+
+    if args.outside_memory and args.strip_outside_memory:
+        raise SystemExit("ERROR: --outside-memory and --strip-outside-memory are mutually exclusive")
+
+    if args.strip_outside_memory:
+        chosen = root.find("/chosen")
+        if chosen is None:
+            chosen = AdtNode(properties=[("name", 0, b"chosen\x00")])
+            root.children.append(chosen)
+        chosen.delete_property("darwinboot-memory-outside")
+        chosen.delete_property("darwinboot-memory-outside-kept")
+        chosen.delete_property("darwinboot-memory-floor")
+        chosen.set_property("dram-base", struct.pack("<Q", 0x800000000))
+        chosen.set_property("dram-size", struct.pack("<Q", 0x280000000))
+        chosen.set_property("darwinboot-memory-size", struct.pack("<Q", 0x280000000))
+        print(
+            "Stripped /chosen/darwinboot-memory-outside* and restored safe high-bank "
+            "dram-base=0x800000000, dram-size=0x280000000, darwinboot-memory-size=0x280000000"
+        )
+
+    if args.outside_memory:
+        chosen = root.find("/chosen")
+        if chosen is None:
+            chosen = AdtNode(properties=[("name", 0, b"chosen\x00")])
+            root.children.append(chosen)
+        chosen.set_property("dram-base", struct.pack("<Q", SM8475_DRAM_BASE))
+        chosen.set_property("dram-size", struct.pack("<Q", SM8475_DRAM_SIZE))
+        chosen.set_property("darwinboot-memory-size", struct.pack("<Q", SM8475_DARWINBOOT_MEMORY_SIZE))
+        chosen.delete_property("darwinboot-memory-floor")
+        chosen.set_property("darwinboot-memory-outside", bytes(SM8475_OUTSIDE_SLOTS * 16))
+        kept_blob = b"".join(struct.pack("<QQ", base, size) for base, size in SM8475_OUTSIDE_KEPT)
+        chosen.set_property("darwinboot-memory-outside-kept", kept_blob)
+        print(
+            f"Set /chosen dram-base={SM8475_DRAM_BASE:#x}, dram-size={SM8475_DRAM_SIZE:#x}, "
+            f"darwinboot-memory-size={SM8475_DARWINBOOT_MEMORY_SIZE:#x} (8GB-safe floor, auto-expanded on 12/16GB), "
+            f"darwinboot-memory-outside ({SM8475_OUTSIDE_SLOTS} slots) and "
+            f"darwinboot-memory-outside-kept ({len(SM8475_OUTSIDE_KEPT)} bands)"
+        )
 
     if args.output is not None:
         out_bytes = serialize_adt(root)

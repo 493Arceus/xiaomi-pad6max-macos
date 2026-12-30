@@ -113,7 +113,7 @@ const uint8_t kFeatureD3[] COVER_CONST = {
     0xd3, 0x01, 18, 26, 0x07, 0x95, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00
 };
 // Width = 10400 (104.00 mm), Height = 6500 (65.00 mm), minX = -5200, minY = 0, maxX = +5200, maxY = +6500
-// (matches measured yudi Nanosic 803 raw 2600 x 1625 counts at 25 counts/mm, exact 16:10 aspect).
+// (matches yudi Nanosic 803 raw 2880 x 1800 counts mapped isotropically to 16:10 104.00 x 65.00 mm).
 const uint8_t kFeatureD9[] COVER_CONST = {
     0xd9,
     0xa0, 0x28, 0x00, 0x00,
@@ -356,6 +356,7 @@ public:
     }
     void setEnabled(bool on) {
         enabled = on ? 1 : 0;
+        setProperty("keyboard-cover-attached", on);
 #if !NATIVE_COVER_POINTER
         const uint8_t report[2] = {kPowerId, enabled};
         submit(report, sizeof report);
@@ -414,6 +415,7 @@ public:
         // keyboard mapper does not alter Xiaomi's key layout (ShengTrackpadCover sets Built-In = true instead, and
         // palm contacts without hardware confidence are lifted in wn8030_touchpad_report / KeyboardProbe.cpp).
         if (!setProperty("HIDDefaultBehavior", true)) return false;
+        setProperty("keyboard-cover-attached", enabled != 0);
 #if NATIVE_COVER_POINTER
         // Child-before-parent startup: start ShengTrackpadCover before this->IOHIDDevice::start(provider) registers
         // ShengKeyboardCover, and terminate + release the child if parent registration fails.

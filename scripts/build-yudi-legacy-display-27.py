@@ -295,7 +295,126 @@ if 'IODeviceMemory::withRange(0xae01000,0x8f000);' in nld_txt:
     )
 require('IODeviceMemory::withRange(0xae00000,0x84000);' in nld_txt, 'NativeLegacyDisplay.cpp missing yudi 16K-aligned MDP range 0xae00000+0x84000')
 # Lock vsyncTick() cadence to the panel's real measured hardware latch period (~8314 us / 120.28 Hz)
-# instead of nominal 8333.3 us (120.00 Hz), eliminating 19 us/frame beat drift and testufo SYNC FAILURE.
+# instead of nominal 8333.3 us (120.00 Hz), eliminating 19 us/frame beat drift and testufo SYNC FAILURE,
+# AND add adaptive idle refresh cadence (`vsync-idle=1` default on; `vsync-idle=0` disables;
+# `vsync-idle-hz=30|60`): smoothly drops VSync delivery 120 -> 60 Hz after 1.0 s static and -> 30 Hz
+# after 3.0 s static without disturbing DSI panel timing, snapping back to 120 Hz in 0 ms on any swap
+# commit or HID/touch/keyboard input event!
+VSYNC_EXTERN_OLD = 'extern "C" {volatile uint32_t native_legacy_panel_off=0;}'
+VSYNC_EXTERN_NEW = (
+    'extern "C" {volatile uint32_t native_legacy_panel_off=0; volatile uint32_t native_legacy_vsync_eff_hz=120u;}\n'
+    'extern "C" volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));'
+)
+if 'native_legacy_vsync_eff_hz' not in nld_txt:
+    require(VSYNC_EXTERN_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing native_legacy_panel_off anchor')
+    nld_txt = nld_txt.replace(VSYNC_EXTERN_OLD, VSYNC_EXTERN_NEW, 1)
+
+VSYNC_FIELDS_OLD = (
+    '    unsigned vsyncHz=0;\n'
+    '    bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;'
+)
+VSYNC_FIELDS_NEW = (
+    '    unsigned vsyncHz=0;\n'
+    '    uint64_t vsyncLastActAbs=0,vsyncIdle1sAbs=0,vsyncIdle3sAbs=0;\n'
+    '    uint32_t vsyncLastHidSum=0,vsyncIdleDiv=1u,vsyncHwSkip=0u,vsyncIdleEn=1u,vsyncIdleMinHz=30u;\n'
+    '    bool vsyncArmed=false,gopVsyncPll=false,gopLatch2Stage=false,latchCoarseWake=false;\n'
+    '    static uint32_t readHidActivitySum() {\n'
+    '        if(!&native_hid_input_events)return 0u;\n'
+    '        return __atomic_load_n(&native_hid_input_events[0],__ATOMIC_RELAXED)+\n'
+    '               __atomic_load_n(&native_hid_input_events[1],__ATOMIC_RELAXED)+\n'
+    '               __atomic_load_n(&native_hid_input_events[2],__ATOMIC_RELAXED);\n'
+    '    }\n'
+    '    void noteDisplayActivity(uint64_t now) {\n'
+    '        vsyncLastActAbs=now;\n'
+    '        vsyncLastHidSum=readHidActivitySum();\n'
+    '        if(vsyncIdleDiv>1u) {\n'
+    '            vsyncIdleDiv=1u;\n'
+    '            vsyncHwSkip=0u;\n'
+    '            if(vsyncHz)__atomic_store_n(&native_legacy_vsync_eff_hz,vsyncHz,__ATOMIC_RELAXED);\n'
+    '            if(vsyncArmed && vsyncTimer && !gopHwVblank && vsyncInterval) {\n'
+    '                const uint64_t effInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;\n'
+    '                const uint64_t soon=now+effInt;\n'
+    '                if(vsyncNext>soon){vsyncNext=soon;vsyncTimer->wakeAtTime(vsyncNext);}\n'
+    '            }\n'
+    '        }\n'
+    '    }\n'
+    '    uint32_t computeIdleDiv(uint64_t now) {\n'
+    '        const uint32_t hidSum=readHidActivitySum();\n'
+    '        if(hidSum!=vsyncLastHidSum){vsyncLastHidSum=hidSum;vsyncLastActAbs=now;}\n'
+    '        if(!vsyncIdleEn || vsyncHz<90u || latchRequest || pendingSwapRequest() || !vsyncLastActAbs) {\n'
+    '            if(vsyncIdleDiv!=1u){vsyncIdleDiv=1u;if(vsyncHz)__atomic_store_n(&native_legacy_vsync_eff_hz,vsyncHz,__ATOMIC_RELAXED);}\n'
+    '            return 1u;\n'
+    '        }\n'
+    '        const uint64_t idleAbs=(now>vsyncLastActAbs)?(now-vsyncLastActAbs):0ull;\n'
+    '        uint32_t div=1u;\n'
+    '        if(vsyncIdle3sAbs && idleAbs>=vsyncIdle3sAbs && vsyncIdleMinHz<=30u)div=4u;\n'
+    '        else if(vsyncIdle1sAbs && idleAbs>=vsyncIdle1sAbs && vsyncIdleMinHz<=60u)div=2u;\n'
+    '        if(div!=vsyncIdleDiv) {\n'
+    '            vsyncIdleDiv=div;\n'
+    '            __atomic_store_n(&native_legacy_vsync_eff_hz,vsyncHz/div,__ATOMIC_RELAXED);\n'
+    '        }\n'
+    '        return div;\n'
+    '    }'
+)
+if 'computeIdleDiv(' not in nld_txt:
+    require(VSYNC_FIELDS_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing vsync fields anchor')
+    nld_txt = nld_txt.replace(VSYNC_FIELDS_OLD, VSYNC_FIELDS_NEW, 1)
+
+HWVB_OLD = (
+    '        if(vsyncArmed && vsyncWanted() && vsyncTimer) {\n'
+    '            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n'
+    '            native_legacy_vsync_observed(1,vsyncHz);\n'
+    '            vsyncNext=now+vsyncInterval;'
+)
+HWVB_NEW = (
+    '        if(vsyncArmed && vsyncWanted() && vsyncTimer) {\n'
+    '            const uint32_t div=computeIdleDiv(now);\n'
+    '            const uint64_t baseInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;\n'
+    '            if(div>1u && (++vsyncHwSkip % div)!=0u) {\n'
+    '                uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull*div,&wd);\n'
+    '                vsyncTimer->wakeAtTime(now+wd);\n'
+    '                return;\n'
+    '            }\n'
+    '            vsyncHwSkip=0u;\n'
+    '            const uint64_t delivInt=baseInt*div;\n'
+    '            native_legacy_vsync_notify(this,now,mach_continuous_time(),delivInt);\n'
+    '            native_legacy_vsync_observed(1,vsyncHz/div);\n'
+    '            vsyncNext=now+delivInt;'
+)
+if 'vsyncHwSkip' not in nld_txt or HWVB_OLD in nld_txt:
+    require(HWVB_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing hwVblankTick anchor')
+    nld_txt = nld_txt.replace(HWVB_OLD, HWVB_NEW, 1)
+
+VSYNC_START_OLD = (
+    '        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);'
+)
+VSYNC_START_NEW = (
+    '        vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);\n'
+    '        vsyncIdleEn=1u;PE_parse_boot_argn("vsync-idle",&vsyncIdleEn,sizeof(vsyncIdleEn));\n'
+    '        vsyncIdleMinHz=30u;PE_parse_boot_argn("vsync-idle-hz",&vsyncIdleMinHz,sizeof(vsyncIdleMinHz));\n'
+    '        if(vsyncIdleMinHz!=30u && vsyncIdleMinHz!=60u)vsyncIdleMinHz=30u;\n'
+    '        nanoseconds_to_absolutetime(1000000000ull,&vsyncIdle1sAbs);\n'
+    '        nanoseconds_to_absolutetime(3000000000ull,&vsyncIdle3sAbs);\n'
+    '        vsyncLastActAbs=mach_absolute_time();vsyncLastHidSum=readHidActivitySum();vsyncIdleDiv=1u;\n'
+    '        __atomic_store_n(&native_legacy_vsync_eff_hz,hz,__ATOMIC_RELAXED);'
+)
+if 'vsyncIdle1sAbs' not in nld_txt or VSYNC_START_OLD in nld_txt:
+    require(VSYNC_START_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing startVsync anchor')
+    nld_txt = nld_txt.replace(VSYNC_START_OLD, VSYNC_START_NEW, 1)
+
+KICK_ACT_OLD = (
+    '    void kickSwapQueue() override {\n'
+    '        armVsync();'
+)
+KICK_ACT_NEW = (
+    '    void kickSwapQueue() override {\n'
+    '        if(pendingSwapRequest())noteDisplayActivity(mach_absolute_time());\n'
+    '        armVsync();'
+)
+if 'if(pendingSwapRequest())noteDisplayActivity(' not in nld_txt:
+    require(KICK_ACT_OLD in nld_txt, 'NativeLegacyDisplay.cpp missing kickSwapQueue anchor')
+    nld_txt = nld_txt.replace(KICK_ACT_OLD, KICK_ACT_NEW, 1)
+
 VSYNC_OLD = (
     '        native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);\n'
     '        native_legacy_vsync_observed(1,vsyncHz);\n'
@@ -321,25 +440,27 @@ VSYNC_OLD = (
     '        }'
 )
 VSYNC_NEW = (
-    '        const uint64_t effInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;\n'
+    '        const uint32_t idleDiv=computeIdleDiv(now);\n'
+    '        const uint64_t baseInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;\n'
+    '        const uint64_t effInt=baseInt*idleDiv;\n'
     '        native_legacy_vsync_notify(this,now,mach_continuous_time(),effInt);\n'
-    '        native_legacy_vsync_observed(1,vsyncHz);\n'
+    '        native_legacy_vsync_observed(1,vsyncHz/idleDiv);\n'
     '        vsyncNext+=effInt;\n'
-    '        if(vsyncNext<=now){vsyncNext=now+effInt;native_legacy_vsync_observed(3,vsyncHz);}\n'
-    '        if(gopVsyncPll && effInt && vsyncPllMaxSlew && vsyncPllAnchor &&\n'
-    '           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=effInt*16ull && vsyncNext>vsyncPllAnchor) {\n'
-    '            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%effInt;\n'
-    '            if(rem<=effInt/2) {\n'
+    '        if(vsyncNext<=now){vsyncNext=now+effInt;native_legacy_vsync_observed(3,vsyncHz/idleDiv);}\n'
+    '        if(gopVsyncPll && idleDiv==1u && baseInt && vsyncPllMaxSlew && vsyncPllAnchor &&\n'
+    '           now>=vsyncPllAnchor && (now-vsyncPllAnchor)<=baseInt*16ull && vsyncNext>vsyncPllAnchor) {\n'
+    '            const uint64_t rem=(vsyncNext-vsyncPllAnchor)%baseInt;\n'
+    '            if(rem<=baseInt/2) {\n'
     '                uint64_t step=rem/2;\n'
     '                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;\n'
-    '                const uint64_t minNext=now+effInt/2;\n'
+    '                const uint64_t minNext=now+baseInt/2;\n'
     '                if(vsyncNext>minNext) {\n'
     '                    const uint64_t avail=vsyncNext-minNext;\n'
     '                    if(step>avail)step=avail;\n'
     '                    vsyncNext-=step;\n'
     '                }\n'
     '            } else {\n'
-    '                uint64_t step=(effInt-rem)/2;\n'
+    '                uint64_t step=(baseInt-rem)/2;\n'
     '                if(step>vsyncPllMaxSlew)step=vsyncPllMaxSlew;\n'
     '                vsyncNext+=step;\n'
     '            }\n'
@@ -347,8 +468,8 @@ VSYNC_NEW = (
 )
 if VSYNC_OLD in nld_txt:
     nld_txt = nld_txt.replace(VSYNC_OLD, VSYNC_NEW, 1)
-require('const uint64_t effInt=(gopVsyncPll && measuredPeriod)?measuredPeriod:vsyncInterval;' in nld_txt,
-        'NativeLegacyDisplay.cpp missing yudi measuredPeriod VSync lock')
+require('const uint64_t effInt=baseInt*idleDiv;' in nld_txt,
+        'NativeLegacyDisplay.cpp missing yudi measuredPeriod + idleDiv VSync lock')
 
 ROT_HELPER = '''static bool copyRotatedBgra(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
                             uint32_t width,uint32_t height,uint32_t rotOpt,bool swapped) {
@@ -564,6 +685,76 @@ for old_s, new_s, lbl in (
     (old_rgb_scale, new_rgb_scale, 'IOMFBScalingLimits display-rgb-scale'),
     (old_hidpi_edid, new_hidpi_edid, 'EDID Vendor/ProductID a00e'),
     (old_p3_edid, new_p3_edid, 'EDID Display P3 chromaticity'),
+):
+    if new_s not in nld_txt:
+        require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')
+        nld_txt = nld_txt.replace(old_s, new_s, 1)
+
+# TurnipMetal display synchronization hooks (non-blocking waitSurface + IRQ-driven display wake when gpu-turnip=1)
+turnip_decl_old = 'extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));'
+turnip_decl_new = (
+    'extern "C" void native_adreno_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));\n'
+    'extern "C" bool yudi_turnip_active(void) __attribute__((weak_import));\n'
+    'extern "C" bool yudi_turnip_surface_ready(const void *surface) __attribute__((weak_import));\n'
+    'extern "C" void yudi_turnip_register_display_wake(void (*cb)(void *ctx),void *ctx) __attribute__((weak_import));\n'
+    'extern "C" void yudi_turnip_arm_display_wake(void) __attribute__((weak_import));\n'
+    'extern "C" void yudi_turnip_disarm_display_wake(void) __attribute__((weak_import));'
+)
+turnip_disarm_old = '            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();'
+turnip_disarm_new = (
+    '            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();\n'
+    '            if(&yudi_turnip_disarm_display_wake)yudi_turnip_disarm_display_wake();'
+)
+turnip_reg_old = '                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);'
+turnip_reg_new = (
+    '                    native_adreno_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);\n'
+    '                    if(&yudi_turnip_register_display_wake)yudi_turnip_register_display_wake(&NativeLegacyDisplay::fenceWakeCallback,this);'
+)
+turnip_unreg_old = '        if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);'
+turnip_unreg_new = (
+    '        if(&native_adreno_register_display_wake)native_adreno_register_display_wake(nullptr,nullptr);\n'
+    '        if(&yudi_turnip_register_display_wake)yudi_turnip_register_display_wake(nullptr,nullptr);'
+)
+turnip_wrote_old = '        // Preserve the CPU-only backend when no GPU fence interface is linked.'
+turnip_wrote_new = (
+    '        if(&yudi_turnip_active && yudi_turnip_active()) {\n'
+    '            OSObject *tSurf=nullptr;\n'
+    '            if(slot && slot->surface)tSurf=slot->surface;\n'
+    '            else if(request)memcpy(&tSurf,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(tSurf));\n'
+    '            if(!tSurf || !&yudi_turnip_surface_ready || yudi_turnip_surface_ready(tSurf)) {\n'
+    '                disarmFenceWatch();\n'
+    '                if(fenceTimer)fenceTimer->cancelTimeout();\n'
+    '                traceGpuComplete=true;\n'
+    '                lastFenceWaitUs=0;\n'
+    '                if(fenceSince) {\n'
+    '                    uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);\n'
+    '                    const uint32_t us=uint32_t(ns/1000);\n'
+    '                    lastFenceWaitUs=us;\n'
+    '                    native_legacy_direct[10]=native_legacy_direct[10]+us;\n'
+    '                    if(us>native_legacy_direct[11])native_legacy_direct[11]=us;\n'
+    '                    if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;\n'
+    '                }\n'
+    '                *outE1={};outE1->fenceWaitUs=lastFenceWaitUs;\n'
+    '                fenceFor=nullptr;return true;\n'
+    '            }\n'
+    '            if(!fenceSince){fenceSince=mach_absolute_time();__atomic_store_n(&native_legacy_last_display_wait,fenceSince,__ATOMIC_RELAXED);native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}\n'
+    '            if(gopFenceIrq && fenceWakeSource && &yudi_turnip_arm_display_wake) {\n'
+    '                fenceWatchArmed=true;\n'
+    '                yudi_turnip_arm_display_wake();\n'
+    '                fenceTimer->setTimeoutUS(8000);\n'
+    '            } else {\n'
+    '                fenceTimer->setTimeoutUS(200);\n'
+    '            }\n'
+    '            return false;\n'
+    '        }\n'
+    '        // Preserve the CPU-only backend when no GPU fence interface is linked.'
+)
+for old_s, new_s, lbl in (
+    (turnip_decl_old, turnip_decl_new, 'TurnipMetal display weak decls'),
+    (turnip_disarm_old, turnip_disarm_new, 'TurnipMetal disarmFenceWatch'),
+    (turnip_reg_old, turnip_reg_new, 'TurnipMetal register_display_wake'),
+    (turnip_unreg_old, turnip_unreg_new, 'TurnipMetal unregister_display_wake'),
+    (turnip_wrote_old, turnip_wrote_new, 'TurnipMetal gpuWrote sync'),
 ):
     if new_s not in nld_txt:
         require(old_s in nld_txt, f'NativeLegacyDisplay.cpp missing {lbl} anchor')
@@ -934,14 +1125,71 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      ETH_OUT / 'ShengEthernet.o', eth_late])
 print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} ({len(eth_slots)}), {interface_vt} ({len(interface_slots)})')
 
-# 3c. SM8475 (yudi) Adreno 730 GPU power/GMU/Metal probe + GPU memory pool
+# 3c. SM8475 (yudi) Adreno 730 GPU power/GMU/Metal probe + GPU memory pool + TurnipMetal kernel core
 GPU_OUT = OUT / 'yudi-gpu'
 GPU_OUT.mkdir(parents=True, exist_ok=True)
 compile_cpp(KITS / 'GpuMemoryPool.cpp', GPU_OUT / 'GpuMemoryPool.o', ())
 gpu_inc = tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4', 'kits/Sm8550Platform')
                 for x in ('-I', str(ROOT / d)))
-compile_cpp(KITS / 'GpuPowerProbe.cpp', GPU_OUT / 'GpuPowerProbe.o', gpu_inc)
-print('GPU: compiled GpuMemoryPool.o + GpuPowerProbe.o (SM8475 Adreno 730v3)')
+compile_cpp(KITS / 'GpuPowerProbe.cpp', GPU_OUT / 'GpuPowerProbe.o', (*gpu_inc, '-I', str(KITS)))
+
+# TurnipMetal portable kernel core + YudiTurnipA730 hardware adapter + 26C5035r IOSurface.kext symbol bindings
+turnip_objs = []
+TURNIP_DIR = DEVICE / 'drivers/TurnipMetal'
+require((TURNIP_DIR / 'kernel/GpuDevice.cpp').is_file(), f'Missing staged TurnipMetal kernel at {TURNIP_DIR}')
+TURNIP_OUT = GPU_OUT / 'turnip'
+TURNIP_OUT.mkdir(parents=True, exist_ok=True)
+tm_inc = (
+    '-I', str(TURNIP_DIR),
+    '-I', str(TURNIP_DIR / 'kernel'),
+    '-I', str(TURNIP_DIR / 'kernel/ArmSmmu4K'),
+    '-I', str(KITS),
+    '-I', str(ROOT / 'kits/AdrenoPM4'),
+    '-DXNU_TARGET_OS_OSX=1',
+    '-mgeneral-regs-only',
+    '-Wno-unused-function',
+    '-Wno-missing-field-initializers',
+    '-Wno-sign-compare',
+)
+compile_c(TURNIP_DIR / 'kernel/ArmSmmu4K/ArmSmmu4KPaged.c', TURNIP_OUT / 'ArmSmmu4KPaged.o',
+          extra=('-I', str(TURNIP_DIR / 'kernel/ArmSmmu4K')))
+turnip_objs.append(TURNIP_OUT / 'ArmSmmu4KPaged.o')
+for stem in (
+    'GpuCache', 'GpuDevice', 'GpuMemory', 'GpuResidency', 'GpuScheduler',
+    'GpuSpace', 'GpuSurfaceCache', 'GpuUserClient', 'GpuWindows',
+):
+    obj_tm = TURNIP_OUT / f'{stem}.o'
+    compile_cpp(TURNIP_DIR / 'kernel' / f'{stem}.cpp', obj_tm, tm_inc)
+    turnip_objs.append(obj_tm)
+compile_cpp(KITS / 'YudiTurnipA730.cpp', TURNIP_OUT / 'YudiTurnipA730.o', tm_inc)
+turnip_objs.append(TURNIP_OUT / 'YudiTurnipA730.o')
+
+# Exact verified 26C5035r IOSurface.kext unslid VAs (cross-checked against legacy-display-26C5035r.json
+# and kernelcache.decompressed bti c prologues) so TurnipMetal links cleanly into core XNU pre-prelink.
+TURNIP_IOSURFACE_VAS = {
+    '__ZN13IOSurfaceRoot13lookupSurfaceEjP4task': 0xfffffe000aef3e80,
+    '__ZN13IOSurfaceRoot28copyPortNameForSurfaceInTaskEP4taskP9IOSurfacePj': 0xfffffe000aef40b4,
+    '__ZNK9IOSurface19getMemoryDescriptorEv': 0xfffffe000aee2648,
+    '__ZNK9IOSurface14getAllocOffsetEv': 0xfffffe000aee27bc,
+    '__ZNK9IOSurface12getAllocSizeEv': 0xfffffe000aedf3d8,
+    '__ZN9IOSurface25deviceCacheForAcceleratorEPvjj': 0xfffffe000aedff28,
+    '__ZN20IOSurfaceDeviceCache14setControlFuncEPvPFvS0_PS_jyyE': 0xfffffe000aeee280,
+    '__ZN20IOSurfaceDeviceCache10setCurrentEv': 0xfffffe000aeee298,
+    '__ZN20IOSurfaceDeviceCache20processorDataUpdatedEb': 0xfffffe000aeee2cc,
+    '__ZN20IOSurfaceSharedEvent15signalCompletedEy': 0xfffffe000aed67c8,
+}
+tm_bind_text, tm_bind_addrs = '.text\n.p2align 2\n', ''
+for sym, raw_va in sorted(TURNIP_IOSURFACE_VAS.items()):
+    va = raw_va + slide
+    tm_bind_addrs += f'.globl {sym}.original\n.set {sym}.original, {va:#x}\n'
+    tm_bind_text += f'.globl {sym}\n{sym}:\n bti c\n b {sym}.original\n'
+(TURNIP_OUT / 'turnip-iosurface-bindings.S').write_text(tm_bind_text)
+(TURNIP_OUT / 'turnip-iosurface-addresses.S').write_text(tm_bind_addrs)
+for stem in ('turnip-iosurface-bindings', 'turnip-iosurface-addresses'):
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c',
+         TURNIP_OUT / (stem + '.S'), '-o', TURNIP_OUT / (stem + '.o')])
+    turnip_objs.append(TURNIP_OUT / (stem + '.o'))
+print(f'GPU: compiled GpuMemoryPool.o + GpuPowerProbe.o + TurnipMetal A730 kernel ({len(turnip_objs)} objs, 10 IOSurface bindings)')
 
 # 3d. SM8475 (yudi) HID + Novatek NT36532 SPI Touchscreen + PMK8350/PM8350 Buttons
 DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or (ROOT / 'kits/sheng').resolve().parent)
@@ -1612,7 +1860,7 @@ run(['xcrun', 'ar', 'rcs', archive,
      OUT / 'KeyStoreProbe.o', keyevents_late,
      aes_late, AES_OUT / 'aes-bindings.o', AES_OUT / 'aes-addresses.o', AES_OUT / 'SoftwareAesProbe.o', AES_OUT / 'FairPlayIdentity.o',
      eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o',
-     GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o',
+     GPU_OUT / 'GpuMemoryPool.o', GPU_OUT / 'GpuPowerProbe.o', *turnip_objs,
      hid_late, kbd_late, HID_OUT / 'hid-bindings.o', HID_OUT / 'hid-addresses.o',
      HID_OUT / 'HidInputProbe.o', HID_OUT / 'YudiTouchProbe.o', HID_OUT / 'ButtonProbe.o', SLEEP_OUT / 'ShengSleep.o', HID_OUT / 'NvtFirmware.o',
      KBD_OUT / 'Wn8030.o', KBD_OUT / 'YudiTrackpadMtFrame.o', KBD_OUT / 'KeyboardProbe.o',

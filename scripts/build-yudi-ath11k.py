@@ -196,6 +196,57 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     (out / 'nw_mac80211_yudi.c').write_text(mac)
 
     sta = (shared / 'src/nw_sta.c').read_text()
+    # Raise in-kernel scan BSS cache (64/96 -> 256, aligned with liuqin UI_BSS_MAX=256)
+    # so dense 2.4/5 GHz environments never drop newly-appeared networks or phone hotspots,
+    # and allocate g_bss on the heap instead of static .bss (256*456B = 114 KiB in .bss
+    # pushes unprelinked __DATA past 0x280000 and spills into LETHAL __NATIVE_DATA!).
+    sta, max_bss_subs = re.subn(r'#define\s+MAX_BSS\s+\d+', '#define MAX_BSS 256', sta, count=1)
+    assert max_bss_subs == 1, 'nw_sta.c missing MAX_BSS anchor'
+    bss_decl_old = 'static struct bss g_bss[MAX_BSS]; static int g_nbss;'
+    bss_decl_new = (
+        '/* Allocated once on heap (never in static .bss, which would overflow prelinked __DATA into __NATIVE_DATA!).\n'
+        ' * Lock-free CAS + release/acquire publication avoids racing leaks and sleeps safely outside spinlock. */\n'
+        'static struct bss *g_bss; static int g_nbss; static u64 g_bss_oom_ms;\n'
+        'static struct bss *yudi_bss_table_ensure(void) {\n'
+        '  struct bss *t = __atomic_load_n(&g_bss, __ATOMIC_ACQUIRE);\n'
+        '  if (t) return t;\n'
+        '  u64 now = lx_now_ms();\n'
+        '  u64 oom_at = __atomic_load_n(&g_bss_oom_ms, __ATOMIC_RELAXED);\n'
+        '  if (oom_at && now >= oom_at && now - oom_at < 5000ull) return 0;\n'
+        '  if (!lx_plat || !lx_plat->alloc) return 0;\n'
+        '  t = lx_plat->alloc(MAX_BSS * sizeof(*t));\n'
+        '  if (!t) { __atomic_store_n(&g_bss_oom_ms, now ? now : 1ull, __ATOMIC_RELAXED); return 0; }\n'
+        '  memset(t, 0, MAX_BSS * sizeof(*t));\n'
+        '  struct bss *expected = 0;\n'
+        '  if (!__atomic_compare_exchange_n(&g_bss, &expected, t, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {\n'
+        '    lx_free(t);\n'
+        '    return expected;\n'
+        '  }\n'
+        '  return t;\n'
+        '}'
+    )
+    assert bss_decl_old in sta, 'nw_sta.c missing g_bss static declaration'
+    sta = sta.replace(bss_decl_old, bss_decl_new, 1)
+    note_bss_old = '  b.seen = lx_now_ms(); b.ie_len = len; memcpy(b.ie, ie, len);\n  lock();'
+    note_bss_new = (
+        '  b.seen = lx_now_ms(); b.ie_len = len; memcpy(b.ie, ie, len);\n'
+        '  if (!yudi_bss_table_ensure()) return;\n'
+        '  lock();'
+    )
+    assert note_bss_old in sta, 'nw_sta.c missing note_bss lock anchor'
+    sta = sta.replace(note_bss_old, note_bss_new, 1)
+    bss_loop_old = 'for (int i = 0; i < g_nbss; i++)'
+    assert sta.count(bss_loop_old) >= 2, f'expected >=2 g_nbss loops in nw_sta.c, got {sta.count(bss_loop_old)}'
+    sta = sta.replace(bss_loop_old, 'for (int i = 0; __atomic_load_n(&g_bss, __ATOMIC_ACQUIRE) && i < g_nbss; i++)')
+    bss_cnt_old = 'int nw_wifi_bss_count(void) { return g_nbss; }'
+    bss_cnt_new = 'int nw_wifi_bss_count(void) { lock(); int n = __atomic_load_n(&g_bss, __ATOMIC_ACQUIRE) ? g_nbss : 0; unlock(); return n; }'
+    assert bss_cnt_old in sta, 'nw_sta.c missing nw_wifi_bss_count anchor'
+    sta = sta.replace(bss_cnt_old, bss_cnt_new, 1)
+    sta = sta.replace(
+        'if (i >= 0 && i < g_nbss) { struct bss *b = &g_bss[i];',
+        'if (__atomic_load_n(&g_bss, __ATOMIC_ACQUIRE) && i >= 0 && i < g_nbss) { struct bss *b = &g_bss[i];',
+        1,
+    )
     begin = sta.index('static void make_nonce(u8 *out) {')
     end = sta.index('static void derive_ptk(void)', begin)
     sta = (
@@ -296,16 +347,26 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '#define YUDI_TX_RING_CAP 2048u\n'
         '#define YUDI_TX_RING_MASK (YUDI_TX_RING_CAP - 1u)\n'
         'struct yudi_tx_slot { u16 len; u8 data[2000]; };\n'
-        '/* Allocated once on heap (never in kernel .bss, which would overflow prelinked __DATA into __NATIVE_DATA!). */\n'
+        '/* Allocated once on heap (never in kernel .bss, which would overflow prelinked __DATA into __NATIVE_DATA!).\n'
+        ' * Lock-free CAS + release/acquire publication prevents concurrent 4.1 MiB leaks and ARM64 reordering. */\n'
         'static struct yudi_tx_slot *g_tx_ring;\n'
+        'static u64 g_tx_ring_oom_ms;\n'
         'static unsigned g_tx_head, g_tx_tail, g_txq_n;\n'
         'static int g_yudi_rx_csum_valid;\n'
         'int nw_wifi_take_rx_csum_valid(void) { int v = g_yudi_rx_csum_valid; g_yudi_rx_csum_valid = 0; return v; }\n'
         'static struct yudi_tx_slot *yudi_tx_ring_ensure(void) {\n'
-        '  struct yudi_tx_slot *r = g_tx_ring;\n'
-        '  if (!r && lx_plat && lx_plat->alloc) {\n'
-        '    r = lx_plat->alloc(YUDI_TX_RING_CAP * sizeof(*r));\n'
-        '    if (r) g_tx_ring = r;\n'
+        '  struct yudi_tx_slot *r = __atomic_load_n(&g_tx_ring, __ATOMIC_ACQUIRE);\n'
+        '  if (r) return r;\n'
+        '  u64 now = lx_now_ms();\n'
+        '  u64 oom_at = __atomic_load_n(&g_tx_ring_oom_ms, __ATOMIC_RELAXED);\n'
+        '  if (oom_at && now >= oom_at && now - oom_at < 5000ull) return 0;\n'
+        '  if (!lx_plat || !lx_plat->alloc) return 0;\n'
+        '  r = lx_plat->alloc(YUDI_TX_RING_CAP * sizeof(*r));\n'
+        '  if (!r) { __atomic_store_n(&g_tx_ring_oom_ms, now ? now : 1ull, __ATOMIC_RELAXED); return 0; }\n'
+        '  struct yudi_tx_slot *expected = 0;\n'
+        '  if (!__atomic_compare_exchange_n(&g_tx_ring, &expected, r, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {\n'
+        '    lx_free(r);\n'
+        '    return expected;\n'
         '  }\n'
         '  return r;\n'
         '}'
@@ -329,7 +390,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     send_q_new = (
         'static void send_queued(void) {\n'
         '  static u8 tx_scratch[2000];\n'
-        '  struct yudi_tx_slot *ring = g_tx_ring;\n'
+        '  struct yudi_tx_slot *ring = __atomic_load_n(&g_tx_ring, __ATOMIC_ACQUIRE);\n'
         '  if (!ring) return;\n'
         '  unsigned sent = 0;\n'
         '  while (sent < 128u) {\n'
@@ -340,7 +401,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '      len = s->len;\n'
         '      if (len <= sizeof tx_scratch) memcpy(tx_scratch, s->data, len);\n'
         '      g_tx_head = (g_tx_head + 1u) & YUDI_TX_RING_MASK;\n'
-        '      g_txq_n--;\n'
+        '      __atomic_store_n(&g_txq_n, g_txq_n - 1u, __ATOMIC_RELEASE);\n'
         '    }\n'
         '    unlock();\n'
         '    if (!len) return;\n'
@@ -349,7 +410,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '    if ((sent & 31u) == 0u && lx_plat && lx_plat->poll) lx_plat->poll();\n'
         '  }\n'
         '}\n'
-        'int nw_sta_tx_pending(void) { return g_txq_n != 0; }\n'
+        'int nw_sta_tx_pending(void) { return __atomic_load_n(&g_txq_n, __ATOMIC_ACQUIRE) != 0u; }\n'
         'int nw_wifi_tx(const uint8_t *eth, size_t len) {\n'
         '  if (len < 14 || len > 2000) return -1;\n'
         '  struct yudi_tx_slot *ring = yudi_tx_ring_ensure();\n'
@@ -360,13 +421,23 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '  s->len = (u16)len;\n'
         '  memcpy(s->data, eth, len);\n'
         '  g_tx_tail = (g_tx_tail + 1u) & YUDI_TX_RING_MASK;\n'
-        '  g_txq_n++;\n'
+        '  __atomic_store_n(&g_txq_n, g_txq_n + 1u, __ATOMIC_RELEASE);\n'
         '  unlock();\n'
         '  return 0;\n'
         '}'
     )
     assert send_q_old in sta, 'nw_sta.c missing send_queued/nw_wifi_tx anchor'
     sta = sta.replace(send_q_old, send_q_new, 1)
+
+    ready_old = '  INIT_DELAYED_WORK(&g_timer, timer_fn);\n  g_req.kind = REQ_SCAN; g_scan_directed = 0; }'
+    ready_new = (
+        '  (void)yudi_bss_table_ensure();\n'
+        '  (void)yudi_tx_ring_ensure();\n'
+        '  INIT_DELAYED_WORK(&g_timer, timer_fn);\n'
+        '  g_req.kind = REQ_SCAN; g_scan_directed = 0; }'
+    )
+    assert ready_old in sta, 'nw_sta.c missing nw_sta_ready anchor'
+    sta = sta.replace(ready_old, ready_new, 1)
 
     rx_8023_old = '      if (skb->len >= 14 && !(skb->data[12] == 0x88 && skb->data[13] == 0x8e) && C.state >= NW_STA_KEYS && nw_events.rx) nw_events.rx(skb->data, skb->len);'
     rx_8023_new = (

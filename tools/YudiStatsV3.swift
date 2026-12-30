@@ -64,6 +64,19 @@ final class SystemStatsModel: ObservableObject {
     var adapterAmps: Double = 0
     var adapterMaxWatts: Double = 0
     var adapterLiveWatts: Double = 0
+    var chargeLimitPct: Int = 100
+    var chargeBypass: Bool = false
+    var chargeControlAvailable: Bool = false
+    var chargeProtocolText: String = ""
+    var lowPowerMode: Bool = false
+    var heatLimitD1Pm: Int = 1000
+    var heatLimitD2Pm: Int = 1000
+    var heatLimitGpuPm: Int = 1000
+    var heatLimitActive: Bool = false
+    var keyboardAttached: Bool = false
+    var updateStatusText: String = ""
+    var updateReleaseURL: String = ""
+    var isCheckingUpdate: Bool = false
 
     var diskUsedGB: Double = 0
     var diskTotalGB: Double = 0
@@ -293,6 +306,7 @@ final class SystemStatsModel: ObservableObject {
         if let n = readInt("YudiAlsSamples") { alsSamples = n }
         if let deg = readInt("YudiOrientationDeg") { accelOrientation = deg }
         if let n = readInt("YudiAccelSamples") { accelSamples = n }
+        if let kb = readInt("YudiKeyboardAttached") { keyboardAttached = (kb != 0) }
 
         if slpiStage >= 12 && alsSamples > 0 {
             alsDisplayText = String(format: "%.1f lux · TCS3701", Double(alsMlux) / 1000.0)
@@ -308,8 +322,8 @@ final class SystemStatsModel: ObservableObject {
 
     private func sensorTick() {
         sampleSlpiSensors()
-        // 1. Hardware Auto-Rotation (BMI3x0 via SLPI, 2-tick ~0.5s snappy debounce + 1.5s cooldown)
-        if autoRotate && slpiStage >= 12 && accelSamples > 0 {
+        // 1. Hardware Auto-Rotation (BMI3x0 via SLPI, paused automatically when magnetic keyboard cover is docked)
+        if autoRotate && !keyboardAttached && slpiStage >= 12 && accelSamples > 0 {
             let now = CFAbsoluteTimeGetCurrent()
             let deg = accelOrientation
             if deg == 0 || deg == 90 || deg == 180 || deg == 270 {
@@ -505,6 +519,88 @@ final class SystemStatsModel: ObservableObject {
     func toggleDetails() {
         showDetails.toggle()
         notifyUI()
+    }
+
+    private func runPrivilegedShell(_ command: String) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            p.arguments = ["-e", "do shell script \"\(escaped)\" with administrator privileges"]
+            try? p.run()
+            p.waitUntilExit()
+            DispatchQueue.main.async {
+                self?.refresh(forceFull: true)
+            }
+        }
+    }
+
+    func setChargeLimit(_ pct: Int) {
+        let clamped = (pct <= 0 || pct >= 100) ? 100 : max(60, min(95, pct))
+        var val = Int32(clamped)
+        var bp = Int32(0)
+        if sysctlbyname("kern.yudi_charge_bypass", nil, nil, &bp, MemoryLayout<Int32>.size) == 0 &&
+           sysctlbyname("kern.yudi_charge_limit_pct", nil, nil, &val, MemoryLayout<Int32>.size) == 0 {
+            chargeBypass = false
+            chargeLimitPct = clamped
+            notifyUI()
+            return
+        }
+        runPrivilegedShell("/usr/sbin/sysctl -w kern.yudi_charge_bypass=0 kern.yudi_charge_limit_pct=\(clamped)")
+    }
+
+    func toggleChargeBypass() {
+        let next = !chargeBypass
+        var bp = Int32(next ? 1 : 0)
+        if sysctlbyname("kern.yudi_charge_bypass", nil, nil, &bp, MemoryLayout<Int32>.size) == 0 {
+            chargeBypass = next
+            notifyUI()
+            return
+        }
+        runPrivilegedShell("/usr/sbin/sysctl -w kern.yudi_charge_bypass=\(next ? 1 : 0)")
+    }
+
+    func toggleLowPowerMode() {
+        let next = !lowPowerMode
+        runPrivilegedShell("/usr/bin/pmset -a lowpowermode \(next ? 1 : 0)")
+    }
+
+    func checkForUpdates() {
+        guard !isCheckingUpdate else { return }
+        isCheckingUpdate = true
+        updateStatusText = "正在检查更新..."
+        updateReleaseURL = ""
+        notifyUI()
+        guard let url = URL(string: "https://api.github.com/repos/a414339491-source/xiaomi-pad6max-macos/releases/latest") else {
+            isCheckingUpdate = false
+            updateStatusText = "检查失败"
+            notifyUI()
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 10)
+        req.setValue("YudiStats/4.0", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, err in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isCheckingUpdate = false
+                guard err == nil, let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let tag = obj["tag_name"] as? String else {
+                    self.updateStatusText = "检查失败（网络不可达）"
+                    self.notifyUI()
+                    return
+                }
+                let htmlUrl = obj["html_url"] as? String ?? "https://github.com/a414339491-source/xiaomi-pad6max-macos/releases"
+                self.updateReleaseURL = htmlUrl
+                let currentTag = "v1.1.0"
+                if tag == currentTag {
+                    self.updateStatusText = "已是最新 (\(tag))"
+                } else {
+                    self.updateStatusText = "发现版本 \(tag) · 点击查看"
+                }
+                self.notifyUI()
+            }
+        }.resume()
     }
 
     private func notifyUI() {
@@ -747,6 +843,16 @@ final class SystemStatsModel: ObservableObject {
             } else if line.hasPrefix("gpu ") {
                 if let m = intField("mhz="), m >= 0 { gpuFreqMHz = m }
                 if let b = intField("busy="), b >= 0 { gpuBusyPct = min(100, b) }
+            } else if line.hasPrefix("heat_limit ") {
+                let d1 = intField("d1=") ?? 1000
+                let d2 = intField("d2=") ?? 1000
+                let gp = intField("gpu=") ?? 1000
+                let lpm = intField("lpm=") ?? 0
+                heatLimitD1Pm = d1
+                heatLimitD2Pm = d2
+                heatLimitGpuPm = gp
+                heatLimitActive = (d1 < 1000 || d2 < 1000 || gp < 1000)
+                if lpm != 0 { lowPowerMode = true }
             } else if line.hasPrefix("d0 ") {
                 d0Khz = intField("state_khz=") ?? intField("vote_khz=") ?? 0
             } else if line.hasPrefix("d1 ") {
@@ -776,6 +882,19 @@ final class SystemStatsModel: ObservableObject {
     }
 
     private func sampleBattery() {
+        lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        var lim: Int32 = 0
+        var limSz = MemoryLayout<Int32>.size
+        if sysctlbyname("kern.yudi_charge_limit_pct", &lim, &limSz, nil, 0) == 0 {
+            chargeControlAvailable = true
+            chargeLimitPct = (lim >= 60 && lim <= 95) ? Int(lim) : 100
+        }
+        var bp: Int32 = 0
+        var bpSz = MemoryLayout<Int32>.size
+        if sysctlbyname("kern.yudi_charge_bypass", &bp, &bpSz, nil, 0) == 0 {
+            chargeControlAvailable = true
+            chargeBypass = (bp != 0)
+        }
         guard let snap = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let list = IOPSCopyPowerSourcesList(snap)?.takeRetainedValue() as? [CFTypeRef],
               let first = list.first,
@@ -836,6 +955,17 @@ final class SystemStatsModel: ObservableObject {
                 battWatts = adapterLiveWatts > 0.1 ? adapterLiveWatts : (adapterMaxWatts > 0.1 ? adapterMaxWatts : abs(battCellWatts))
             } else {
                 battWatts = abs(battCellWatts)
+            }
+            if let xc = IORegistryEntryCreateCFProperty(service, "XiaomiChargeStats" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? [String: Any] {
+                if let proto = xc["Protocol"] as? String, !proto.isEmpty {
+                    chargeProtocolText = proto
+                }
+                if let limVal = (xc["ChargeLimitPct"] as? NSNumber)?.intValue, limVal >= 60 && limVal <= 100 {
+                    chargeLimitPct = limVal
+                }
+                if let bpVal = (xc["ChargeBypass"] as? NSNumber)?.boolValue {
+                    chargeBypass = bpVal
+                }
             }
         }
     }
@@ -936,7 +1066,7 @@ struct DashboardView: View {
                     HStack(spacing: 6) {
                         Text("Xiaomi Pad 6 Max 14")
                             .font(.system(size: 13, weight: .semibold))
-                        Text("v3.11")
+                        Text("v4.0")
                             .font(.system(size: 10, weight: .medium))
                             .padding(.horizontal, 5).padding(.vertical, 1)
                             .background(Color.primary.opacity(0.08))
@@ -947,6 +1077,16 @@ struct DashboardView: View {
                         .foregroundColor(.secondary)
                 }
                 Spacer()
+                Button(action: { model.checkForUpdates() }) {
+                    Image(systemName: model.isCheckingUpdate ? "hourglass" : "arrow.triangle.2.circlepath")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .frame(width: 24, height: 24)
+                        .background(Color.primary.opacity(0.06))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("检查 GitHub 新版本")
                 Button(action: { NSApp.terminate(nil) }) {
                     Image(systemName: "power")
                         .font(.system(size: 12, weight: .medium))
@@ -959,6 +1099,33 @@ struct DashboardView: View {
                 .help("退出 YudiStats")
             }
             .padding(.horizontal, 4)
+
+            if !model.updateStatusText.isEmpty {
+                Button(action: {
+                    if let url = URL(string: model.updateReleaseURL), !model.updateReleaseURL.isEmpty {
+                        NSWorkspace.shared.open(url)
+                    }
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10))
+                            .foregroundColor(.blue)
+                        Text(model.updateStatusText)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        if !model.updateReleaseURL.isEmpty {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 10))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Color.blue.opacity(0.10))
+                    .cornerRadius(7)
+                }
+                .buttonStyle(.plain)
+            }
 
             // Row 1: CPU + RAM
             HStack(spacing: 8) {
@@ -1095,6 +1262,22 @@ struct DashboardView: View {
                         ? String(format: "电池 %.1f°C · 机身 %.1f°C", model.battTempC, model.socTempC)
                         : String(format: "电池 %.1f°C", model.battTempC))
                 statRow("电池健康", String(format: "健康 %d%% · 循环 %d 次", model.battHealth, model.battCycles))
+                if !model.chargeProtocolText.isEmpty {
+                    statRow("快充协议", model.chargeProtocolText)
+                }
+                if model.chargeControlAvailable {
+                    HStack(spacing: 5) {
+                        Text("充电保护")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        chargePill("100%", active: !model.chargeBypass && model.chargeLimitPct >= 100) { model.setChargeLimit(100) }
+                        chargePill("85%", active: !model.chargeBypass && model.chargeLimitPct == 85) { model.setChargeLimit(85) }
+                        chargePill("80%", active: !model.chargeBypass && model.chargeLimitPct == 80) { model.setChargeLimit(80) }
+                        chargePill("旁路", active: model.chargeBypass) { model.toggleChargeBypass() }
+                    }
+                    .padding(.top, 2)
+                }
             }
             .padding(10)
             .background(Color.primary.opacity(0.045))
@@ -1119,6 +1302,14 @@ struct DashboardView: View {
                     }
                     statRow("存储", String(format: "%.1f / %.0f GB (%d%%)", model.diskUsedGB, model.diskTotalGB, model.diskPercent))
                     statRow("运行", model.uptimeText)
+                    if model.heatLimitActive || model.lowPowerMode {
+                        statRow("功耗温控", String(format: "%@ · M%d%% X2 %d%% GPU%d%%",
+                                model.lowPowerMode ? "低电量" : "85°C限频",
+                                model.heatLimitD1Pm / 10, model.heatLimitD2Pm / 10, model.heatLimitGpuPm / 10))
+                    }
+                    if model.keyboardAttached {
+                        statRow("磁吸键盘", "已连接（自动旋转暂停）")
+                    }
                     statRow("系统", "XNU \(model.kernelRelease) · 26C5035r")
                 }
                 .padding(10)
@@ -1151,6 +1342,7 @@ struct DashboardView: View {
                         Button("锁定竖屏 270°") { model.setDisplayAngle(270) }
                     }
                 quickToggle(icon: "sun.max.fill", title: "自动亮度", active: model.autoBrightness, action: model.toggleAutoBrightness)
+                quickToggle(icon: "leaf.fill", title: "低电量", active: model.lowPowerMode, action: model.toggleLowPowerMode)
                 quickToggle(icon: "cup.and.saucer.fill", title: "保持唤醒", active: model.keepAwake, action: model.toggleKeepAwake)
                 quickToggle(icon: "computermouse", title: "鼠标反向", active: !model.mouseNaturalScroll, action: model.toggleMouseScroll)
                 quickToggle(icon: "hand.point.up.left", title: "触控板", active: !model.trackpadNaturalScroll, action: model.toggleTrackpadScroll)
@@ -1159,6 +1351,18 @@ struct DashboardView: View {
         }
         .padding(12)
         .frame(width: 344)
+    }
+
+    private func chargePill(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 9.5, weight: active ? .semibold : .medium))
+                .foregroundColor(active ? .white : .primary)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(active ? Color.green : Color.primary.opacity(0.08))
+                .cornerRadius(5)
+        }
+        .buttonStyle(.plain)
     }
 
     private func statRow(_ k: String, _ v: String) -> some View {
