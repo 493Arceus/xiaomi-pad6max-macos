@@ -27,7 +27,11 @@ SHENG_BATTERY_YUDI_REPLS = [
         '#include <libkern/c++/OSString.h>\n'
         '#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\n'
         '#include <IOKit/pwr_mgt/RootDomain.h>\n'
-        '#endif\n',
+        '#endif\n'
+        '#ifndef YUDI_STANDBY_WITH_BOOTARG\n'
+        '#define YUDI_STANDBY_WITH_BOOTARG 1\n'
+        '#endif\n'
+        '#include "YudiStandbyPolicy.h"\n',
     ),
     (
         '#include "ShengChargeAuth.h"\n'
@@ -273,7 +277,10 @@ SHENG_BATTERY_YUDI_REPLS = [
         '        sender->setTimeoutMS(kRefreshMs);',
         '        self->handle(BmAnswer);\n'
         '        const bool ext = ((self->bm.valid >> BmUsbOnline) & 1ull) && self->bm.value[BmUsbOnline] != 0;\n'
-        '        sender->setTimeoutMS(ext ? kRefreshChgMs : kRefreshMs);',
+        '        const bool panelOff = (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n'
+        '        uint32_t refreshMs = ext ? kRefreshChgMs : kRefreshMs;\n'
+        '        if (panelOff && ext) refreshMs = yudi_standby_pick_u32(yudi_standby_optimized(), YUDI_SB_LEGACY_CHARGE_THERMAL_MS, YUDI_SB_OPT_CHARGE_THERMAL_MS);\n'
+        '        sender->setTimeoutMS(refreshMs);',
     ),
     (
         '        const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);',

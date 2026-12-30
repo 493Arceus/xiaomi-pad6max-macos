@@ -342,6 +342,25 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
             '{\n'
             '    thread_set_thread_name(current_thread(),"gpu-mailbox");\n'
             '    uint32_t last=0;\n'
+            '    unsigned yudiStandby=1u; (void)PE_parse_boot_argn("yudi-standby",&yudiStandby,sizeof yudiStandby);\n'
+            '    const uint32_t standbyMs=yudiStandby?250u:100u;\n'
+            '    for(;;) {\n'
+            '        /* A request is a store into the shared page, so nothing can signal it; the page being mapped can. */\n'
+            '        if(!gMailboxMapped) {\n'
+            '            IOLockLock(g.lock);\n'
+            '            while(!gMailboxMapped)IOLockSleep(g.lock,&gMailboxMapped,THREAD_UNINT);\n'
+            '            IOLockUnlock(g.lock);\n'
+            '        }\n'
+            '        const bool panelOff=(&native_legacy_panel_off &&\n'
+            '            __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0u);\n'
+            '        IOSleep(panelOff?standbyMs:1u);'
+        )
+        legacy_mb = (
+            'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
+            'void nativeAdrenoMailboxPoller(void *,wait_result_t)\n'
+            '{\n'
+            '    thread_set_thread_name(current_thread(),"gpu-mailbox");\n'
+            '    uint32_t last=0;\n'
             '    for(;;) {\n'
             '        /* A request is a store into the shared page, so nothing can signal it; the page being mapped can. */\n'
             '        if(!gMailboxMapped) {\n'
@@ -353,9 +372,14 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
             '            __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0u);\n'
             '        IOSleep(panelOff?100u:1u);'
         )
-        if old_mb in ptxt and "native_legacy_panel_off" not in ptxt:
+        if "const uint32_t standbyMs=" in ptxt:
+            pass
+        elif old_mb in ptxt and "native_legacy_panel_off" not in ptxt:
             pub_cpp.write_text(ptxt.replace(old_mb, new_mb, 1), encoding="utf-8")
-            print(f"Patched {pub_cpp} (gpu-mailbox panel_off 25 ms throttle)")
+            print(f"Patched {pub_cpp} (gpu-mailbox panel_off standby throttle)")
+        elif legacy_mb in ptxt:
+            pub_cpp.write_text(ptxt.replace(legacy_mb, new_mb, 1), encoding="utf-8")
+            print(f"Upgraded {pub_cpp} (gpu-mailbox panel_off 100 ms -> standbyMs)")
 
     # Dual-backend Metal dispatch: when gpu-turnip=1 is active, route AGXAccelerator::newUserClient
     # to TurnipMetal's TurnipDeviceUserClient / GpuWindowClient instead of NativeAdrenoMetal.
