@@ -246,6 +246,15 @@ static void compute_ae_awb_gains(const uint8_t *raw, uint32_t raw_w, uint32_t ra
             int32_t p00, p01, p10, p11;
             read_raw10_pair(r0, sx, blk, &p00, &p01);
             read_raw10_pair(r1, sx, blk, &p10, &p11);
+            if (sx + 5U < raw_w) {
+                int32_t q00, q01, q10, q11;
+                read_raw10_pair(r0, sx + 4U, blk, &q00, &q01);
+                read_raw10_pair(r1, sx + 4U, blk, &q10, &q11);
+                p00 = (p00 + q00 + 1) >> 1;
+                p01 = (p01 + q01 + 1) >> 1;
+                p10 = (p10 + q10 + 1) >> 1;
+                p11 = (p11 + q11 + 1) >> 1;
+            }
             /* Ignore clipped highlights (> 920) in gray-world AWB so lamps don't skew white balance */
             if (p00 > 920 && p01 > 920 && p10 > 920 && p11 > 920) {
                 clipped_total++;
@@ -292,16 +301,22 @@ static void compute_ae_awb_gains(const uint8_t *raw, uint32_t raw_w, uint32_t ra
     if (gain_b < min_ch) gain_b = min_ch;
     if (gain_b > max_ch) gain_b = max_ch;
 
-    /* Temporal EMA smoothing (reset on first call or large scene jump > 2x) */
+    /* Temporal EMA smoothing with ~1.5% deadband (reset on first call or large scene jump > 2x) */
     if (gEmaGainG == 0U ||
         gain_g > gEmaGainG * 2U || gEmaGainG > gain_g * 2U) {
         gEmaGainR = gain_r;
         gEmaGainG = gain_g;
         gEmaGainB = gain_b;
     } else {
-        gEmaGainR = (gEmaGainR * 7U + gain_r + 4U) >> 3;
-        gEmaGainG = (gEmaGainG * 7U + gain_g + 4U) >> 3;
-        gEmaGainB = (gEmaGainB * 7U + gain_b + 4U) >> 3;
+        const uint32_t db_r = (gEmaGainR >> 6) + 1U;
+        const uint32_t db_g = (gEmaGainG >> 6) + 1U;
+        const uint32_t db_b = (gEmaGainB >> 6) + 1U;
+        const uint32_t dr = (gain_r > gEmaGainR) ? (gain_r - gEmaGainR) : (gEmaGainR - gain_r);
+        const uint32_t dg = (gain_g > gEmaGainG) ? (gain_g - gEmaGainG) : (gEmaGainG - gain_g);
+        const uint32_t db = (gain_b > gEmaGainB) ? (gain_b - gEmaGainB) : (gEmaGainB - gain_b);
+        if (dr > db_r) gEmaGainR = (gEmaGainR * 7U + gain_r + 4U) >> 3;
+        if (dg > db_g) gEmaGainG = (gEmaGainG * 7U + gain_g + 4U) >> 3;
+        if (db > db_b) gEmaGainB = (gEmaGainB * 7U + gain_b + 4U) >> 3;
     }
 
     *out_gain_r = gEmaGainR;

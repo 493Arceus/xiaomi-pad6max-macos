@@ -244,12 +244,14 @@ run_as_user defaults write com.apple.universalaccess reduceTransparency -bool tr
 pmset -b displaysleep 5 sleep 0 disksleep 0 powernap 0 standby 0 autopoweroff 0 tcpkeepalive 0 2>/dev/null || true
 pmset -c displaysleep 0 sleep 0 disksleep 0 powernap 0 standby 0 autopoweroff 0 2>/dev/null || true
 
-# Fix Apple TV 9099 & Apple Music: ensure AMPLibraryAgent is enabled
+# Fix Apple TV 9099 & Apple Music: ensure AMPLibraryAgent & Spotlight SKG updater are enabled
 launchctl enable "gui/$CONSOLE_UID/com.apple.AMPLibraryAgent" 2>/dev/null || true
 launchctl bootstrap "gui/$CONSOLE_UID" /System/Library/LaunchAgents/com.apple.AMPLibraryAgent.plist 2>/dev/null || true
+launchctl enable "gui/$CONSOLE_UID/com.apple.spotlightknowledged.updater" 2>/dev/null || true
+launchctl bootstrap "gui/$CONSOLE_UID" /System/Library/LaunchAgents/com.apple.spotlightknowledged.updater.plist 2>/dev/null || true
 
 # Stop crash-looping / useless background agents
-for bloat in com.apple.spotlightknowledged.updater com.apple.feedbackd com.apple.betaenrollmentagent; do
+for bloat in com.apple.feedbackd com.apple.betaenrollmentagent; do
   launchctl disable "gui/$CONSOLE_UID/$bloat" 2>/dev/null || true
   launchctl bootout "gui/$CONSOLE_UID/$bloat" 2>/dev/null || true
 done

@@ -193,6 +193,7 @@ class TestWave4Turbo(unittest.TestCase):
             "com.apple.BiomeAgent",
             "com.apple.spotlightknowledged",
             "com.apple.spotlightknowledged.importer",
+            "com.apple.spotlightknowledged.updater",
             "com.apple.hybridsearchd",
             "com.apple.AMPLibraryAgent",
             "com.apple.AssistiveControl",
@@ -218,6 +219,7 @@ class TestWave4Turbo(unittest.TestCase):
             "com.apple.BiomeAgent",
             "com.apple.spotlightknowledged",
             "com.apple.spotlightknowledged.importer",
+            "com.apple.spotlightknowledged.updater",
             "com.apple.AMPLibraryAgent",
             "com.apple.AssistiveControl",
             "com.apple.AccessibilityUIServer",
@@ -360,16 +362,72 @@ class TestWave4Turbo(unittest.TestCase):
             "com.apple.feedbackd",
             "com.apple.betaenrollmentagent",
             "com.apple.AMPLibraryAgent",
+            'launchctl enable "gui/$CONSOLE_UID/com.apple.spotlightknowledged.updater"',
             "pmset -b displaysleep 5",
             "com.yudi.tuning",
         ):
             self.assertIn(tok, inst)
+        m_bloat = re.search(r"for bloat in ([^;]+);", inst)
+        self.assertIsNotNone(m_bloat)
+        self.assertNotIn("com.apple.spotlightknowledged.updater", m_bloat.group(1))
 
         btn = (ROOT / "scripts" / "yudi_patches" / "buttons.py").read_text(encoding="utf-8")
         self.assertIn("native_keyboard_lid_closed", btn)
         self.assertIn("lidClosedNow != prevLidClosed", btn)
         for dead in ("tools/yudi-bootlock.c", "tools/YudiStats.m", "tools/yudi_perf_tune.sh"):
             self.assertFalse((ROOT / dead).exists(), f"Legacy dead file should stay removed: {dead}")
+
+    def test_host_c_launchd_job_lists_self_heals_spotlight_updater(self) -> None:
+        """Compiled C test against LaunchdJobLists.h: clean CSV tokens + Stage-153 plist self-heal."""
+        src_policy = (ROOT / "package" / "BootWatchdogPolicy.c").read_text(encoding="utf-8")
+        disabled_csv = _extract_c_string(src_policy, "macos_disabled_agents")
+        enabled_csv = _extract_c_string(src_policy, "macos_enabled_agents")
+
+        for name, csv in (("macos_disabled_agents", disabled_csv), ("macos_enabled_agents", enabled_csv)):
+            self.assertFalse(csv.startswith(","), f"{name} has leading comma")
+            self.assertFalse(csv.endswith(","), f"{name} has trailing comma")
+            self.assertNotIn(",,", csv, f"{name} has double comma")
+            self.assertTrue(all(tok != "" for tok in csv.split(",")), f"{name} has empty token")
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            c_src = tdp / "launchd_heal_test.c"
+            exe = tdp / "launchd_heal_test"
+            c_src.write_text(
+                f'''
+#include <assert.h>
+#include <string.h>
+#include "LaunchdJobLists.h"
+
+static const char kDisabledAgents[] = "{disabled_csv}";
+static const char kEnabledAgents[]  = "{enabled_csv}";
+
+int main(void) {{
+    char plist[16384];
+    strcpy(plist,
+           "<?xml version=\\"1.0\\" encoding=\\"UTF-8\\"?>\\n"
+           "<plist version=\\"1.0\\"><dict>"
+           "<key>com.apple.spotlightknowledged.updater</key><true/>"
+           "</dict></plist>\\n");
+    int added = launchd_job_list_add(plist, sizeof(plist), NULL, kDisabledAgents);
+    assert(added > 0);
+    assert(strstr(plist, "<key>com.apple.spotlightknowledged.updater</key><true/>") != NULL);
+
+    int healed = launchd_job_list_enable(plist, sizeof(plist), kEnabledAgents);
+    assert(healed == 1);
+    assert(strstr(plist, "<key>com.apple.spotlightknowledged.updater</key><false/>") != NULL);
+    assert(strstr(plist, "<key>com.apple.spotlightknowledged.updater</key><true/>") == NULL);
+    return 0;
+}}
+''',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                 "-I", str(ROOT / "package"), str(c_src), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
 
 
 if __name__ == "__main__":

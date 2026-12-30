@@ -815,6 +815,537 @@ int main(void) {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_host_c_real_upstream_patch_tree_rup_group_hold_and_reading_buf_pin(self) -> None:
+        """Apply real patch_camera_tree() to upstream QcomCamera and compile+run C tests."""
+        import shutil
+        import sys
+
+        upstream_cam = REPO.parent / "upstream" / "UniXNU-sheng" / "drivers" / "QcomCamera"
+        if not (upstream_cam / "include" / "QcomCamPipeline.h").is_file():
+            self.skipTest(f"Sibling upstream QcomCamera not present at {upstream_cam}")
+
+        scripts_dir = str(REPO / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from yudi_patches.camera import patch_camera_tree
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cam_dst = tdp / "QcomCamera"
+            pkg_dst = tdp / "pkg"
+            pkg_dst.mkdir()
+            shutil.copytree(upstream_cam, cam_dst)
+            shutil.copy2(REPO / "package" / "ShengUvcProto.h", pkg_dst / "ShengUvcProto.h")
+
+            patch_camera_tree(cam_dst, pkg_dst, REPO / "package")
+
+            harness = tdp / "cam_patch_test.c"
+            exe = tdp / "cam_patch_test"
+            harness.write_text(
+                r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "QcomCamPipeline.h"
+
+typedef struct {
+    uint32_t region;
+    uint32_t off;
+    uint32_t val;
+} RegWrite;
+
+typedef struct {
+    uint8_t  cci_region;
+    uint8_t  master;
+    uint8_t  addr7;
+    uint16_t reg;
+    uint16_t val;
+    uint8_t  nbytes;
+} CciWrite;
+
+typedef struct {
+    RegWrite writes[256];
+    uint32_t write_cnt;
+    uint32_t csid_buf_done_status;
+    uint32_t csid_rdi_status;
+    uint32_t vfe_wm_addr;
+} MockHw;
+
+static CciWrite gCciWrites[1024];
+static uint32_t gCciWriteCnt = 0;
+static int gFailRegOnce = -1;
+static int gFailRegAlways = -1;
+
+static uint32_t mock_rd32(void *ctx, uint32_t region, uint32_t off) {
+    MockHw *hw = (MockHw *)ctx;
+    if (region == QCOM_CAM_REG_CSID_LITE1 || region == QCOM_CAM_REG_CSID_LITE0) {
+        if (off == CSID780_BUF_DONE_IRQ_STATUS) return hw->csid_buf_done_status;
+        if (off == CSID780_RDI_IRQ_STATUS(0U)) return hw->csid_rdi_status;
+    }
+    return 0U;
+}
+
+static void mock_wr32(void *ctx, uint32_t region, uint32_t off, uint32_t val) {
+    MockHw *hw = (MockHw *)ctx;
+    if (hw->write_cnt < 256U) {
+        hw->writes[hw->write_cnt++] = (RegWrite){ region, off, val };
+    }
+    if ((region == QCOM_CAM_REG_VFE_LITE1 || region == QCOM_CAM_REG_VFE_LITE0) &&
+        off == VFE780_BUS_WM_IMAGE_ADDR(0U)) {
+        hw->vfe_wm_addr = val;
+    }
+}
+
+static void mock_udelay(void *ctx, uint32_t us) { (void)ctx; (void)us; }
+static void mock_msleep(void *ctx, uint32_t ms) { (void)ctx; (void)ms; }
+
+/* Stub CCI layer so we can inspect exact register writes & inject NACKs */
+int qcom_cam_cci_reset_init(const QcomCamOps *ops, uint32_t cci_region, int clk_37m5, QcomCamCciMode mode) {
+    (void)ops; (void)cci_region; (void)clk_37m5; (void)mode;
+    return 1;
+}
+
+uint32_t qcom_cam_cci_read_reg(const QcomCamOps *ops, uint32_t cci_region, uint32_t master, uint8_t addr7,
+                               uint16_t reg, uint8_t reg_bytes, uint8_t *out, uint32_t len) {
+    (void)ops; (void)cci_region; (void)master; (void)addr7; (void)reg; (void)reg_bytes;
+    if (out) memset(out, 0, len);
+    return 0U;
+}
+
+uint32_t qcom_cam_cci_write_reg(const QcomCamOps *ops, uint32_t cci_region, uint32_t master, uint8_t addr7,
+                                uint16_t reg, uint16_t val, uint8_t nbytes) {
+    (void)ops;
+    if (gCciWriteCnt < 1024U) {
+        gCciWrites[gCciWriteCnt++] = (CciWrite){ (uint8_t)cci_region, (uint8_t)master, addr7, reg, val, nbytes };
+    }
+    if (gFailRegOnce == (int)reg) {
+        gFailRegOnce = -1;
+        return CCI2_IRQ_M1_Q0_NACK_ERR;
+    }
+    if (gFailRegAlways == (int)reg) {
+        return CCI2_IRQ_M1_Q0_NACK_ERR;
+    }
+    return 0U;
+}
+
+int main(void) {
+    MockHw hw;
+    memset(&hw, 0, sizeof(hw));
+    const QcomCamOps ops = {
+        .ctx = &hw,
+        .rd32 = mock_rd32,
+        .wr32 = mock_wr32,
+        .udelay = mock_udelay,
+        .msleep = mock_msleep,
+    };
+
+    /* (a) RUP/AUP explicit 0 -> RDI rising edge even when RUP_DONE == 0 */
+    hw.write_cnt = 0;
+    qcom_cam_csid_rup_aup(&ops, QCOM_CAM_REG_CSID_LITE1, 0U);
+    assert(hw.write_cnt == 2U);
+    assert(hw.writes[0].off == CSID780_RUP_AUP_CMD && hw.writes[0].val == 0U);
+    assert(hw.writes[1].off == CSID780_RUP_AUP_CMD && hw.writes[1].val == CSID780_RUP_AUP_RDI(0U));
+
+    /* (b1) S5KJN1 stream-on: 2848 / 352 wrapped in 0x0104 group-hold + retry on NACK */
+    gCciWriteCnt = 0;
+    gFailRegOnce = 0x0104;
+    gFailRegAlways = -1;
+    uint32_t ok_cnt = 0, first_err = 0;
+    (void)qcom_cam_sensor_start_stream(&ops, QCOM_CAM_REAR_MAIN, &ok_cnt, &first_err);
+    int idx_gh1_a = -1, idx_gh1_b = -1, idx_exp = -1, idx_gain = -1, idx_gh0 = -1, idx_stream = -1;
+    for (uint32_t i = 0; i < gCciWriteCnt; i++) {
+        if (gCciWrites[i].reg == 0x0104U && gCciWrites[i].val == 1U && gCciWrites[i].nbytes == 1U) {
+            if (idx_gh1_a < 0) idx_gh1_a = (int)i;
+            else idx_gh1_b = (int)i;
+        }
+        if (gCciWrites[i].reg == 0x0202U && gCciWrites[i].val == 2848U) idx_exp = (int)i;
+        if (gCciWrites[i].reg == 0x0204U && gCciWrites[i].val == 352U) idx_gain = (int)i;
+        if (gCciWrites[i].reg == 0x0104U && gCciWrites[i].val == 0U && gCciWrites[i].nbytes == 1U) idx_gh0 = (int)i;
+        if (gCciWrites[i].reg == 0x0100U && gCciWrites[i].val == 1U) idx_stream = (int)i;
+    }
+    assert(idx_gh1_a >= 0 && idx_gh1_b == idx_gh1_a + 1); /* retried once on NACK */
+    assert(idx_exp > idx_gh1_b && idx_gain > idx_exp && idx_gh0 > idx_gain && idx_stream > idx_gh0);
+
+    /* (b2) Unconditional group-hold release 0 even when intermediate exposure write fails */
+    gCciWriteCnt = 0;
+    gFailRegOnce = -1;
+    gFailRegAlways = 0x0202;
+    (void)qcom_cam_sensor_start_stream(&ops, QCOM_CAM_REAR_MAIN, &ok_cnt, &first_err);
+    int saw_gh1 = 0, saw_gh0 = 0;
+    for (uint32_t i = 0; i < gCciWriteCnt; i++) {
+        if (gCciWrites[i].reg == 0x0104U && gCciWrites[i].val == 1U) saw_gh1 = 1;
+        if (gCciWrites[i].reg == 0x0104U && gCciWrites[i].val == 0U) saw_gh0 = 1;
+    }
+    assert(saw_gh1 && saw_gh0);
+    gFailRegAlways = -1;
+
+    /* (b3) Front camera group-hold is a strict no-op (0 CCI writes, returns 0) */
+    gCciWriteCnt = 0;
+    assert(qcom_cam_sensor_group_hold(&ops, QCOM_CAM_FRONT, 1) == 0U);
+    assert(qcom_cam_sensor_group_hold(&ops, QCOM_CAM_FRONT, 0) == 0U);
+    assert(gCciWriteCnt == 0U);
+
+    /* (c) reading_buf pin anti-overwrite in qcom_cam_pipeline_isr */
+    QcomCamPipeline pipe;
+    qcom_cam_pipeline_init(&pipe, &ops);
+    assert(pipe.streams[0].reading_buf == -1);
+    assert(pipe.streams[1].reading_buf == -1);
+    pipe.streams[0].streaming = 1;
+    pipe.streams[0].dma_pa[0] = 0xF8000000ULL;
+    pipe.streams[0].dma_pa[1] = 0xF9400000ULL;
+    pipe.streams[0].active_buf = 1U;
+    pipe.streams[0].ready_buf  = 0U;
+    pipe.streams[0].hw_frames  = 5U;
+    __atomic_store_n(&pipe.streams[0].reading_buf, 0, __ATOMIC_RELEASE);
+
+    hw.write_cnt = 0;
+    hw.vfe_wm_addr = 0;
+    hw.csid_buf_done_status = CSID780_LITE_BUF_DONE_RDI(0U);
+    hw.csid_rdi_status = 0U; /* RUP_DONE == 0 */
+    int frame_ready = -1;
+    assert(qcom_cam_pipeline_isr(&pipe, 0U, &frame_ready) == 1);
+    assert(frame_ready == 0);
+    assert(pipe.streams[0].ready_buf == 0U);
+    assert(pipe.streams[0].active_buf == 1U);
+    assert(pipe.streams[0].hw_frames == 6U);
+    assert(hw.vfe_wm_addr == 0xF9400000U); /* kept DMA on buf 1, did NOT clobber pinned buf 0 */
+    /* Verify RUP/AUP rising edge 0 -> RDI happened inside ISR even with RUP_DONE == 0 */
+    int saw_rup_edge = 0;
+    for (uint32_t i = 0; i + 1U < hw.write_cnt; i++) {
+        if (hw.writes[i].off == CSID780_RUP_AUP_CMD && hw.writes[i].val == 0U &&
+            hw.writes[i + 1U].off == CSID780_RUP_AUP_CMD && hw.writes[i + 1U].val == CSID780_RUP_AUP_RDI(0U)) {
+            saw_rup_edge = 1;
+        }
+    }
+    assert(saw_rup_edge == 1);
+
+    /* Unpin consumer -> next BUF_DONE flips ready_buf=1, active_buf=0, arms dma_pa[0], frame_ready=1 */
+    __atomic_store_n(&pipe.streams[0].reading_buf, -1, __ATOMIC_RELEASE);
+    hw.write_cnt = 0;
+    hw.vfe_wm_addr = 0;
+    frame_ready = -1;
+    assert(qcom_cam_pipeline_isr(&pipe, 0U, &frame_ready) == 1);
+    assert(frame_ready == 1);
+    assert(pipe.streams[0].ready_buf == 1U);
+    assert(pipe.streams[0].active_buf == 0U);
+    assert(pipe.streams[0].hw_frames == 7U);
+    assert(hw.vfe_wm_addr == 0xF8000000U);
+
+    return 0;
+}
+''',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-I", str(cam_dst / "include"),
+                    "-I", str(cam_dst / "src"),
+                    str(cam_dst / "src" / "QcomCamHw.c"),
+                    str(cam_dst / "src" / "QcomCamCsiphy.c"),
+                    str(cam_dst / "src" / "QcomCamCsid.c"),
+                    str(cam_dst / "src" / "QcomCamVfe.c"),
+                    str(cam_dst / "src" / "QcomCamSensor.c"),
+                    str(cam_dst / "src" / "QcomCamPipeline.c"),
+                    str(cam_dst / "src" / "QcomCamIsp.c"),
+                    str(harness),
+                    "-o", str(exe),
+                ],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_host_cpp_rear_s5kjn1_50hz_ae_monotonicity_overflow_and_dedup(self) -> None:
+        """Verify Rear S5KJN1 50 Hz anti-banding AE math, overflow safety, dedup, and Front invariance."""
+        cam = CAM_PY.read_text(encoding="utf-8")
+        # Verify key camera.py contracts
+        self.assertIn("aeExpLines[QCOM_CAM_ACTIVE_STREAMS]{ 2848u, 5200u };", cam)
+        self.assertIn("aeGainReg[QCOM_CAM_ACTIVE_STREAMS]{ 352u, 704u };", cam)
+        self.assertIn("lastAeHwFrame", cam)
+        self.assertIn("stallTier1Count", cam)
+        self.assertIn("IOSleep(1u);", cam)
+        self.assertIn("qcom_cam_sensor_group_hold(&gCam.pipe.ops, d->id, 1)", cam)
+        self.assertIn("qcom_cam_sensor_group_hold(&gCam.pipe.ops, d->id, 0)", cam)
+        self.assertIn("__atomic_store_n(&gCam.pipe.streams[idx].reading_buf, -1, __ATOMIC_RELEASE);", cam)
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src = tdp / "ae_test.cpp"
+            exe = tdp / "ae_test"
+            src.write_text(
+                r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static bool rearAeStep(uint32_t avgG, uint32_t &exp, uint16_t &ag) {
+    bool changed = false;
+    if (avgG < 120u || avgG > 360u) {
+        uint64_t e = static_cast<uint64_t>(exp) * static_cast<uint64_t>(ag);
+        constexpr uint64_t kMinE = 80ULL * 32ULL;
+        constexpr uint64_t kMaxE = 2848ULL * 1024ULL;
+        e = (avgG < 120u) ? ((e * 5ULL) / 4ULL) : ((e * 4ULL) / 5ULL);
+        if (e < kMinE) e = kMinE;
+        if (e > kMaxE) e = kMaxE;
+        uint32_t newExp = exp;
+        uint16_t newAg  = ag;
+        if (e < 30368ULL) {
+            uint64_t ex = e / 32ULL;
+            if (ex < 80ULL) ex = 80ULL;
+            if (ex > 949ULL) ex = 949ULL;
+            newExp = static_cast<uint32_t>(ex);
+            newAg  = 32u;
+        } else if (e < 121536ULL) {
+            uint64_t g = (e + 474ULL) / 949ULL;
+            if (g < 32ULL) g = 32ULL;
+            if (g > 128ULL) g = 128ULL;
+            newExp = 949u;
+            newAg  = static_cast<uint16_t>(g);
+        } else if (e < 364544ULL) {
+            uint64_t g = (e + 949ULL) / 1899ULL;
+            if (g < 64ULL) g = 64ULL;
+            if (g > 192ULL) g = 192ULL;
+            newExp = 1899u;
+            newAg  = static_cast<uint16_t>(g);
+        } else {
+            uint64_t g = (e + 1424ULL) / 2848ULL;
+            if (g < 128ULL) g = 128ULL;
+            if (g > 1024ULL) g = 1024ULL;
+            newExp = 2848u;
+            newAg  = static_cast<uint16_t>(g);
+        }
+        if (newExp == exp && newAg == ag) {
+            if (avgG < 120u) {
+                if (newAg < 1024u) newAg = static_cast<uint16_t>(newAg + 1u);
+                else if (newExp < 2848u) newExp += 1u;
+            } else {
+                if (newAg > 32u) newAg = static_cast<uint16_t>(newAg - 1u);
+                else if (newExp > 80u) newExp -= 1u;
+            }
+        }
+        if (newExp != exp || newAg != ag) {
+            exp = newExp;
+            ag  = newAg;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+static bool frontAeStep(uint32_t avgG, uint32_t &exp, uint16_t &ag) {
+    const uint32_t maxExp = 6260u;
+    const uint32_t minExp = 160u;
+    const uint16_t maxAg  = 960u;
+    const uint16_t minAg  = 0u;
+    const uint16_t stepAg = 48u;
+    bool changed = false;
+    if (avgG < 120u) {
+        if (exp < maxExp) { exp = (exp * 5u) / 4u; if (exp > maxExp) exp = maxExp; changed = true; }
+        else if (ag < maxAg) { ag = static_cast<uint16_t>(ag + stepAg); if (ag > maxAg) ag = maxAg; changed = true; }
+    } else if (avgG > 360u) {
+        if (ag > minAg) { ag = (ag > minAg + stepAg) ? static_cast<uint16_t>(ag - stepAg) : minAg; changed = true; }
+        else if (exp > minExp) { exp = (exp * 4u) / 5u; if (exp < minExp) exp = minExp; changed = true; }
+    }
+    return changed;
+}
+
+static void checkRung(uint32_t exp, uint16_t ag) {
+    const uint64_t e = static_cast<uint64_t>(exp) * static_cast<uint64_t>(ag);
+    if (e >= 30368ULL) {
+        assert(exp == 949u || exp == 1899u || exp == 2848u);
+    } else {
+        assert(ag == 32u && exp >= 80u && exp <= 949u);
+    }
+    assert(ag >= 32u && ag <= 1024u);
+}
+
+int main(void) {
+    /* 1. Full upward sweep from (80, 32) -> (2848, 1024) */
+    uint32_t exp = 80u;
+    uint16_t ag  = 32u;
+    int steps = 0;
+    while (exp != 2848u || ag != 1024u) {
+        const uint64_t prevE = static_cast<uint64_t>(exp) * static_cast<uint64_t>(ag);
+        assert(rearAeStep(50u, exp, ag));
+        checkRung(exp, ag);
+        const uint64_t curE = static_cast<uint64_t>(exp) * static_cast<uint64_t>(ag);
+        assert(curE > prevE);
+        assert(curE * 100ULL <= prevE * 130ULL); /* <= 1.30x jump */
+        assert(++steps < 100);
+    }
+    /* Overflow & ceiling stability at (2848, 1024) */
+    assert(!rearAeStep(50u, exp, ag));
+    assert(exp == 2848u && ag == 1024u);
+
+    /* 2. Full downward sweep from (2848, 1024) -> (80, 32) */
+    steps = 0;
+    while (exp != 80u || ag != 32u) {
+        const uint64_t prevE = static_cast<uint64_t>(exp) * static_cast<uint64_t>(ag);
+        assert(rearAeStep(500u, exp, ag));
+        checkRung(exp, ag);
+        const uint64_t curE = static_cast<uint64_t>(exp) * static_cast<uint64_t>(ag);
+        assert(curE < prevE);
+        assert(curE * 100ULL >= prevE * 75ULL); /* >= 0.75x step */
+        assert(++steps < 100);
+    }
+    assert(!rearAeStep(500u, exp, ag));
+    assert(exp == 80u && ag == 32u);
+
+    /* 3. Boundary checks at 121536 and 364544 (zero stuck fixed point, zero limit cycle) */
+    const uint32_t bExp[] = { 949u, 1899u, 1899u, 2848u };
+    const uint16_t bAg[]  = { 128u,   64u,  192u,  128u };
+    for (int i = 0; i < 4; ++i) {
+        uint32_t eUp = bExp[i], eDn = bExp[i];
+        uint16_t gUp = bAg[i],  gDn = bAg[i];
+        const uint64_t baseE = static_cast<uint64_t>(bExp[i]) * static_cast<uint64_t>(bAg[i]);
+        assert(rearAeStep(50u, eUp, gUp));
+        assert(static_cast<uint64_t>(eUp) * gUp > baseE);
+        assert(rearAeStep(500u, eDn, gDn));
+        assert(static_cast<uint64_t>(eDn) * gDn < baseE);
+    }
+
+    /* 4. Duplicate hwFr gate prevents double-counting AE cadence */
+    volatile uint32_t lastAeHwFrame = 0u;
+    uint32_t aeFrameCount = 0u;
+    for (uint32_t hwFr = 1u; hwFr <= 8u; ++hwFr) {
+        for (int dup = 0; dup < 3; ++dup) {
+            if (__atomic_exchange_n(&lastAeHwFrame, hwFr, __ATOMIC_ACQ_REL) != hwFr) {
+                aeFrameCount++;
+            }
+        }
+    }
+    assert(aeFrameCount == 8u);
+
+    /* 5. Front IMX596 AE unchanged */
+    uint32_t fExp = 5200u;
+    uint16_t fAg  = 704u;
+    assert(frontAeStep(50u, fExp, fAg));
+    assert(fExp == 6260u && fAg == 704u);
+    assert(frontAeStep(50u, fExp, fAg));
+    assert(fExp == 6260u && fAg == 752u);
+    assert(!frontAeStep(220u, fExp, fAg));
+    return 0;
+}
+''',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_host_c_isp_shot_noise_deadband_and_16x4_asan_bounds(self) -> None:
+        """Verify YudiCamIsp.c +/-1% shot-noise deadband, >10% adapt, >2x snap, and 16x4 bounds safety."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            (tdp / "QcomCamIsp.h").write_text(
+                "#ifndef QCOM_CAM_ISP_H\n#define QCOM_CAM_ISP_H\n"
+                "#include <stddef.h>\n#include <stdint.h>\n"
+                "#define QCOM_CAM_RO_DATA\n"
+                "typedef enum { QCOM_CAM_BAYER_RGGB=0, QCOM_CAM_BAYER_GRBG=1, "
+                "QCOM_CAM_BAYER_GBRG=2, QCOM_CAM_BAYER_BGGR=3 } QcomCamBayerFmt;\n"
+                "void qcom_cam_raw10_pack4(uint8_t out[5], uint16_t p0, uint16_t p1, uint16_t p2, uint16_t p3);\n"
+                "int qcom_cam_debayer_raw10_to_yuy2(const uint8_t *raw, uint32_t rw, uint32_t rh, "
+                "uint32_t rs, QcomCamBayerFmt fmt, uint8_t *dst, uint32_t dw, uint32_t dh);\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            src = tdp / "isp_deadband_test.c"
+            exe = tdp / "isp_deadband_test"
+            src.write_text(
+                r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include "QcomCamIsp.h"
+
+typedef struct {
+    uint32_t avg_r, avg_g, avg_b, gain_r, gain_g, gain_b;
+    uint16_t raw_quad[4];
+    uint16_t raw_row4[8];
+    uint32_t chroma_dev;
+} YudiCamIspStats;
+
+extern volatile YudiCamIspStats yudi_cam_isp_stats;
+
+static void fill_raw10(uint8_t *buf, uint32_t w, uint32_t h, uint32_t stride, uint16_t val) {
+    for (uint32_t y = 0; y < h; y++) {
+        uint8_t *row = buf + (size_t)y * stride;
+        for (uint32_t x = 0; x < w; x += 4U) {
+            qcom_cam_raw10_pack4(row + (x >> 2) * 5U, val, val, val, val);
+        }
+    }
+}
+
+int main(void) {
+    /* 1. Tiny 16x4 frame bounds safety (exercises sx + 5 >= raw_w fallback under ASan/UBSan) */
+    uint8_t *tiny_raw = (uint8_t *)malloc(20U * 4U);
+    uint8_t *tiny_out = (uint8_t *)malloc(8U * 4U * 2U);
+    assert(tiny_raw && tiny_out);
+    fill_raw10(tiny_raw, 16U, 4U, 20U, 300U);
+    assert(qcom_cam_debayer_raw10_to_yuy2(tiny_raw, 16U, 4U, 20U, QCOM_CAM_BAYER_GRBG, tiny_out, 8U, 4U) == 0);
+    free(tiny_raw);
+    free(tiny_out);
+
+    /* 2. 64x32 frame: +/-1% shot-noise dither -> 0 gain_g change & 0 YUY2 luma change across 16 frames */
+    const uint32_t W = 64U, H = 32U, S = 80U;
+    uint8_t *raw = (uint8_t *)malloc((size_t)S * H);
+    uint8_t *yuy2_ref = (uint8_t *)malloc((size_t)32U * 16U * 2U);
+    uint8_t *yuy2_cur = (uint8_t *)malloc((size_t)32U * 16U * 2U);
+    assert(raw && yuy2_ref && yuy2_cur);
+
+    fill_raw10(raw, W, H, S, 314U); /* linear 250 after blk=64 */
+    assert(qcom_cam_debayer_raw10_to_yuy2(raw, W, H, S, QCOM_CAM_BAYER_GRBG, yuy2_ref, 32U, 16U) == 0);
+    const uint32_t base_gain_g = yudi_cam_isp_stats.gain_g;
+    const uint8_t base_y0 = yuy2_ref[0];
+
+    for (int f = 0; f < 16; f++) {
+        /* Dither the sampling interior by +/-2 raw counts (~0.8% of 250 linear) while keeping pixel (0,0) constant */
+        const uint16_t v = (f & 1) ? 316U : 312U;
+        fill_raw10(raw, W, H, S, v);
+        qcom_cam_raw10_pack4(raw, 314U, 314U, 314U, 314U);
+        qcom_cam_raw10_pack4(raw + S, 314U, 314U, 314U, 314U);
+        assert(qcom_cam_debayer_raw10_to_yuy2(raw, W, H, S, QCOM_CAM_BAYER_GRBG, yuy2_cur, 32U, 16U) == 0);
+        assert(yudi_cam_isp_stats.gain_g == base_gain_g);
+        assert(yuy2_cur[0] == base_y0);
+    }
+
+    /* 3. >10% brightness change adapts smoothly */
+    fill_raw10(raw, W, H, S, 384U); /* linear 320 (+28%) */
+    assert(qcom_cam_debayer_raw10_to_yuy2(raw, W, H, S, QCOM_CAM_BAYER_GRBG, yuy2_cur, 32U, 16U) == 0);
+    const uint32_t adapted_gain_g = yudi_cam_isp_stats.gain_g;
+    assert(adapted_gain_g < base_gain_g);
+
+    /* 4. >2x gain jump (dark scene) snaps immediately without EMA lag */
+    fill_raw10(raw, W, H, S, 144U); /* linear 80 -> target gain_g = 220*256/80 = 704 (> 2x adapted_gain_g) */
+    assert(qcom_cam_debayer_raw10_to_yuy2(raw, W, H, S, QCOM_CAM_BAYER_GRBG, yuy2_cur, 32U, 16U) == 0);
+    assert(yudi_cam_isp_stats.gain_g == 704U);
+
+    free(raw);
+    free(yuy2_ref);
+    free(yuy2_cur);
+    return 0;
+}
+''',
+                encoding="utf-8",
+            )
+            cmd = [
+                "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined",
+                "-I", str(tdp), str(ISP_C), str(src), "-o", str(exe),
+            ]
+            res = subprocess.run(cmd, capture_output=True)
+            if res.returncode != 0:
+                subprocess.run(
+                    ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                     "-I", str(tdp), str(ISP_C), str(src), "-o", str(exe)],
+                    check=True,
+                )
+            subprocess.run([str(exe)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

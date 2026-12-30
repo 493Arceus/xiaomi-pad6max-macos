@@ -154,8 +154,7 @@ static const char macos_disabled_agents[] __attribute__((section("__DATA_CONST,_
  "com.apple.siri.SiriAUSP,com.apple.ModelCatalogAgent,com.apple.GamePolicyAgent,"
  "com.apple.ClassroomDeviceExpert,com.apple.ScreenTimeAgent,com.apple.UsageTrackingAgent,"
  "com.apple.helpd,com.apple.parsec-fbf,com.apple.proactived,com.apple.proactiveeventtracker,"
- "com.apple.assistant_cdmd,com.apple.feedbackd,com.apple.betaenrollmentagent,"
- "com.apple.spotlightknowledged.updater";
+ "com.apple.assistant_cdmd,com.apple.feedbackd,com.apple.betaenrollmentagent";
 // Per-user LaunchAgents that must be explicitly re-enabled in persisted disabled.<uid>.plist
 // on upgrade (macOS 27.3 Apps.app/Siri AI Launchpad ATXAppDirectoryClient, Spotlight SKG, Biome/CascadeSets,
 // Apple TV/Music AMPLibraryAgent, Accessibility Virtual Keyboard, CoreLocation/GeoServices/Maps,
@@ -163,7 +162,7 @@ static const char macos_disabled_agents[] __attribute__((section("__DATA_CONST,_
 static const char macos_enabled_agents[] __attribute__((section("__DATA_CONST,__const"))) =
  "com.apple.corespotlightd,com.apple.campo,com.apple.CampoRemoteService,"
  "com.apple.duetexpertd,com.apple.intelligenceplatformd,"
- "com.apple.BiomeAgent,com.apple.spotlightknowledged,com.apple.spotlightknowledged.importer,com.apple.hybridsearchd,"
+ "com.apple.BiomeAgent,com.apple.spotlightknowledged,com.apple.spotlightknowledged.importer,com.apple.spotlightknowledged.updater,com.apple.hybridsearchd,"
  "com.apple.AMPLibraryAgent,"
  "com.apple.AssistiveControl,com.apple.AccessibilityUIServer,"
  "com.apple.accessibility.AXVisualSupportAgent,com.apple.AccessibilityVisualsAgent,"

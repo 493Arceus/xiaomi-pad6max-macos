@@ -803,6 +803,20 @@ CAM_CSID_C_REPLS: list[tuple[str, str]] = [
         "}",
     ),
     (
+        "void qcom_cam_csid_rup_aup(const QcomCamOps *ops, uint32_t region, uint8_t rdi)\n"
+        "{\n"
+        "    if (!ops) return;\n"
+        "    ops->wr32(ops->ctx, region, CSID780_RUP_AUP_CMD, CSID780_RUP_AUP_RDI(rdi));\n"
+        "}",
+        "void qcom_cam_csid_rup_aup(const QcomCamOps *ops, uint32_t region, uint8_t rdi)\n"
+        "{\n"
+        "    if (!ops) return;\n"
+        "    /* Titan 680 CSID_REG_UPDATE_CMD latches on 0 -> 1 rising edge; clear first even if RUP_DONE was missed. */\n"
+        "    ops->wr32(ops->ctx, region, CSID780_RUP_AUP_CMD, 0U);\n"
+        "    ops->wr32(ops->ctx, region, CSID780_RUP_AUP_CMD, CSID780_RUP_AUP_RDI(rdi));\n"
+        "}",
+    ),
+    (
         "    ev->rdi_status = ops->rd32(ops->ctx, region, CSID780_RDI_IRQ_STATUS(rdi));\n"
         "    if (ev->rdi_status) ops->wr32(ops->ctx, region, CSID780_RDI_IRQ_CLEAR(rdi), ev->rdi_status);\n"
         "\n"
@@ -996,6 +1010,13 @@ CAM_SENSOR_H_REPLS: list[tuple[str, str]] = [
         "#define OV32D40_RAW_HEIGHT   1472U\n"
         "#define OV32D40_RAW_STRIDE   3248U /* ALIGN(2592 * 10 / 8 = 3240, 16) */\n"
         "#define OV32D40_RAW_BYTES    (OV32D40_RAW_STRIDE * OV32D40_RAW_HEIGHT)",
+    ),
+    (
+        "uint32_t qcom_cam_sensor_set_exposure(const QcomCamOps *ops, QcomCamSensorId id, uint32_t lines);\n"
+        "uint32_t qcom_cam_sensor_set_gain(const QcomCamOps *ops, QcomCamSensorId id, uint16_t gain_reg);",
+        "uint32_t qcom_cam_sensor_group_hold(const QcomCamOps *ops, QcomCamSensorId id, int enable);\n"
+        "uint32_t qcom_cam_sensor_set_exposure(const QcomCamOps *ops, QcomCamSensorId id, uint32_t lines);\n"
+        "uint32_t qcom_cam_sensor_set_gain(const QcomCamOps *ops, QcomCamSensorId id, uint16_t gain_reg);",
     ),
 ]
 
@@ -1197,6 +1218,25 @@ CAM_SENSOR_C_REPLS: list[tuple[str, str]] = [
         "}",
     ),
     (
+        "uint32_t qcom_cam_sensor_set_exposure(const QcomCamOps *ops, QcomCamSensorId id, uint32_t lines)",
+        "uint32_t qcom_cam_sensor_group_hold(const QcomCamOps *ops, QcomCamSensorId id, int enable)\n"
+        "{\n"
+        "    const QcomCamSensorDesc *d = qcom_cam_sensor_desc(id);\n"
+        "    if (!ops || !d) return CCI2_ERR_BAD_ARG;\n"
+        "    if (id != QCOM_CAM_REAR_MAIN) return 0U;\n"
+        "    const uint16_t val = enable ? 1U : 0U;\n"
+        "    uint32_t err = qcom_cam_cci_write_reg(ops, d->cci_region, d->cci_master, d->i2c_addr7,\n"
+        "                                          0x0104U, val, 1U);\n"
+        "    if (err != 0U) {\n"
+        "        err = qcom_cam_cci_write_reg(ops, d->cci_region, d->cci_master, d->i2c_addr7,\n"
+        "                                     0x0104U, val, 1U);\n"
+        "    }\n"
+        "    return err;\n"
+        "}\n"
+        "\n"
+        "uint32_t qcom_cam_sensor_set_exposure(const QcomCamOps *ops, QcomCamSensorId id, uint32_t lines)",
+    ),
+    (
         "    if (id == QCOM_CAM_FRONT) {\n"
         "        /* OV32D40 24-bit coarse integration time in 0x3500..0x3502 */\n"
         "        const uint32_t clamped = (lines > 0xFFFFFFU) ? 0xFFFFFFU : lines;\n"
@@ -1230,6 +1270,19 @@ CAM_SENSOR_C_REPLS: list[tuple[str, str]] = [
         "        return qcom_cam_cci_write_reg(ops, d->cci_region, d->cci_master, d->i2c_addr7,\n"
         "                                      0x0204U, clamped, 2U);\n"
         "    }",
+    ),
+    (
+        "        (void)qcom_cam_sensor_set_exposure(ops, id, 1024U);\n"
+        "        (void)qcom_cam_sensor_set_gain(ops, id, 1024U);\n"
+        "        const uint32_t es = qcom_cam_cci_write_reg(ops, d->cci_region, d->cci_master, d->i2c_addr7,\n"
+        "                                                   0x0100U, 0x0001U, 1U);",
+        "        /* S5KJN1 50 Hz anti-banding default (2848 lines = 30.00 ms, 352 = 11.0x gain) under 0x0104 group hold */\n"
+        "        (void)qcom_cam_sensor_group_hold(ops, id, 1);\n"
+        "        (void)qcom_cam_sensor_set_exposure(ops, id, 2848U);\n"
+        "        (void)qcom_cam_sensor_set_gain(ops, id, 352U);\n"
+        "        (void)qcom_cam_sensor_group_hold(ops, id, 0);\n"
+        "        const uint32_t es = qcom_cam_cci_write_reg(ops, d->cci_region, d->cci_master, d->i2c_addr7,\n"
+        "                                                   0x0100U, 0x0001U, 1U);",
     ),
     (
         "    } else if (id == QCOM_CAM_FRONT) {\n"
@@ -1286,7 +1339,33 @@ CAM_SENSOR_C_REPLS: list[tuple[str, str]] = [
 ]
 
 
+CAM_PIPELINE_H_REPLS: list[tuple[str, str]] = [
+    (
+        "    volatile int32_t streaming;\n"
+        "    volatile int32_t rst_done;\n"
+        "    uint32_t         active_buf;",
+        "    volatile int32_t streaming;\n"
+        "    volatile int32_t rst_done;\n"
+        "    volatile int32_t reading_buf;\n"
+        "    uint32_t         active_buf;",
+    ),
+]
+
+
 CAM_PIPELINE_C_REPLS: list[tuple[str, str]] = [
+    (
+        "    p->streams[0].sensor_id = QCOM_CAM_REAR_MAIN;\n"
+        "    p->streams[1].sensor_id = QCOM_CAM_FRONT;",
+        "    p->streams[0].sensor_id = QCOM_CAM_REAR_MAIN;\n"
+        "    p->streams[1].sensor_id = QCOM_CAM_FRONT;\n"
+        "    p->streams[0].reading_buf = -1;\n"
+        "    p->streams[1].reading_buf = -1;",
+    ),
+    (
+        "    __atomic_store_n(&s->rst_done, 0, __ATOMIC_RELEASE);",
+        "    __atomic_store_n(&s->rst_done, 0, __ATOMIC_RELEASE);\n"
+        "    __atomic_store_n(&s->reading_buf, -1, __ATOMIC_RELEASE);",
+    ),
     (
         "    if (cci_bus_on && (p->bringup.cci0_cbcr & 0x80000001U) == 1U) {\n"
         "        p->cci0_ver    = p->ops.rd32(p->ops.ctx, QCOM_CAM_REG_CCI0, CCI2_HW_VERSION);\n"
@@ -1365,6 +1444,7 @@ CAM_PIPELINE_C_REPLS: list[tuple[str, str]] = [
         "    const QcomCamSensorDesc *d = qcom_cam_sensor_desc(s->sensor_id);\n"
         "    if (!d) {\n"
         "        __atomic_store_n(&s->streaming, 0, __ATOMIC_RELEASE);\n"
+        "        __atomic_store_n(&s->reading_buf, -1, __ATOMIC_RELEASE);\n"
         "        return;\n"
         "    }\n"
         "    /* 1. Stop sensor MIPI output first and drain final in-flight frame (~1.5 frame times @ 30fps)\n"
@@ -1374,6 +1454,7 @@ CAM_PIPELINE_C_REPLS: list[tuple[str, str]] = [
         "    else if (p->ops.udelay) p->ops.udelay(p->ops.ctx, 45000U);\n"
         "\n"
         "    if (__atomic_exchange_n(&s->streaming, 0, __ATOMIC_ACQ_REL) == 0) return;\n"
+        "    __atomic_store_n(&s->reading_buf, -1, __ATOMIC_RELEASE);\n"
         "\n"
         "    /* 2. Disable VFE_LITE WM0 and latch via RUP/AUP, then stop+reset CSID_LITE, then power down CSIPHY. */\n"
         "    qcom_cam_vfe_wm_stop(&p->ops, d->vfe_region, 0U);\n"
@@ -1416,6 +1497,44 @@ CAM_PIPELINE_C_REPLS: list[tuple[str, str]] = [
         "        return 0;\n"
         "    }",
     ),
+    (
+        "    if (ev.buf_done) {\n"
+        "        const uint32_t done_idx = s->active_buf & 1U;\n"
+        "        const uint32_t next_idx = done_idx ^ 1U;\n"
+        "        s->ready_buf  = done_idx;\n"
+        "        s->active_buf = next_idx;\n"
+        "        if (s->dma_pa[next_idx]) {\n"
+        "            (void)qcom_cam_vfe_wm_update(&p->ops, d->vfe_region, 0U, s->dma_pa[next_idx]);\n"
+        "            qcom_cam_csid_rup_aup(&p->ops, d->csid_region, 0U);\n"
+        "        }\n"
+        "        s->hw_frames++;\n"
+        "        if (out_frame_ready) *out_frame_ready = 1;\n"
+        "    }",
+        "    if (ev.buf_done) {\n"
+        "        const uint32_t done_idx = s->active_buf & 1U;\n"
+        "        const uint32_t next_idx = done_idx ^ 1U;\n"
+        "        const int32_t pinned = __atomic_load_n(&s->reading_buf, __ATOMIC_ACQUIRE);\n"
+        "        if (pinned == (int32_t)next_idx) {\n"
+        "            /* Consumer is actively debayering next_idx: keep DMA on done_idx to prevent tearing. */\n"
+        "            s->active_buf = done_idx;\n"
+        "            if (s->dma_pa[done_idx]) {\n"
+        "                (void)qcom_cam_vfe_wm_update(&p->ops, d->vfe_region, 0U, s->dma_pa[done_idx]);\n"
+        "                qcom_cam_csid_rup_aup(&p->ops, d->csid_region, 0U);\n"
+        "            }\n"
+        "            s->hw_frames++;\n"
+        "            if (out_frame_ready) *out_frame_ready = 0;\n"
+        "        } else {\n"
+        "            s->ready_buf  = done_idx;\n"
+        "            s->active_buf = next_idx;\n"
+        "            if (s->dma_pa[next_idx]) {\n"
+        "                (void)qcom_cam_vfe_wm_update(&p->ops, d->vfe_region, 0U, s->dma_pa[next_idx]);\n"
+        "                qcom_cam_csid_rup_aup(&p->ops, d->csid_region, 0U);\n"
+        "            }\n"
+        "            s->hw_frames++;\n"
+        "            if (out_frame_ready) *out_frame_ready = 1;\n"
+        "        }\n"
+        "    }",
+    ),
 ]
 
 
@@ -1455,9 +1574,11 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "    volatile uint32_t pollStopReq = 0u;\n"
         "    volatile uint32_t pollActiveIdx = 0u;\n"
         "    volatile uint32_t frameSeq[QCOM_CAM_ACTIVE_STREAMS]{};\n"
-        "    uint32_t         aeExpLines[QCOM_CAM_ACTIVE_STREAMS]{ 1024u, 5200u };\n"
-        "    uint16_t         aeGainReg[QCOM_CAM_ACTIVE_STREAMS]{ 256u, 704u };\n"
+        "    uint32_t         aeExpLines[QCOM_CAM_ACTIVE_STREAMS]{ 2848u, 5200u };\n"
+        "    uint16_t         aeGainReg[QCOM_CAM_ACTIVE_STREAMS]{ 352u, 704u };\n"
         "    uint32_t         aeFrameCount[QCOM_CAM_ACTIVE_STREAMS]{};\n"
+        "    volatile uint32_t lastAeHwFrame[QCOM_CAM_ACTIVE_STREAMS]{};\n"
+        "    uint32_t         stallTier1Count[QCOM_CAM_ACTIVE_STREAMS]{};\n"
         "    bool             ispDiagLogged[QCOM_CAM_ACTIVE_STREAMS]{};",
     ),
     (
@@ -1641,10 +1762,12 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "    syncStats();\n"
         "    IOLockUnlock(gCam.lock);\n"
         "    return rc;",
-        "    gCam.aeExpLines[idx]    = (idx == 1u) ? 5200u : 1024u;\n"
-        "    gCam.aeGainReg[idx]     = (idx == 1u) ? 704u  : 256u;\n"
-        "    gCam.aeFrameCount[idx]  = 0u;\n"
-        "    gCam.ispDiagLogged[idx] = false;\n"
+        "    gCam.aeExpLines[idx]      = (idx == 1u) ? 5200u : 2848u;\n"
+        "    gCam.aeGainReg[idx]       = (idx == 1u) ? 704u  : 352u;\n"
+        "    gCam.aeFrameCount[idx]    = 0u;\n"
+        "    __atomic_store_n(&gCam.lastAeHwFrame[idx], 0u, __ATOMIC_RELEASE);\n"
+        "    gCam.stallTier1Count[idx] = 0u;\n"
+        "    gCam.ispDiagLogged[idx]   = false;\n"
         "    __atomic_store_n(&gCam.frameSeq[idx], 0u, __ATOMIC_RELEASE);\n"
         "    stopCamPoller();\n"
         "    const int rc = qcom_cam_pipeline_start(&gCam.pipe, idx);\n"
@@ -1754,23 +1877,26 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "                lastIdx = idx;\n"
         "                lastFr = fr;\n"
         "                stallTicks = 0u;\n"
-        "            } else if (++stallTicks == 60u) {\n"
-        "                /* Tier 1 (~120 ms stall): re-arm VFE WM addr + CSID RUP/AUP without dropping stream. */\n"
+        "            } else if (++stallTicks == 45u) {\n"
+        "                /* Tier 1 (~45 ms stall): re-arm VFE WM addr + CSID RUP/AUP without dropping stream. */\n"
         "                if (__atomic_exchange_n(&gCam.irqBusy[idx], 1u, __ATOMIC_ACQUIRE) == 0u) {\n"
         "                    const QcomCamStreamState &s = gCam.pipe.streams[idx];\n"
         "                    const QcomCamSensorDesc *d = qcom_cam_sensor_desc(s.sensor_id);\n"
         "                    if (d && __atomic_load_n(&s.streaming, __ATOMIC_ACQUIRE)) {\n"
         "                        const uint64_t pa = s.dma_pa[s.active_buf & 1u];\n"
-        "                        IOLog(\"[YUDI-CAM] stall(%u) tier=1 fr=%u isr=%u rx=0x%x rdi=0x%x -> rearm RUP/AUP\\n\",\n"
-        "                              idx, s.hw_frames, s.isr_count, s.rx_irq_last, s.rdi_irq_last);\n"
+        "                        const uint32_t cnt = ++gCam.stallTier1Count[idx];\n"
+        "                        if (cnt == 1u || (cnt & 31u) == 0u) {\n"
+        "                            IOLog(\"[YUDI-CAM] stall(%u) tier=1 cnt=%u fr=%u isr=%u rx=0x%x rdi=0x%x -> rearm RUP/AUP\\n\",\n"
+        "                                  idx, cnt, s.hw_frames, s.isr_count, s.rx_irq_last, s.rdi_irq_last);\n"
+        "                        }\n"
         "                        gCam.pipe.ops.wr32(gCam.pipe.ops.ctx, d->csid_region, CSID780_RUP_AUP_CMD, 0U);\n"
         "                        if (pa) (void)qcom_cam_vfe_wm_update(&gCam.pipe.ops, d->vfe_region, 0U, pa);\n"
         "                        qcom_cam_csid_rup_aup(&gCam.pipe.ops, d->csid_region, 0U);\n"
         "                    }\n"
         "                    __atomic_store_n(&gCam.irqBusy[idx], 0u, __ATOMIC_RELEASE);\n"
         "                }\n"
-        "            } else if (stallTicks == 150u) {\n"
-        "                /* Tier 2 (~300 ms stall): restart VFE WM write master under TryLock (deadlock-free). */\n"
+        "            } else if (stallTicks == 200u) {\n"
+        "                /* Tier 2 (~200 ms stall): restart VFE WM write master under TryLock (deadlock-free). */\n"
         "                if (IOLockTryLock(gCam.lock)) {\n"
         "                    const QcomCamStreamState &s = gCam.pipe.streams[idx];\n"
         "                    const QcomCamSensorDesc *d = qcom_cam_sensor_desc(s.sensor_id);\n"
@@ -1790,8 +1916,8 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "                    }\n"
         "                    IOLockUnlock(gCam.lock);\n"
         "                }\n"
-        "            } else if (stallTicks >= 300u) {\n"
-        "                /* Tier 3 (~600 ms stall): full clean pipeline bounce under TryLock (deadlock-free). */\n"
+        "            } else if (stallTicks >= 450u) {\n"
+        "                /* Tier 3 (~450 ms stall): full clean pipeline bounce under TryLock (deadlock-free). */\n"
         "                if (IOLockTryLock(gCam.lock)) {\n"
         "                    if (!__atomic_load_n(&gCam.pollStopReq, __ATOMIC_ACQUIRE) &&\n"
         "                        __atomic_load_n(&gCam.pipe.streams[idx].streaming, __ATOMIC_ACQUIRE) &&\n"
@@ -1815,7 +1941,7 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "        } else {\n"
         "            stallTicks = 0u;\n"
         "        }\n"
-        "        IOSleep(2u);\n"
+        "        IOSleep(1u);\n"
         "    }\n"
         "    __atomic_store_n(&gCam.pollRunning, 0u, __ATOMIC_RELEASE);\n"
         "    thread_terminate(current_thread());\n"
@@ -2023,6 +2149,60 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "    return 0;",
     ),
     (
+        "extern \"C\" int qcom_camera_copy_nv12(uint32_t idx, uint8_t *nv12_dst, uint32_t dst_w, uint32_t dst_h)\n"
+        "{\n"
+        "    if (!gCam.initialized || idx >= QCOM_CAM_ACTIVE_STREAMS || !nv12_dst) return -1;\n"
+        "    IOLockLock(gCam.lock);\n"
+        "    const QcomCamStreamState &s = gCam.pipe.streams[idx];\n"
+        "    if (s.hw_frames == 0u || !s.dma_va[s.ready_buf & 1u]) {\n"
+        "        IOLockUnlock(gCam.lock);\n"
+        "        return -2;\n"
+        "    }\n"
+        "    dcacheInval(s.dma_va[s.ready_buf & 1u], frameInvalBytes(s));\n"
+        "    const int rc = qcom_cam_pipeline_copy_nv12(&gCam.pipe, idx, nv12_dst, dst_w, dst_h);\n"
+        "    IOLockUnlock(gCam.lock);\n"
+        "    return rc;\n"
+        "}",
+        "extern \"C\" int qcom_camera_copy_nv12(uint32_t idx, uint8_t *nv12_dst, uint32_t dst_w, uint32_t dst_h)\n"
+        "{\n"
+        "    if (!gCam.initialized || idx >= QCOM_CAM_ACTIVE_STREAMS || !nv12_dst) return -1;\n"
+        "    IOLockLock(gCam.lock);\n"
+        "    bool lockedIrq = false;\n"
+        "    for (uint32_t sp = 0u; sp < 2000u; ++sp) {\n"
+        "        if (__atomic_exchange_n(&gCam.irqBusy[idx], 1u, __ATOMIC_ACQUIRE) == 0u) {\n"
+        "            lockedIrq = true;\n"
+        "            break;\n"
+        "        }\n"
+        "        IODelay(1u);\n"
+        "    }\n"
+        "    const QcomCamStreamState &s = gCam.pipe.streams[idx];\n"
+        "    const QcomCamSensorDesc *d = qcom_cam_sensor_desc(s.sensor_id);\n"
+        "    const uint32_t ridx = s.ready_buf & 1u;\n"
+        "    const uint8_t *raw = (s.hw_frames > 0u) ? s.dma_va[ridx] : nullptr;\n"
+        "    const size_t invalLen = raw ? frameInvalBytes(s) : 0u;\n"
+        "    const bool ok = (lockedIrq &&\n"
+        "                     __atomic_load_n(&s.streaming, __ATOMIC_ACQUIRE) != 0 &&\n"
+        "                     s.hw_frames > 0u &&\n"
+        "                     (s.active_buf & 1u) != ridx &&\n"
+        "                     raw != nullptr && d != nullptr && s.dma_bytes >= d->raw_bytes);\n"
+        "    if (ok) {\n"
+        "        __atomic_store_n(&gCam.pipe.streams[idx].reading_buf, static_cast<int32_t>(ridx), __ATOMIC_RELEASE);\n"
+        "    }\n"
+        "    if (lockedIrq) {\n"
+        "        __atomic_store_n(&gCam.irqBusy[idx], 0u, __ATOMIC_RELEASE);\n"
+        "    }\n"
+        "    IOLockUnlock(gCam.lock);\n"
+        "    if (!ok) return -2;\n"
+        "\n"
+        "    dcacheInval(raw, invalLen);\n"
+        "    const int rc = qcom_cam_debayer_raw10_to_nv12(raw, d->raw_width, d->raw_height,\n"
+        "                                                  d->raw_stride, d->bayer_fmt,\n"
+        "                                                  nv12_dst, dst_w, dst_h);\n"
+        "    __atomic_store_n(&gCam.pipe.streams[idx].reading_buf, -1, __ATOMIC_RELEASE);\n"
+        "    return rc;\n"
+        "}",
+    ),
+    (
         "extern \"C\" int qcom_camera_copy_yuy2(uint32_t idx, uint8_t *yuy2_dst, uint32_t dst_w, uint32_t dst_h)\n"
         "{\n"
         "    if (!gCam.initialized || idx >= QCOM_CAM_ACTIVE_STREAMS || !yuy2_dst) return -1;\n"
@@ -2040,13 +2220,33 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "extern \"C\" int qcom_camera_copy_yuy2(uint32_t idx, uint8_t *yuy2_dst, uint32_t dst_w, uint32_t dst_h)\n"
         "{\n"
         "    if (!gCam.initialized || idx >= QCOM_CAM_ACTIVE_STREAMS || !yuy2_dst) return -1;\n"
-        "    /* Snapshot ready DMA buffer under gCam.lock, then invalidate + debayer lock-free for 30 fps! */\n"
+        "    /* Pin ready DMA buffer under gCam.lock + irqBusy, then invalidate + debayer lock-free & tear-free! */\n"
         "    IOLockLock(gCam.lock);\n"
+        "    bool lockedIrq = false;\n"
+        "    for (uint32_t sp = 0u; sp < 2000u; ++sp) {\n"
+        "        if (__atomic_exchange_n(&gCam.irqBusy[idx], 1u, __ATOMIC_ACQUIRE) == 0u) {\n"
+        "            lockedIrq = true;\n"
+        "            break;\n"
+        "        }\n"
+        "        IODelay(1u);\n"
+        "    }\n"
         "    const QcomCamStreamState &s = gCam.pipe.streams[idx];\n"
         "    const QcomCamSensorDesc *d = qcom_cam_sensor_desc(s.sensor_id);\n"
-        "    const uint8_t *raw = (s.hw_frames > 0u) ? s.dma_va[s.ready_buf & 1u] : nullptr;\n"
+        "    const uint32_t ridx = s.ready_buf & 1u;\n"
+        "    const uint32_t hwFr = s.hw_frames;\n"
+        "    const uint8_t *raw = (hwFr > 0u) ? s.dma_va[ridx] : nullptr;\n"
         "    const size_t invalLen = raw ? frameInvalBytes(s) : 0u;\n"
-        "    const bool ok = (raw != nullptr && d != nullptr && s.dma_bytes >= d->raw_bytes);\n"
+        "    const bool ok = (lockedIrq &&\n"
+        "                     __atomic_load_n(&s.streaming, __ATOMIC_ACQUIRE) != 0 &&\n"
+        "                     hwFr > 0u &&\n"
+        "                     (s.active_buf & 1u) != ridx &&\n"
+        "                     raw != nullptr && d != nullptr && s.dma_bytes >= d->raw_bytes);\n"
+        "    if (ok) {\n"
+        "        __atomic_store_n(&gCam.pipe.streams[idx].reading_buf, static_cast<int32_t>(ridx), __ATOMIC_RELEASE);\n"
+        "    }\n"
+        "    if (lockedIrq) {\n"
+        "        __atomic_store_n(&gCam.irqBusy[idx], 0u, __ATOMIC_RELEASE);\n"
+        "    }\n"
         "    IOLockUnlock(gCam.lock);\n"
         "    if (!ok) return -2;\n"
         "\n"
@@ -2054,7 +2254,8 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "    const int rc = qcom_cam_debayer_raw10_to_yuy2(raw, d->raw_width, d->raw_height,\n"
         "                                                  d->raw_stride, d->bayer_fmt,\n"
         "                                                  yuy2_dst, dst_w, dst_h);\n"
-        "    if (rc == 0) {\n"
+        "    __atomic_store_n(&gCam.pipe.streams[idx].reading_buf, -1, __ATOMIC_RELEASE);\n"
+        "    if (rc == 0 && __atomic_exchange_n(&gCam.lastAeHwFrame[idx], hwFr, __ATOMIC_ACQ_REL) != hwFr) {\n"
         "        const uint32_t fc = ++gCam.aeFrameCount[idx];\n"
         "        if ((fc == 8u || fc == 40u) && !gCam.ispDiagLogged[idx]) {\n"
         "            if (fc == 40u) gCam.ispDiagLogged[idx] = true;\n"
@@ -2070,30 +2271,86 @@ CAM_DARWIN_CPP_REPLS: list[tuple[str, str]] = [
         "                  yudi_cam_isp_stats.raw_row4[6], yudi_cam_isp_stats.raw_row4[7],\n"
         "                  yudi_cam_isp_stats.chroma_dev, gCam.aeExpLines[idx], gCam.aeGainReg[idx]);\n"
         "        }\n"
-        "        /* Smooth closed-loop hardware AE every 8 frames (Front IMX596 & Rear S5KJN1): avg_g in [120..360] */\n"
+        "        /* Smooth closed-loop hardware AE every 8 unique HW frames: avg_g in [120..360] */\n"
         "        if ((fc & 7u) == 0u) {\n"
         "            const uint32_t avgG = yudi_cam_isp_stats.avg_g;\n"
-        "            const uint32_t maxExp = (idx == 1u) ? 6260u : 2200u;\n"
-        "            const uint32_t minExp = (idx == 1u) ? 160u  : 80u;\n"
-        "            const uint16_t maxAg  = (idx == 1u) ? 960u  : 512u;\n"
-        "            const uint16_t minAg  = (idx == 1u) ? 0u    : 32u;\n"
-        "            const uint16_t stepAg = (idx == 1u) ? 48u   : 32u;\n"
         "            IOLockLock(gCam.lock);\n"
         "            uint32_t exp = gCam.aeExpLines[idx];\n"
         "            uint16_t ag  = gCam.aeGainReg[idx];\n"
         "            bool changed = false;\n"
-        "            if (avgG < 120u) {\n"
-        "                if (exp < maxExp) { exp = (exp * 5u) / 4u; if (exp > maxExp) exp = maxExp; changed = true; }\n"
-        "                else if (ag < maxAg) { ag = static_cast<uint16_t>(ag + stepAg); if (ag > maxAg) ag = maxAg; changed = true; }\n"
-        "            } else if (avgG > 360u) {\n"
-        "                if (ag > minAg) { ag = (ag > minAg + stepAg) ? static_cast<uint16_t>(ag - stepAg) : minAg; changed = true; }\n"
-        "                else if (exp > minExp) { exp = (exp * 4u) / 5u; if (exp < minExp) exp = minExp; changed = true; }\n"
+        "            if (idx == 1u) {\n"
+        "                /* Front Sony IMX596 AE (unchanged baseline) */\n"
+        "                const uint32_t maxExp = 6260u;\n"
+        "                const uint32_t minExp = 160u;\n"
+        "                const uint16_t maxAg  = 960u;\n"
+        "                const uint16_t minAg  = 0u;\n"
+        "                const uint16_t stepAg = 48u;\n"
+        "                if (avgG < 120u) {\n"
+        "                    if (exp < maxExp) { exp = (exp * 5u) / 4u; if (exp > maxExp) exp = maxExp; changed = true; }\n"
+        "                    else if (ag < maxAg) { ag = static_cast<uint16_t>(ag + stepAg); if (ag > maxAg) ag = maxAg; changed = true; }\n"
+        "                } else if (avgG > 360u) {\n"
+        "                    if (ag > minAg) { ag = (ag > minAg + stepAg) ? static_cast<uint16_t>(ag - stepAg) : minAg; changed = true; }\n"
+        "                    else if (exp > minExp) { exp = (exp * 4u) / 5u; if (exp < minExp) exp = minExp; changed = true; }\n"
+        "                }\n"
+        "            } else {\n"
+        "                /* Rear Samsung S5KJN1: 50 Hz anti-banding exposure rungs {949, 1899, 2848} with smooth product stepping */\n"
+        "                if (avgG < 120u || avgG > 360u) {\n"
+        "                    uint64_t e = static_cast<uint64_t>(exp) * static_cast<uint64_t>(ag);\n"
+        "                    constexpr uint64_t kMinE = 80ULL * 32ULL;\n"
+        "                    constexpr uint64_t kMaxE = 2848ULL * 1024ULL;\n"
+        "                    e = (avgG < 120u) ? ((e * 5ULL) / 4ULL) : ((e * 4ULL) / 5ULL);\n"
+        "                    if (e < kMinE) e = kMinE;\n"
+        "                    if (e > kMaxE) e = kMaxE;\n"
+        "                    uint32_t newExp = exp;\n"
+        "                    uint16_t newAg  = ag;\n"
+        "                    if (e < 30368ULL) {\n"
+        "                        uint64_t ex = e / 32ULL;\n"
+        "                        if (ex < 80ULL) ex = 80ULL;\n"
+        "                        if (ex > 949ULL) ex = 949ULL;\n"
+        "                        newExp = static_cast<uint32_t>(ex);\n"
+        "                        newAg  = 32u;\n"
+        "                    } else if (e < 121536ULL) {\n"
+        "                        uint64_t g = (e + 474ULL) / 949ULL;\n"
+        "                        if (g < 32ULL) g = 32ULL;\n"
+        "                        if (g > 128ULL) g = 128ULL;\n"
+        "                        newExp = 949u;\n"
+        "                        newAg  = static_cast<uint16_t>(g);\n"
+        "                    } else if (e < 364544ULL) {\n"
+        "                        uint64_t g = (e + 949ULL) / 1899ULL;\n"
+        "                        if (g < 64ULL) g = 64ULL;\n"
+        "                        if (g > 192ULL) g = 192ULL;\n"
+        "                        newExp = 1899u;\n"
+        "                        newAg  = static_cast<uint16_t>(g);\n"
+        "                    } else {\n"
+        "                        uint64_t g = (e + 1424ULL) / 2848ULL;\n"
+        "                        if (g < 128ULL) g = 128ULL;\n"
+        "                        if (g > 1024ULL) g = 1024ULL;\n"
+        "                        newExp = 2848u;\n"
+        "                        newAg  = static_cast<uint16_t>(g);\n"
+        "                    }\n"
+        "                    if (newExp == exp && newAg == ag) {\n"
+        "                        if (avgG < 120u) {\n"
+        "                            if (newAg < 1024u) newAg = static_cast<uint16_t>(newAg + 1u);\n"
+        "                            else if (newExp < 2848u) newExp += 1u;\n"
+        "                        } else {\n"
+        "                            if (newAg > 32u) newAg = static_cast<uint16_t>(newAg - 1u);\n"
+        "                            else if (newExp > 80u) newExp -= 1u;\n"
+        "                        }\n"
+        "                    }\n"
+        "                    if (newExp != exp || newAg != ag) {\n"
+        "                        exp = newExp;\n"
+        "                        ag  = newAg;\n"
+        "                        changed = true;\n"
+        "                    }\n"
+        "                }\n"
         "            }\n"
         "            if (changed && gCam.pipe.streams[idx].streaming) {\n"
         "                gCam.aeExpLines[idx] = exp;\n"
         "                gCam.aeGainReg[idx]  = ag;\n"
+        "                if (idx == 0u) (void)qcom_cam_sensor_group_hold(&gCam.pipe.ops, d->id, 1);\n"
         "                (void)qcom_cam_sensor_set_exposure(&gCam.pipe.ops, d->id, exp);\n"
         "                (void)qcom_cam_sensor_set_gain(&gCam.pipe.ops, d->id, ag);\n"
+        "                if (idx == 0u) (void)qcom_cam_sensor_group_hold(&gCam.pipe.ops, d->id, 0);\n"
         "            }\n"
         "            IOLockUnlock(gCam.lock);\n"
         "        }\n"
@@ -2174,6 +2431,7 @@ def patch_camera_tree(cam_dst: Path, pkg_dst: Path, kits_dir: Path) -> None:
         ("src/QcomCamVfe.c", CAM_VFE_C_REPLS),
         ("include/QcomCamSensor.h", CAM_SENSOR_H_REPLS),
         ("src/QcomCamSensor.c", CAM_SENSOR_C_REPLS),
+        ("include/QcomCamPipeline.h", CAM_PIPELINE_H_REPLS),
         ("src/QcomCamPipeline.c", CAM_PIPELINE_C_REPLS),
         ("kernel/QcomCameraDarwin.h", CAM_DARWIN_H_REPLS),
         ("kernel/QcomCameraDarwin.cpp", CAM_DARWIN_CPP_REPLS),
