@@ -47,6 +47,8 @@ extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 // [0] configured, [1] total_events, [2] dtr_mask, [3] dsts_link_state
 volatile uint32_t yudi_cdc_stats[4] = {};
+// 0 = pending, 1 = initHardware() succeeded, 2 = initHardware() failed
+volatile uint32_t yudi_cdc_ready = 0;
 int reboot_kernel(int, char *) __attribute__((weak_import));
 size_t sheng_cpufreq_snapshot_text(char *, size_t) __attribute__((weak_import));
 extern uint32_t native_gpu_perf_vote[2] __attribute__((weak_import));
@@ -2060,9 +2062,11 @@ static bool initHardware() {
 extern "C" void yudi_usb_cdc_run(void) {
     using namespace YudiCdc;
     if (!initHardware()) {
+        __atomic_store_n(&yudi_cdc_ready, 2u, __ATOMIC_RELEASE);
         IOLog("[YUDI-CDC] init failed; continuing boot\n");
         return;
     }
+    __atomic_store_n(&yudi_cdc_ready, 1u, __ATOMIC_RELEASE);
     if (yudi_panel_esd_start) yudi_panel_esd_start();
     unsigned idleSpins = 0;
     while (!gFailed) {

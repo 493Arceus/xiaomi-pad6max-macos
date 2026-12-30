@@ -511,28 +511,56 @@ def patch_outside_window_cache_sync(unixnu: Path) -> None:
 
 
 def patch_apple_keystore_pr10(unixnu: Path) -> None:
-    """Apply upstream UniXNU/AppleKeyStoreState PR #10 (macOS 27.3 keybag passcode + cku/dku classes).
+    """Apply upstream UniXNU/AppleKeyStoreState PR #10 and off-stack slot I/O patches.
 
-    Fixes `mapProtectionClass()` missing class 10 (cku) and 11 (dku) and mis-mapped 7..9,
-    selector 9 scalar passcode copyin, selector 42 ACM handle guard, and uptime backoff deadline
-    so macOS 27.3 Apple Account & App Store sign-in succeed with `aks-keybag=1`.
+    - 01-pr10-macos27-keybag-passcode-classes.patch: fixes `mapProtectionClass()` missing class 10 (cku)
+      and 11 (dku) and mis-mapped 7..9, selector 9 scalar passcode copyin, selector 42 ACM handle guard,
+      and uptime backoff deadline so macOS 27.3 Apple Account & App Store sign-in succeed with `aks-keybag=1`.
+    - 02-keybag-offstack-slot-io.patch: moves 4 KiB slot encode/zero buffers in `persistLocked()`,
+      `reset()`, `writeSlot(sz == 0u)`, and 3.5 KiB `refKeyCall()` output buffer off the 16 KiB kernel stack
+      to prevent arm64 kernel stack overflow during first-boot keybag creation and passcode commits.
     """
     aks_dir = unixnu / "drivers" / "AppleKeyStoreState"
     kb_h = aks_dir / "NativeKeyStoreKeybag.h"
+    kbf_h = aks_dir / "NativeKeyStoreKeybagFile.h"
+    ev_cpp = aks_dir / "NativeKeyStoreEvents.cpp"
     if not kb_h.is_file():
         return
-    if "AfterFirstUnlock (3, 7, 10)" in kb_h.read_text(encoding="utf-8"):
-        return
-    patch_file = Path(__file__).resolve().parents[1] / "patches" / "applekeystore" / "01-pr10-macos27-keybag-passcode-classes.patch"
-    assert patch_file.is_file(), f"Missing AKS PR #10 patch: {patch_file}"
-    subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_file)], check=True)
-    # Invalidate cached AppleKeyStoreState archive under out/ so incremental builds recompile it.
-    out_dir = unixnu / "out"
-    if out_dir.is_dir():
-        for arc in out_dir.rglob("libAppleKeyStoreState.a"):
-            shutil.rmtree(arc.parent, ignore_errors=True)
-            print(f"Cleared cached AKS archive dir {arc.parent}")
-    print(f"Patched {aks_dir} with AppleKeyStoreState PR #10 (keyclass 6..12 + sel 9/42)")
+    patch_dir = Path(__file__).resolve().parents[1] / "patches" / "applekeystore"
+    applied_any = False
+
+    if "AfterFirstUnlock (3, 7, 10)" not in kb_h.read_text(encoding="utf-8"):
+        patch_01 = patch_dir / "01-pr10-macos27-keybag-passcode-classes.patch"
+        assert patch_01.is_file(), f"Missing AKS PR #10 patch: {patch_01}"
+        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_01)], check=True)
+        applied_any = True
+        print(f"Patched {aks_dir} with AppleKeyStoreState PR #10 (keyclass 6..12 + sel 9/42)")
+
+    kb_txt = kb_h.read_text(encoding="utf-8")
+    kbf_txt = kbf_h.read_text(encoding="utf-8") if kbf_h.is_file() else ""
+    ev_txt = ev_cpp.read_text(encoding="utf-8") if ev_cpp.is_file() else ""
+    if ("cb.allocScratch(cb.ctx, kSlotSize)" not in kb_txt or
+            "IOMallocData(unixnu::aks_keybag::kSlotSize)" not in kbf_txt or
+            (ev_cpp.is_file() and "native_aks_keybag_alloc_scratch(kOutCap)" not in ev_txt)):
+        patch_02 = patch_dir / "02-keybag-offstack-slot-io.patch"
+        assert patch_02.is_file(), f"Missing AKS off-stack slot I/O patch: {patch_02}"
+        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_02)], check=True)
+        applied_any = True
+        print(f"Patched {aks_dir} with off-stack keybag slot I/O (02-keybag-offstack-slot-io.patch)")
+
+    if applied_any:
+        # Invalidate cached AppleKeyStoreState archive and KeyStoreProbe/NativeKeyStoreEvents objects under out/.
+        out_dir = unixnu / "out"
+        if out_dir.is_dir():
+            for arc in list(out_dir.rglob("libAppleKeyStoreState.a")):
+                if arc.parent.exists():
+                    shutil.rmtree(arc.parent, ignore_errors=True)
+                    print(f"Cleared cached AKS archive dir {arc.parent}")
+            for pattern in ("KeyStoreProbe.o", "NativeKeyStoreEvents*.o"):
+                for obj in list(out_dir.rglob(pattern)):
+                    if obj.exists() and obj.is_file():
+                        obj.unlink()
+                        print(f"Cleared cached AKS object {obj}")
 
 
 def patch_vmm_hide_1024_and_plus_space(unixnu: Path) -> None:

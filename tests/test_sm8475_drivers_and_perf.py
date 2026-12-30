@@ -1146,6 +1146,619 @@ class TestSm8475DriversAndPerf(unittest.TestCase):
         bw = (REPO / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
         self.assertIn("uefi-watchdog=0", bw)
 
+    def test_aks_offstack_slot_io_patch_and_compiled_cpp17(self) -> None:
+        patch_02 = (REPO / "patches/applekeystore/02-keybag-offstack-slot-io.patch").read_text(encoding="utf-8")
+        for req in (
+            "-        uint8_t raw[kSlotSize];",
+            "+        uint8_t *raw = static_cast<uint8_t *>(cb.allocScratch(cb.ctx, kSlotSize));",
+            "+        cb.freeScratch(cb.ctx, raw, kSlotSize);",
+            "-            uint8_t zeros[kSlotSize];",
+            "+            zeros = static_cast<uint8_t *>(cb.allocScratch(cb.ctx, kSlotSize));",
+            "+#include <IOKit/IOLib.h>",
+            "-        uint8_t zeros[unixnu::aks_keybag::kSlotSize];",
+            "+        uint8_t *zeros = static_cast<uint8_t *>(IOMallocData(unixnu::aks_keybag::kSlotSize));",
+            "+            err = ENOMEM;",
+            "+            IOFreeData(zeros, unixnu::aks_keybag::kSlotSize);",
+            "-    uint8_t outRaw[3584];",
+            "+    uint8_t *heapRaw = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(kOutCap));",
+        ):
+            self.assertIn(req, patch_02)
+
+        wf = (REPO / ".github/workflows/build-yudi-selfhosted.yml").read_text(encoding="utf-8")
+        self.assertIn("stage149_sp_nc_v110_rc8_bt_aks_stack", wf)
+
+        # Compile and run C++17 -Wframe-larger-than=2048 off-stack AKS KeybagEngine + -DKERNEL=1 mock-VFS writeSlot test
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src = tdp / "test_aks_offstack.cpp"
+            exe = tdp / "test_aks_offstack"
+            src.write_text(
+                r'''
+                #include <cassert>
+                #include <cerrno>
+                #include <cstdint>
+                #include <cstdio>
+                #include <cstdlib>
+                #include <cstring>
+
+                namespace unixnu::aks_keybag {
+                constexpr size_t kSlotSize = 4096u;
+                constexpr size_t kDualSlotBytes = kSlotSize * 2u;
+                constexpr size_t kKeyBytes = 32u;
+                constexpr int32_t kStatusSuccess = 0;
+                constexpr int32_t kStatusError = static_cast<int32_t>(0xe00002bc);
+                constexpr int32_t kStatusNoMemory = static_cast<int32_t>(0xe00002bd);
+
+                inline void wipeMemory(void *p, size_t n) {
+                    volatile uint8_t *b = static_cast<volatile uint8_t *>(p);
+                    for (size_t i = 0; i < n; ++i) b[i] = 0u;
+                }
+
+                struct KeybagCallbacks {
+                    void *ctx = nullptr;
+                    void *(*allocScratch)(void *, size_t) = nullptr;
+                    void (*freeScratch)(void *, void *, size_t) = nullptr;
+                    bool (*writeSlot)(void *, uint32_t, const uint8_t[kSlotSize]) = nullptr;
+                };
+
+                struct SlotImage {
+                    uint32_t generation = 0;
+                    uint8_t flags = 0;
+                    uint8_t tag[32] = {};
+                    uint8_t passHash[32] = {};
+                    void clear() { generation = 0; flags = 0; wipeMemory(tag, sizeof(tag)); wipeMemory(passHash, sizeof(passHash)); }
+                    void encode(uint8_t out[kSlotSize]) const {
+                        memset(out, 0, kSlotSize);
+                        memcpy(out, &generation, 4);
+                        out[4] = flags;
+                        memcpy(out + 8, tag, sizeof(tag));
+                        memcpy(out + 40, passHash, sizeof(passHash));
+                        uint32_t acc = 0x811c9dc5u;
+                        for (size_t i = 0; i < kSlotSize - 32u; ++i) acc = (acc ^ out[i]) * 16777619u;
+                        for (size_t i = 0; i < 32u; ++i) out[kSlotSize - 32u + i] = static_cast<uint8_t>((acc >> ((i & 3u) * 8u)) ^ i);
+                    }
+                    static bool verifyDigest(const uint8_t in[kSlotSize]) {
+                        uint32_t acc = 0x811c9dc5u;
+                        for (size_t i = 0; i < kSlotSize - 32u; ++i) acc = (acc ^ in[i]) * 16777619u;
+                        for (size_t i = 0; i < 32u; ++i) {
+                            if (in[kSlotSize - 32u + i] != static_cast<uint8_t>((acc >> ((i & 3u) * 8u)) ^ i)) return false;
+                        }
+                        return true;
+                    }
+                };
+
+                class KeybagEngine {
+                    SlotImage slot_{};
+                    uint8_t masterKey_[kKeyBytes] = {};
+                    bool initialized_ = false;
+                    bool hasPasscode_ = false;
+                    bool hasOwnership_ = false;
+                    uint32_t activeSlot_ = 0;
+                    uint32_t generation_ = 0;
+
+                    void clearSecretsLocked() { wipeMemory(masterKey_, sizeof(masterKey_)); }
+
+                    bool persistLocked(const KeybagCallbacks &cb, const SlotImage &next, uint32_t &targetSlot) const {
+                        if (!cb.writeSlot || !cb.allocScratch || !cb.freeScratch) return false;
+                        targetSlot = (generation_ == 0u) ? 0u : (1u - activeSlot_);
+                        uint8_t *raw = static_cast<uint8_t *>(cb.allocScratch(cb.ctx, kSlotSize));
+                        if (!raw) return false;
+                        next.encode(raw);
+                        const bool ok = cb.writeSlot(cb.ctx, targetSlot, raw);
+                        wipeMemory(raw, kSlotSize);
+                        cb.freeScratch(cb.ctx, raw, kSlotSize);
+                        return ok;
+                    }
+
+                public:
+                    int32_t initPasswordless(const KeybagCallbacks &cb) {
+                        SlotImage next = slot_;
+                        next.generation = 1u;
+                        next.flags = 1u;
+                        uint32_t target = 0u;
+                        if (!persistLocked(cb, next, target)) return kStatusError;
+                        slot_ = next;
+                        activeSlot_ = target;
+                        generation_ = next.generation;
+                        initialized_ = true;
+                        hasPasscode_ = false;
+                        return kStatusSuccess;
+                    }
+                    int32_t enrollOwnershipTag(const uint8_t tag[32], const KeybagCallbacks &cb) {
+                        SlotImage next = slot_;
+                        next.generation = generation_ + 1u;
+                        next.flags |= 2u;
+                        memcpy(next.tag, tag, 32);
+                        uint32_t target = 0u;
+                        if (!persistLocked(cb, next, target)) return kStatusError;
+                        slot_ = next;
+                        activeSlot_ = target;
+                        generation_ = next.generation;
+                        hasOwnership_ = true;
+                        return kStatusSuccess;
+                    }
+                    int32_t commitPasscodeChange(const uint8_t passHash[32], const KeybagCallbacks &cb) {
+                        SlotImage next = slot_;
+                        next.generation = generation_ + 1u;
+                        next.flags |= 4u;
+                        memcpy(next.passHash, passHash, 32);
+                        uint32_t target = 0u;
+                        if (!persistLocked(cb, next, target)) return kStatusError;
+                        slot_ = next;
+                        activeSlot_ = target;
+                        generation_ = next.generation;
+                        hasPasscode_ = true;
+                        return kStatusSuccess;
+                    }
+                    int32_t reset(const KeybagCallbacks &cb) {
+                        uint8_t *zeros = nullptr;
+                        if (cb.writeSlot) {
+                            if (!cb.allocScratch || !cb.freeScratch) return kStatusNoMemory;
+                            zeros = static_cast<uint8_t *>(cb.allocScratch(cb.ctx, kSlotSize));
+                            if (!zeros) return kStatusNoMemory;
+                        }
+                        clearSecretsLocked();
+                        slot_.clear();
+                        if (cb.writeSlot) {
+                            memset(zeros, 0, kSlotSize);
+                            const bool ok = cb.writeSlot(cb.ctx, 0u, zeros) && cb.writeSlot(cb.ctx, 1u, zeros);
+                            cb.freeScratch(cb.ctx, zeros, kSlotSize);
+                            if (!ok) return kStatusError;
+                        }
+                        initialized_ = true;
+                        hasPasscode_ = false;
+                        hasOwnership_ = false;
+                        activeSlot_ = 0u;
+                        generation_ = 0u;
+                        return kStatusSuccess;
+                    }
+                    bool isInitialized() const { return initialized_; }
+                    bool hasOwnership() const { return hasOwnership_; }
+                    bool hasPasscode() const { return hasPasscode_; }
+                    uint32_t generation() const { return generation_; }
+                };
+                } // namespace unixnu::aks_keybag
+
+                // Mock KERNEL VFS & IOMallocData/IOFreeData for writeSlot(sz == 0u)
+                #if defined(KERNEL)
+                static uint8_t gDisk[unixnu::aks_keybag::kDualSlotBytes];
+                static uint64_t gDiskSize = 0;
+                static bool gFileExists = false;
+                static bool gFailIoMalloc = false;
+                static int gIoMallocCnt = 0, gIoFreeCnt = 0;
+                static int gVnodeOpenCnt = 0, gVnodeCloseCnt = 0, gFullFsyncCnt = 0;
+
+                static void *IOMallocData(size_t sz) {
+                    if (gFailIoMalloc) return nullptr;
+                    ++gIoMallocCnt;
+                    return malloc(sz);
+                }
+                static void IOFreeData(void *p, size_t) {
+                    if (p) { ++gIoFreeCnt; free(p); }
+                }
+                static int mockVnodeOpen(bool creat, int *vp) {
+                    if (creat) {
+                        if (gFileExists) return EEXIST;
+                        gFileExists = true;
+                        gDiskSize = 0;
+                        *vp = 1;
+                        ++gVnodeOpenCnt;
+                        return 0;
+                    }
+                    if (!gFileExists) return ENOENT;
+                    *vp = 1;
+                    ++gVnodeOpenCnt;
+                    return 0;
+                }
+                static int mockVnodeClose(int) { ++gVnodeCloseCnt; return 0; }
+                static int mockVnWrite(const void *src, size_t len, size_t off) {
+                    assert(off + len <= sizeof(gDisk));
+                    memcpy(gDisk + off, src, len);
+                    if (off + len > gDiskSize) gDiskSize = off + len;
+                    return 0;
+                }
+                static int mockFullFsync(int) { ++gFullFsyncCnt; return 0; }
+
+                static int writeSlotKernel(uint32_t slotIndex, const uint8_t slotData[unixnu::aks_keybag::kSlotSize]) {
+                    if (slotIndex > 1u || !slotData) return EINVAL;
+                    int vp = 0;
+                    bool created = false;
+                    int err = mockVnodeOpen(false, &vp);
+                    if (err == ENOENT) {
+                        err = mockVnodeOpen(true, &vp);
+                        created = (err == 0);
+                    }
+                    if (err) return err;
+                    const uint64_t sz = gDiskSize;
+                    if (!err && sz == 0u) {
+                        uint8_t *zeros = static_cast<uint8_t *>(IOMallocData(unixnu::aks_keybag::kSlotSize));
+                        if (!zeros) {
+                            err = ENOMEM;
+                        } else {
+                            memset(zeros, 0, unixnu::aks_keybag::kSlotSize);
+                            for (uint32_t s = 0; s < 2u && !err; ++s) {
+                                err = mockVnWrite(zeros, unixnu::aks_keybag::kSlotSize,
+                                                  static_cast<size_t>(s) * unixnu::aks_keybag::kSlotSize);
+                            }
+                            IOFreeData(zeros, unixnu::aks_keybag::kSlotSize);
+                        }
+                    }
+                    if (!err) {
+                        err = mockVnWrite(slotData, unixnu::aks_keybag::kSlotSize,
+                                          static_cast<size_t>(slotIndex) * unixnu::aks_keybag::kSlotSize);
+                    }
+                    if (!err) err = mockFullFsync(vp);
+                    int closeErr = mockVnodeClose(vp);
+                    if (!err) err = closeErr;
+                    if (!err && created) (void)mockFullFsync(2);
+                    return err;
+                }
+                #endif
+
+                static bool gFailScratch = false;
+                static int gScratchAlloc = 0, gScratchFree = 0;
+                static bool gLastZeroed = false;
+                static void *allocScratch(void *, size_t n) {
+                    if (gFailScratch) return nullptr;
+                    ++gScratchAlloc;
+                    return malloc(n);
+                }
+                static void freeScratch(void *, void *p, size_t n) {
+                    if (p) {
+                        const uint8_t *b = static_cast<const uint8_t *>(p);
+                        bool z = true;
+                        for (size_t i = 0; i < n; ++i) if (b[i] != 0) { z = false; break; }
+                        gLastZeroed = z;
+                        ++gScratchFree;
+                        free(p);
+                    }
+                }
+                static bool writeSlotCb(void *, uint32_t slot, const uint8_t data[4096]) {
+                    return writeSlotKernel(slot, data) == 0;
+                }
+
+                int main() {
+                    using namespace unixnu::aks_keybag;
+                    static_assert(sizeof(KeybagEngine) < 1024, "KeybagEngine must remain < 1024 bytes");
+
+                    KeybagCallbacks cb{nullptr, allocScratch, freeScratch, writeSlotCb};
+                    KeybagEngine eng;
+
+                    // 1. Negative OOM in IOMallocData on writeSlot(sz == 0u): ENOMEM, vnode_close == vnode_open, 0 F_FULLFSYNC
+                    gFailIoMalloc = true;
+                    assert(eng.initPasswordless(cb) == kStatusError);
+                    assert(!eng.isInitialized());
+                    assert(gVnodeOpenCnt == gVnodeCloseCnt && gVnodeOpenCnt == 1);
+                    assert(gFullFsyncCnt == 0);
+                    assert(gScratchAlloc == gScratchFree && gLastZeroed);
+                    gFailIoMalloc = false;
+                    gFileExists = false;
+                    gDiskSize = 0;
+
+                    // 2. Positive initPasswordless (O_CREAT -> 8192 B, valid digest, F_FULLFSYNC, IOMallocData == IOFreeData)
+                    assert(eng.initPasswordless(cb) == kStatusSuccess);
+                    assert(eng.isInitialized() && eng.generation() == 1u);
+                    assert(gDiskSize == 8192u);
+                    assert(SlotImage::verifyDigest(gDisk));
+                    assert(gFullFsyncCnt >= 1);
+                    assert(gIoMallocCnt == gIoFreeCnt && gIoMallocCnt == 1);
+                    assert(gScratchAlloc == gScratchFree && gLastZeroed);
+
+                    // 3. Positive enrollOwnershipTag + commitPasscodeChange
+                    uint8_t tag[32], pass[32];
+                    memset(tag, 0x33, sizeof(tag));
+                    memset(pass, 0x77, sizeof(pass));
+                    assert(eng.enrollOwnershipTag(tag, cb) == kStatusSuccess);
+                    assert(eng.hasOwnership() && eng.generation() == 2u);
+                    assert(SlotImage::verifyDigest(gDisk + 4096));
+                    assert(eng.commitPasscodeChange(pass, cb) == kStatusSuccess);
+                    assert(eng.hasPasscode() && eng.generation() == 3u);
+                    assert(SlotImage::verifyDigest(gDisk));
+
+                    // 4. Negative OOM on allocScratch in persistLocked preserves atomic state
+                    gFailScratch = true;
+                    assert(eng.commitPasscodeChange(tag, cb) == kStatusError);
+                    assert(eng.generation() == 3u && eng.hasPasscode());
+
+                    // 5. Negative OOM on allocScratch in reset() preserves atomic state
+                    assert(eng.reset(cb) == kStatusNoMemory);
+                    assert(eng.isInitialized() && eng.hasPasscode() && eng.hasOwnership() && eng.generation() == 3u);
+                    gFailScratch = false;
+
+                    // 6. Positive reset() wipes both slots and balances allocations
+                    assert(eng.reset(cb) == kStatusSuccess);
+                    assert(eng.isInitialized() && !eng.hasPasscode() && !eng.hasOwnership() && eng.generation() == 0u);
+                    for (size_t i = 0; i < sizeof(gDisk); ++i) assert(gDisk[i] == 0u);
+                    assert(gScratchAlloc == gScratchFree);
+                    assert(gVnodeOpenCnt == gVnodeCloseCnt);
+                    return 0;
+                }
+                ''',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wframe-larger-than=2048",
+                 "-DKERNEL=1", str(src), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_bt_high_cntpct_boot_gate_and_gcc_0x62010_lock_c(self) -> None:
+        # 1. Static source invariants across YudiUsbCdc, YudiAudioProbe, YudiHwProbe, bluetooth.py
+        cdc = (REPO / "package/YudiUsbCdc.cpp").read_text(encoding="utf-8")
+        self.assertIn("volatile uint32_t yudi_cdc_ready = 0;", cdc)
+        self.assertIn("__atomic_store_n(&yudi_cdc_ready, 1u, __ATOMIC_RELEASE);", cdc)
+        self.assertIn("__atomic_store_n(&yudi_cdc_ready, 2u, __ATOMIC_RELEASE);", cdc)
+
+        aud = (REPO / "package/YudiAudioProbe.cpp").read_text(encoding="utf-8")
+        self.assertIn("sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set)", aud)
+        self.assertIn("reinterpret_cast<volatile uint32_t *>(gAudio.gcc.va + kQup2Vote)", aud)
+        self.assertNotIn("kQup2Vote / 4", aud)
+
+        hwp = (REPO / "package/YudiHwProbe.cpp").read_text(encoding="utf-8")
+        self.assertIn("sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set)", hwp)
+        self.assertIn("reinterpret_cast<volatile uint32_t *>(gcc.va + 0x62010u)", hwp)
+        self.assertIn("reinterpret_cast<volatile uint32_t *>(gcc.va + 0x62018u)", hwp)
+
+        bt_py = (REPO / "scripts/yudi_patches/bluetooth.py").read_text(encoding="utf-8")
+        self.assertIn("gBtBootAnchorNs", bt_py)
+        self.assertIn("yudi_cdc_ready", bt_py)
+        self.assertIn("native_audio_stats", bt_py)
+        self.assertIn("[YUDI-BT] boot-gate ready dt_ms=%llu cdc=%u wifi=%d audio=%d", bt_py)
+        self.assertNotIn("nowNs(nullptr) < 40000000000ULL", bt_py)
+
+        # 2. Compiled C++17 BT boot-gate test at high CNTPCT offsets + pre-armed bt.pending = 1
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_bt = tdp / "test_bt_gate.cpp"
+            exe_bt = tdp / "test_bt_gate"
+            src_bt.write_text(
+                r'''
+                #include <cassert>
+                #include <cstdint>
+
+                struct SimEnv {
+                    uint64_t nowNs = 0;
+                    uint32_t cdcReady = 0;
+                    int32_t wifiStage = 0;
+                    int32_t audioStage = 0;
+                    uint32_t btPending = 1; // pre-armed to ensure IOSleep(50) never short-circuits!
+                    uint64_t bootAnchorNs = 0;
+                    uint64_t cdcReadyAtNs = UINT64_MAX;
+                    uint32_t cdcFinalVal = 1;
+                    uint64_t wifiReadyAtNs = UINT64_MAX;
+                    int32_t wifiFinalVal = 70;
+                    uint64_t audioReadyAtNs = UINT64_MAX;
+                    int32_t audioFinalVal = 50;
+                    unsigned sleepCalls = 0;
+
+                    uint64_t getNow() const { return nowNs; }
+                    void sleepMs(unsigned ms) {
+                        ++sleepCalls;
+                        nowNs += static_cast<uint64_t>(ms) * 1000000ULL;
+                        if (nowNs >= cdcReadyAtNs) cdcReady = cdcFinalVal;
+                        if (nowNs >= wifiReadyAtNs) wifiStage = wifiFinalVal;
+                        if (nowNs >= audioReadyAtNs) audioStage = audioFinalVal;
+                    }
+                };
+
+                static void runBootGate(SimEnv &env, unsigned yudiCdc, unsigned usbDelay,
+                                        unsigned wifi, unsigned audioMode, unsigned btDelayMs) {
+                    if (usbDelay > 60000u) usbDelay = 60000u;
+                    if (yudiCdc) {
+                        const uint64_t tGate = env.getNow();
+                        const uint64_t cdcLimitNs = static_cast<uint64_t>(usbDelay + 12000u) * 1000000ULL;
+                        while (__atomic_load_n(&env.cdcReady, __ATOMIC_ACQUIRE) == 0u &&
+                               (env.getNow() - tGate) < cdcLimitNs) {
+                            env.sleepMs(50);
+                        }
+                    }
+                    if (wifi >= 1) {
+                        const uint64_t tWifi = env.getNow();
+                        while ((env.getNow() - tWifi) < 25000000000ULL) {
+                            const int32_t stage = __atomic_load_n(&env.wifiStage, __ATOMIC_ACQUIRE);
+                            if (stage < 0 || stage >= 70 || stage == 41) break;
+                            env.sleepMs(50);
+                        }
+                    }
+                    if (audioMode) {
+                        const uint64_t tAud = env.getNow();
+                        while ((env.getNow() - tAud) < 15000000000ULL) {
+                            const int32_t astage = __atomic_load_n(&env.audioStage, __ATOMIC_ACQUIRE);
+                            if (astage < 0 || astage >= 50) break;
+                            env.sleepMs(50);
+                        }
+                    }
+                    if (btDelayMs > 60000u) btDelayMs = 60000u;
+                    const uint64_t anchor = __atomic_load_n(&env.bootAnchorNs, __ATOMIC_ACQUIRE);
+                    if (anchor != 0 && btDelayMs != 0) {
+                        const uint64_t floorNs = static_cast<uint64_t>(btDelayMs) * 1000000ULL;
+                        while ((env.getNow() - anchor) < floorNs) {
+                            env.sleepMs(50);
+                        }
+                    }
+                }
+
+                int main() {
+                    const uint64_t anchors[4] = {
+                        59900000000ULL,     // 59.9s (real device failure log)
+                        76000000000ULL,     // 76.0s
+                        86400000000000ULL,  // 86400s (24h warm reboot CNTPCT)
+                        24800000000ULL,     // 24.8s
+                    };
+                    for (uint64_t ts0 : anchors) {
+                        SimEnv env;
+                        env.nowNs = ts0;
+                        env.bootAnchorNs = ts0;
+                        env.cdcReadyAtNs = ts0 + 3500000000ULL;
+                        env.wifiReadyAtNs = ts0 + 6000000000ULL;
+                        env.audioReadyAtNs = ts0 + 8000000000ULL;
+                        runBootGate(env, 1, 3000, 1, 5, 15000);
+                        assert(env.btPending == 1); // never consumed/short-circuited by waitUntil
+                        assert(env.cdcReady == 1);
+                        assert(env.wifiStage == 70);
+                        assert(env.audioStage == 50);
+                        assert(env.nowNs - ts0 >= 15000000000ULL);
+                    }
+
+                    // Wi-Fi stage 41 (no credentials) exits Wi-Fi gate promptly
+                    {
+                        SimEnv env;
+                        env.nowNs = 60000000000ULL;
+                        env.bootAnchorNs = env.nowNs;
+                        env.cdcReady = 1;
+                        env.wifiReadyAtNs = env.nowNs + 1000000000ULL;
+                        env.wifiFinalVal = 41;
+                        env.audioStage = 50;
+                        runBootGate(env, 1, 3000, 1, 5, 2000);
+                        assert(env.wifiStage == 41);
+                        assert(env.nowNs - env.bootAnchorNs == 2000000000ULL);
+                    }
+
+                    // Negative / failure exits: cdc=2, wifi=-5, audio=-30
+                    {
+                        SimEnv env;
+                        env.nowNs = 76000000000ULL;
+                        env.bootAnchorNs = env.nowNs;
+                        env.cdcReadyAtNs = env.nowNs + 500000000ULL; env.cdcFinalVal = 2;
+                        env.wifiReadyAtNs = env.nowNs + 1000000000ULL; env.wifiFinalVal = -5;
+                        env.audioReadyAtNs = env.nowNs + 1500000000ULL; env.audioFinalVal = -30;
+                        runBootGate(env, 1, 3000, 1, 5, 3000);
+                        assert(env.cdcReady == 2 && env.wifiStage == -5 && env.audioStage == -30);
+                        assert(env.nowNs - env.bootAnchorNs == 3000000000ULL);
+                    }
+
+                    // Stuck-0 bounded timeout exits cleanly without hanging
+                    {
+                        SimEnv env;
+                        env.nowNs = 100000000000ULL;
+                        env.bootAnchorNs = env.nowNs;
+                        runBootGate(env, 1, 3000, 1, 5, 15000);
+                        // Bounded: 15s CDC + 25s Wi-Fi + 15s Audio = 55s total
+                        assert(env.nowNs - env.bootAnchorNs == 55000000000ULL);
+                    }
+
+                    // Post-boot manual launch (gBtBootAnchorNs == 0): 0 ms floor delay
+                    {
+                        SimEnv env;
+                        env.nowNs = 90000000000ULL;
+                        env.bootAnchorNs = 0;
+                        env.cdcReady = 1;
+                        env.wifiStage = 70;
+                        env.audioStage = 50;
+                        runBootGate(env, 1, 3000, 1, 5, 15000);
+                        assert(env.sleepCalls == 0);
+                        assert(env.nowNs == 90000000000ULL);
+                    }
+                    return 0;
+                }
+                ''',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", str(src_bt), "-o", str(exe_bt)],
+                check=True,
+            )
+            subprocess.run([str(exe_bt)], check=True)
+
+            # 3. Compile REAL SM8475_GCC_C with pthread-backed IOLock + byte-addressed 0x62010 + 10,000-iter stress
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("bt_mod", REPO / "scripts/yudi_patches/bluetooth.py")
+            bt_mod = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(bt_mod)
+
+            (tdp / "IOKit").mkdir()
+            (tdp / "IOKit/IOLocks.h").write_text(
+                "#pragma once\n"
+                "#include <pthread.h>\n"
+                "#include <stdlib.h>\n"
+                "typedef pthread_mutex_t IOLock;\n"
+                "static inline IOLock *IOLockAlloc(void) {\n"
+                "    IOLock *l = (IOLock *)malloc(sizeof(IOLock));\n"
+                "    if (l) pthread_mutex_init(l, NULL);\n"
+                "    return l;\n"
+                "}\n"
+                "static inline void IOLockFree(IOLock *l) { if (l) { pthread_mutex_destroy(l); free(l); } }\n"
+                "static inline void IOLockLock(IOLock *l) { pthread_mutex_lock(l); }\n"
+                "static inline void IOLockUnlock(IOLock *l) { pthread_mutex_unlock(l); }\n",
+                encoding="utf-8",
+            )
+            (tdp / "Sm8550GeniUart.h").write_text(bt_mod.SM8550_GENI_UART_H, encoding="utf-8")
+            gcc_src = bt_mod.SM8475_GCC_C.replace('__asm__ volatile("dsb sy" ::: "memory");', '__atomic_thread_fence(__ATOMIC_SEQ_CST);')
+            (tdp / "Sm8475Gcc.c").write_text(gcc_src, encoding="utf-8")
+
+            src_gcc = tdp / "test_gcc_lock.cpp"
+            exe_gcc = tdp / "test_gcc_lock"
+            src_gcc.write_text(
+                r'''
+                #include <cassert>
+                #include <cstdint>
+                #include <cstring>
+                #include <pthread.h>
+                #include "Sm8550GeniUart.h"
+
+                alignas(4096) static uint8_t gGccBuf[0x80000];
+                static volatile uint32_t *gVoteReg = nullptr;
+
+                static void *btThread(void *) {
+                    for (unsigned i = 0; i < 12000u; ++i) {
+                        assert(sm8550_geni_uart14_vote(gVoteReg, true));
+                        assert(sm8550_geni_uart14_vote(gVoteReg, false));
+                    }
+                    return nullptr;
+                }
+
+                static void *audioThread(void *) {
+                    for (unsigned i = 0; i < 12000u; ++i) {
+                        assert(sm8550_gcc_update32(gVoteReg, 0u, 0x5fu));
+                        const uint32_t v = __atomic_load_n(gVoteReg, __ATOMIC_ACQUIRE);
+                        assert((v & 0x5fu) == 0x5fu);
+                    }
+                    return nullptr;
+                }
+
+                int main() {
+                    memset(gGccBuf, 0, sizeof(gGccBuf));
+                    // Exact byte-addressed pointer arithmetic matching YudiAudioProbe.cpp (uintptr_t)
+                    const uintptr_t gccVa = reinterpret_cast<uintptr_t>(gGccBuf);
+                    gVoteReg = reinterpret_cast<volatile uint32_t *>(gccVa + 0x62010u);
+
+                    assert(sm8550_gcc_update32(gVoteReg, 0u, 0x5fu));
+                    // Verify exact byte offset 0x62010 written and all surrounding words untouched
+                    uint32_t check = 0;
+                    memcpy(&check, gGccBuf + 0x62010u, 4);
+                    assert(check == 0x5fu);
+                    for (size_t off = 0; off < sizeof(gGccBuf); off += 4) {
+                        if (off == 0x62010u) continue;
+                        uint32_t w = 0;
+                        memcpy(&w, gGccBuf + off, 4);
+                        assert(w == 0u);
+                    }
+
+                    pthread_t tBt, tAud;
+                    assert(pthread_create(&tBt, nullptr, btThread, nullptr) == 0);
+                    assert(pthread_create(&tAud, nullptr, audioThread, nullptr) == 0);
+                    pthread_join(tBt, nullptr);
+                    pthread_join(tAud, nullptr);
+                    assert((*gVoteReg & 0x5fu) == 0x5fu);
+                    return 0;
+                }
+                ''',
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(tdp),
+                 "-c", str(tdp / "Sm8475Gcc.c"), "-o", str(tdp / "Sm8475Gcc.o")],
+                check=True,
+            )
+            subprocess.run(
+                ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread",
+                 "-I", str(tdp), str(src_gcc), str(tdp / "Sm8475Gcc.o"), "-o", str(exe_gcc)],
+                check=True,
+            )
+            subprocess.run([str(exe_gcc)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

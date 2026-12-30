@@ -138,6 +138,139 @@ class TestPatchUnixnuSm8475(unittest.TestCase):
             # Idempotent second pass
             STAGE.patch_gpu_sources(dev)
 
+    def test_aks_two_stage_patch_idempotency_and_partial_tree_upgrade(self) -> None:
+        import subprocess
+        patch_01 = ROOT / "patches/applekeystore/01-pr10-macos27-keybag-passcode-classes.patch"
+        patch_02 = ROOT / "patches/applekeystore/02-keybag-offstack-slot-io.patch"
+        self.assertTrue(patch_01.is_file())
+        self.assertTrue(patch_02.is_file())
+        # Verify 01-pr10 patch is well-formed
+        stat01 = subprocess.run(["git", "apply", "--stat", str(patch_01)], check=True, capture_output=True, text=True)
+        self.assertIn("NativeKeyStoreKeybag.h", stat01.stdout)
+
+        # Build a half-patched AppleKeyStoreState git repo (01-pr10 already applied) matching 02's exact context
+        kb_h_post01 = (
+            "// AfterFirstUnlock (3, 7, 10)\n"
+            "class KeybagEngine {\n"
+            "    void dummy() {\n"
+            "    }\n\n"
+            "    bool persistLocked(const KeybagCallbacks &cb, const SlotImage &next, uint32_t &targetSlot) const {\n"
+            "        if (!cb.writeSlot) return false;\n"
+            "        targetSlot = (generation_ == 0u) ? 0u : (1u - activeSlot_);\n"
+            "        uint8_t raw[kSlotSize];\n"
+            "        next.encode(raw);\n"
+            "        const bool ok = cb.writeSlot(cb.ctx, targetSlot, raw);\n"
+            "        aks_crypto::wipeMemory(raw, sizeof raw);\n"
+            "        return ok;\n"
+            "    }\n\n"
+            "public:\n\n"
+            "    // Wipes both slots and returns to clean passwordless state (passcode_reset=1 recovery).\n"
+            "    int32_t reset(const KeybagCallbacks &cb) {\n"
+            "        clearSecretsLocked();\n"
+            "        slot_.clear();\n"
+            "        if (cb.writeSlot) {\n"
+            "            uint8_t zeros[kSlotSize];\n"
+            "            memset(zeros, 0, sizeof zeros);\n"
+            "            if (!cb.writeSlot(cb.ctx, 0u, zeros) || !cb.writeSlot(cb.ctx, 1u, zeros)) {\n"
+            "                return kStatusError;\n"
+            "            }\n"
+            "        }\n"
+            "        initialized_ = true;\n"
+            "        corrupted_ = false;\n"
+            "        return 0;\n"
+            "    }\n"
+            "};\n"
+        )
+        kbf_h_post01 = (
+            '#include "NativeKeyStoreKeybag.h"\n\n'
+            "#if defined(KERNEL) && !defined(NATIVE_AKS_HOST_TEST)\n"
+            "#include <sys/errno.h>\n"
+            "#include <sys/fcntl.h>\n"
+            "#include <sys/mount.h>\n"
+            "inline int writeSlot() {\n"
+            "    uint64_t sz = 0;\n"
+            "    err = checkVnode(vp, ctx, expectedDev, true, sz);\n"
+            "    if (!err && sz == 0u) {\n"
+            "        uint8_t zeros[unixnu::aks_keybag::kSlotSize];\n"
+            "        memset(zeros, 0, sizeof zeros);\n"
+            "        int resid = 0;\n"
+            "        for (uint32_t s = 0; s < 2u && !err; ++s) {\n"
+            "            err = vn_rdwr(UIO_WRITE, vp, reinterpret_cast<char *>(zeros),\n"
+            "                          static_cast<int>(sizeof zeros),\n"
+            "                          static_cast<off_t>(s) * static_cast<off_t>(sizeof zeros),\n"
+            "                          UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));\n"
+            "            if (!err && resid != 0) err = EIO;\n"
+            "        }\n"
+            "    }\n"
+            "    if (!err) {\n"
+            "    }\n"
+            "    return err;\n"
+            "}\n"
+            "#endif\n"
+        )
+        events_cpp_post01 = (
+            "IOReturn refKeyCall(IOExternalMethodArguments *args) {\n"
+            "    const unixnu::aks_refkey::CryptoOps crypto = {\n"
+            "        wrapStream,\n"
+            "        refKeyRandomBytes,\n"
+            "    };\n"
+            "    uint8_t outRaw[3584];\n"
+            "    unixnu::aks_refkey::DerBuf outBuf{outRaw, sizeof outRaw};\n"
+            "    int32_t bag = static_cast<int32_t>(static_cast<uint32_t>(args->scalarInput[0]));\n"
+            "    int32_t rc = unixnu::aks_refkey::handleRefKeyMethod(\n"
+            "        crypto, bag, static_cast<const uint8_t *>(args->structureInput), args->structureInputSize, outBuf);\n"
+            "    if (rc != unixnu::aks_refkey::kReturnSuccess) {\n"
+            "        unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);\n"
+            "        return static_cast<IOReturn>(rc);\n"
+            "    }\n"
+            "    IOReturn writeRc = kIOReturnSuccess;\n"
+            "    if (outBuf.len > 0) {\n"
+            "        writeRc = writeOutput(args, outBuf.data, outBuf.len);\n"
+            "    } else if (args->structureOutputDescriptor) {\n"
+            "        args->structureOutputDescriptorSize = 0;\n"
+            "    } else {\n"
+            "        args->structureOutputSize = 0;\n"
+            "    }\n"
+            "    unixnu::aks_refkey::wipeBytes(outRaw, sizeof outRaw);\n"
+            "    return writeRc;\n"
+            "}\n\n"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            u = Path(td) / "UniXNU"
+            aks = u / "drivers/AppleKeyStoreState"
+            aks.mkdir(parents=True)
+            (aks / "NativeKeyStoreKeybag.h").write_text(kb_h_post01, encoding="utf-8")
+            (aks / "NativeKeyStoreKeybagFile.h").write_text(kbf_h_post01, encoding="utf-8")
+            (aks / "NativeKeyStoreEvents.cpp").write_text(events_cpp_post01, encoding="utf-8")
+            subprocess.run(["git", "-C", str(aks), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(aks), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(aks), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "post01"], check=True)
+
+            # Seed cached build artifacts under out/
+            arc_dir = u / "out/yudi/applekeystore"
+            arc_dir.mkdir(parents=True)
+            (arc_dir / "libAppleKeyStoreState.a").write_bytes(b"archive")
+            probe_obj = u / "out/yudi/pkg/KeyStoreProbe.o"
+            probe_obj.parent.mkdir(parents=True)
+            probe_obj.write_bytes(b"obj")
+            ev_obj = u / "out/yudi/pkg/NativeKeyStoreEvents.o"
+            ev_obj.write_bytes(b"obj")
+
+            # Partial-tree upgrade: 01 already present -> must still apply 02 and clear all cached AKS artifacts
+            PATCH.patch_apple_keystore_pr10(u)
+            self.assertIn("cb.allocScratch(cb.ctx, kSlotSize)", (aks / "NativeKeyStoreKeybag.h").read_text())
+            self.assertIn("IOMallocData(unixnu::aks_keybag::kSlotSize)", (aks / "NativeKeyStoreKeybagFile.h").read_text())
+            self.assertIn("native_aks_keybag_alloc_scratch(kOutCap)", (aks / "NativeKeyStoreEvents.cpp").read_text())
+            self.assertFalse(arc_dir.exists())
+            self.assertFalse(probe_obj.exists())
+            self.assertFalse(ev_obj.exists())
+
+            # Idempotent 2nd call: must NOT re-apply or delete freshly rebuilt objects
+            probe_obj.write_bytes(b"fresh")
+            PATCH.patch_apple_keystore_pr10(u)
+            self.assertTrue(probe_obj.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

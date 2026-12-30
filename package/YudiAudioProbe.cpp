@@ -47,6 +47,7 @@ extern "C" void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_
 extern "C" void sheng_audio_service_start(void);
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
+extern "C" bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set) __attribute__((weak_import));
 
 extern "C" {
 volatile int32_t native_audio_stats[16];
@@ -484,7 +485,12 @@ bool setupPins() {
 
 bool setupClocks() {
     if (!openWin(gAudio.gcc, kGcc, 0x80000)) return false;
-    wr32(gAudio.gcc.va, kQup2Vote, rd32(gAudio.gcc.va, kQup2Vote) | kQup2Bits);
+    volatile uint32_t *qup2VoteReg = reinterpret_cast<volatile uint32_t *>(gAudio.gcc.va + kQup2Vote);
+    if (&sm8550_gcc_update32) {
+        if (!sm8550_gcc_update32(qup2VoteReg, 0u, kQup2Bits)) return false;
+    } else {
+        wr32(gAudio.gcc.va, kQup2Vote, rd32(gAudio.gcc.va, kQup2Vote) | kQup2Bits);
+    }
     bool ok = false;
     for (unsigned i = 0; i < 2000 && !ok; ++i) {
         ok = true;
