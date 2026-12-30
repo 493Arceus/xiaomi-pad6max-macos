@@ -408,54 +408,22 @@ def decompress_im4p_lzfse(im4p_path: Path, out_path: Path, max_out: int) -> Path
 
 
 def current_slot() -> str:
-    for p in (Path("/run/yudi/cmdline"), Path("/proc/cmdline")):
-        if not p.is_file():
+    # DarwinBoot may omit Android's slot parameters when launching the Linux installer.
+    slot = boot_slot.active_slot(PART_DIR, readonly=True)
+    for source in (Path("/run/yudi/cmdline"), Path("/proc/bootconfig")):
+        if not source.is_file():
             continue
-        cmdline = p.read_text(errors="ignore")
-        for tok in cmdline.split():
-            if tok.startswith("androidboot.slot_suffix=_"):
-                s = tok.split("_", 1)[1].strip()
-                if s in ("a", "b"):
-                    return s
-    # Fallback: read-only inspect live GPT ACTIVE bits on boot_a vs boot_b (trying primary then backup GPT)
-    active: list[str] = []
-    try:
-        disk_path = None
-        sector = 0
-        for probe_slot in ("a", "b"):
-            try:
-                disk_path, sector, _ = boot_slot.resolve_live_boot_partition(probe_slot, part_dir=PART_DIR)
-                break
-            except Exception:
-                continue
-        if disk_path is None:
-            raise RuntimeError("neither boot_a nor boot_b found under by-partlabel")
-        with closing(boot_slot.Disk(disk_path, sector, direct=False, readonly=True)) as disk:
-            try:
-                gpt = boot_slot.read_copy(disk, 1)
-            except Exception:
-                disk_bytes = os.lseek(disk.fd, 0, os.SEEK_END)
-                if disk_bytes < sector * 2:
-                    raise
-                gpt = boot_slot.read_copy(disk, (disk_bytes // sector) - 1)
-        for s in ("a", "b"):
-            _, ent = gpt.find(f"boot_{s}")
-            if ent.attributes & boot_slot.ACTIVE:
-                active.append(s)
-    except Exception as err:
-        raise RuntimeError(f"Unable to determine active A/B slot from cmdline or GPT: {err}") from err
-    if len(active) == 1:
-        return active[0]
-    raise RuntimeError(f"Ambiguous active A/B slot in GPT (active={active}); refusing to guess boot slot")
+        for value in re.findall(r'(?<!\S)androidboot\.slot(?:_suffix)?[ \t]*=[ \t]*(\S*)', source.read_text(errors="ignore")):
+            if value not in (slot, f"_{slot}", f'"{slot}"', f'"_{slot}"'):
+                raise RuntimeError(f"Android slot {value!r} conflicts with active GPT slot {slot}")
+    return slot
 
 
 def extract_stock_dtb_from_vendor_boot(slot: str, out_dtb: Path) -> Path:
     """Extract yudi's own legal stock CapeP SM8475 DTB directly from /dev/disk/by-partlabel/vendor_boot_<slot>."""
     vb = PART_DIR / f"vendor_boot_{slot}"
     if not vb.exists():
-        vb = PART_DIR / "vendor_boot_a"
-    if not vb.exists():
-        raise RuntimeError("Missing vendor_boot partition on tablet")
+        raise RuntimeError(f"Missing vendor_boot_{slot} partition on tablet")
     with vb.open("rb") as f:
         hdr = f.read(4096)
         if hdr[:8] != b"VNDRBOOT":

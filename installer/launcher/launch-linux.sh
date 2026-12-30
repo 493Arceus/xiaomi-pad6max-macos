@@ -36,8 +36,14 @@ if [ "$PROD" != "yudi" ] || [ "$UNLK" != "yes" ]; then
   echo "[ABORT] Safety guard rejected device: product=$PROD unlocked=$UNLK"
   exit 1
 fi
-SLOT="$("$FB" -s "$SERIAL" getvar current-slot 2>&1 | awk -F': ' '/current-slot:/{print $2; exit}' | tr -d '\r')"
-[ "$SLOT" = "a" ] || [ "$SLOT" = "b" ] || SLOT="a"
-"$FB" -s "$SERIAL" set_active "$SLOT" >/dev/null 2>&1 || true
+SLOT="$("$FB" -s "$SERIAL" getvar current-slot 2>&1 | awk -F': ' '/current-slot:/{print $2; exit}' | tr -d '\r ' || true)"
+if [ "$SLOT" = "a" ] || [ "$SLOT" = "b" ]; then
+  UNBOOTABLE="$("$FB" -s "$SERIAL" getvar "slot-unbootable:$SLOT" 2>&1 | awk -F': ' -v k="slot-unbootable:$SLOT:" 'index($0,k){print $2; exit}' | tr -d '\r ' || true)"
+  SUCCESSFUL="$("$FB" -s "$SERIAL" getvar "slot-successful:$SLOT" 2>&1 | awk -F': ' -v k="slot-successful:$SLOT:" 'index($0,k){print $2; exit}' | tr -d '\r ' || true)"
+  RETRIES="$("$FB" -s "$SERIAL" getvar "slot-retry-count:$SLOT" 2>&1 | awk -F': ' -v k="slot-retry-count:$SLOT:" 'index($0,k){print $2; exit}' | tr -d '\r ' || true)"
+  if [ "$UNBOOTABLE" = "yes" ] || { [ "$SUCCESSFUL" = "no" ] && [ "$RETRIES" = "0" ]; }; then
+    "$FB" -s "$SERIAL" set_active "$SLOT" >/dev/null 2>&1 || true
+  fi
+fi
 "$FB" -s "$SERIAL" boot "$IMG"
 echo "Booted yudi-installer.img into RAM. Continue on the tablet's 2880x1800 touchscreen!"
