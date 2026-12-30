@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -1650,6 +1651,69 @@ def patch_gpu_sources(yudi_dev: Path, unixnu_dir: Path | None = None) -> None:
                 )],
                 "NativeAdrenoVm.cpp",
             )
+        patch_armdt_platform_nvram_options(unixnu_dir)
+
+
+def patch_armdt_platform_nvram_options(unixnu_dir: Path) -> bool:
+    """Exclude /options from IODTPlatformExpert generic nub creation so XNU's
+    IONVRAMV3Handler publishes /options (MLB/ROM) without collision.
+
+    CRLF-safe, idempotent, fail-closed on upstream drift, and invalidates cached
+    libArmDTPlatform.a archives only on an actual state transition.
+    """
+    src = unixnu_dir / "drivers" / "ArmDTPlatform" / "ArmDTPlatform.cpp"
+    if not src.is_file():
+        return False
+    raw = src.read_bytes()
+    eol = b"\r\n" if b"\r\n" in raw else b"\n"
+    norm = raw.decode("utf-8").replace("\r\n", "\n")
+
+    del_pat = re.compile(
+        r'const\s+char\s*\*\s*ArmDTPlatform::deleteList\s*\(\s*(?:void)?\s*\)\s*\{\s*return\s+"([^"]*)"\s*;\s*\}'
+    )
+    del_m = del_pat.search(norm)
+    if del_m is None or del_m.group(1) != "()":
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) deleteList() unexpected or missing; refusing to patch"
+        )
+
+    excl_pat = re.compile(
+        r'(const\s+char\s*\*\s*ArmDTPlatform::excludeList\s*\(\s*(?:void)?\s*\)\s*\{\s*return\s+)"([^"]*)"(\s*;\s*\})'
+    )
+    excl_m = excl_pat.search(norm)
+    if excl_m is None:
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) excludeList() not found; refusing to patch"
+        )
+    if excl_m.group(2) == "('options')":
+        return False
+    if excl_m.group(2) != "()":
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) excludeList() drifted to {excl_m.group(2)!r}; refusing to patch"
+        )
+
+    updated = (
+        norm[: excl_m.start()]
+        + excl_m.group(1)
+        + "\"('options')\""
+        + excl_m.group(3)
+        + norm[excl_m.end() :]
+    )
+    del_after = del_pat.search(updated)
+    if del_after is None or del_after.group(1) != "()":
+        raise RuntimeError(f"ArmDTPlatform.cpp ({src}) deleteList() invariant violated")
+
+    out_bytes = updated.encode("utf-8")
+    if eol == b"\r\n":
+        out_bytes = out_bytes.replace(b"\n", b"\r\n")
+    src.write_bytes(out_bytes)
+
+    out_dir = unixnu_dir / "out"
+    if out_dir.is_dir():
+        for arc in list(out_dir.rglob("libArmDTPlatform.a")):
+            shutil.rmtree(arc.parent, ignore_errors=True)
+    print(f"Patched {src}: ArmDTPlatform::excludeList() -> \"('options')\"")
+    return True
 
 
 def copy_tree_contents(src: Path, dst: Path) -> None:

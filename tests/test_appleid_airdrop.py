@@ -887,6 +887,126 @@ struct nw_wifi_awdl_status { uint8_t enabled; };
         self.assertIn("awdl=1", full)
         self.assertLess(len(full.encode("utf-8")), 900)
 
+    # ------------------------------------------------------------------
+    # A6: ArmDTPlatform::excludeList() -> "('options')" patcher & CI gate
+    # ------------------------------------------------------------------
+    def _armdt_snippet(self, eol: str = "\r\n", delete_val: str = "()", exclude_val: str = "()") -> bytes:
+        body = (
+            "// Device tree is preserved.\n"
+            "const char *ArmDTPlatform::deleteList (void)\n"
+            "{\n"
+            f'  return "{delete_val}";\n'
+            "}\n"
+            "\n"
+            "const char *ArmDTPlatform::excludeList (void)\n"
+            "{\n"
+            f'  return "{exclude_val}";\n'
+            "}\n"
+        )
+        return body.replace("\n", eol).encode("utf-8")
+
+    def test_a6_armdt_platform_nvram_options_crlf_and_lf_idempotent(self) -> None:
+        import patch_unixnu_sm8475  # noqa: E402
+        import stage_yudi_device  # noqa: E402
+
+        for fn in (
+            stage_yudi_device.patch_armdt_platform_nvram_options,
+            patch_unixnu_sm8475.patch_armdt_platform_nvram_options,
+        ):
+            for eol in ("\r\n", "\n"):
+                with tempfile.TemporaryDirectory() as td:
+                    unixnu = Path(td) / "UniXNU"
+                    src = unixnu / "drivers" / "ArmDTPlatform" / "ArmDTPlatform.cpp"
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    src.write_bytes(self._armdt_snippet(eol=eol))
+
+                    self.assertTrue(fn(unixnu))
+                    after = src.read_bytes()
+                    expected = self._armdt_snippet(eol=eol, delete_val="()", exclude_val="('options')")
+                    self.assertEqual(after, expected)
+                    # Second invocation is a clean no-op
+                    self.assertFalse(fn(unixnu))
+                    self.assertEqual(src.read_bytes(), expected)
+
+    def test_a6_armdt_platform_cache_invalidation_only_on_transition(self) -> None:
+        import patch_unixnu_sm8475  # noqa: E402
+        import stage_yudi_device  # noqa: E402
+
+        for fn in (
+            stage_yudi_device.patch_armdt_platform_nvram_options,
+            patch_unixnu_sm8475.patch_armdt_platform_nvram_options,
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                unixnu = Path(td) / "UniXNU"
+                src = unixnu / "drivers" / "ArmDTPlatform" / "ArmDTPlatform.cpp"
+                src.parent.mkdir(parents=True, exist_ok=True)
+                src.write_bytes(self._armdt_snippet(eol="\r\n"))
+
+                arc = (
+                    unixnu
+                    / "out/yudi/macos-27.3-26C5035r/yudi_macos27_16k/tree/build/armdt-platform/libArmDTPlatform.a"
+                )
+                arc.parent.mkdir(parents=True, exist_ok=True)
+                arc.write_bytes(b"!<arch>\n")
+
+                # First call transitions "()" -> "('options')" and removes cached archive dir
+                self.assertTrue(fn(unixnu))
+                self.assertFalse(arc.exists())
+                self.assertFalse(arc.parent.exists())
+
+                # Recreated archive must NOT be deleted on idempotent second call
+                arc.parent.mkdir(parents=True, exist_ok=True)
+                arc.write_bytes(b"!<arch>\nrebuilt")
+                self.assertFalse(fn(unixnu))
+                self.assertTrue(arc.is_file())
+                self.assertEqual(arc.read_bytes(), b"!<arch>\nrebuilt")
+
+    def test_a6_armdt_platform_negative_absent_and_drifted(self) -> None:
+        import patch_unixnu_sm8475  # noqa: E402
+        import stage_yudi_device  # noqa: E402
+
+        for fn in (
+            stage_yudi_device.patch_armdt_platform_nvram_options,
+            patch_unixnu_sm8475.patch_armdt_platform_nvram_options,
+        ):
+            # 1. Absent file -> False (no-op)
+            with tempfile.TemporaryDirectory() as td:
+                self.assertFalse(fn(Path(td) / "UniXNU"))
+
+            # 2. Drifted excludeList -> RuntimeError
+            with tempfile.TemporaryDirectory() as td:
+                unixnu = Path(td) / "UniXNU"
+                src = unixnu / "drivers" / "ArmDTPlatform" / "ArmDTPlatform.cpp"
+                src.parent.mkdir(parents=True, exist_ok=True)
+                src.write_bytes(self._armdt_snippet(exclude_val="('foo')"))
+                with self.assertRaises(RuntimeError):
+                    fn(unixnu)
+
+            # 3. Missing excludeList -> RuntimeError
+            with tempfile.TemporaryDirectory() as td:
+                unixnu = Path(td) / "UniXNU"
+                src = unixnu / "drivers" / "ArmDTPlatform" / "ArmDTPlatform.cpp"
+                src.parent.mkdir(parents=True, exist_ok=True)
+                src.write_text('const char *ArmDTPlatform::deleteList (void)\n{\n  return "()";\n}\n', encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    fn(unixnu)
+
+            # 4. Corrupted deleteList -> RuntimeError
+            with tempfile.TemporaryDirectory() as td:
+                unixnu = Path(td) / "UniXNU"
+                src = unixnu / "drivers" / "ArmDTPlatform" / "ArmDTPlatform.cpp"
+                src.parent.mkdir(parents=True, exist_ok=True)
+                src.write_bytes(self._armdt_snippet(delete_val="('options')"))
+                with self.assertRaises(RuntimeError):
+                    fn(unixnu)
+
+    def test_a6_selfhosted_workflow_armdt_invalidation_and_pydata_gate(self) -> None:
+        wf = (ROOT / ".github/workflows/build-yudi-selfhosted.yml").read_text(encoding="utf-8")
+        self.assertIn('-o -name "armdt-platform"', wf)
+        self.assertIn('-o -path "*/tree/drivers/ArmDTPlatform"', wf)
+        self.assertNotIn('-path "*/tree/drivers/ArmDTPlatform" \\) -type d', wf)
+        self.assertIn('assert b"(\'options\')" in kb', wf)
+
 
 if __name__ == "__main__":
     unittest.main()

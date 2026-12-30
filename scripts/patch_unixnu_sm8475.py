@@ -7,6 +7,7 @@ and self-hosted M1 Pro (`build-yudi-selfhosted.yml`) workflows.
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -892,6 +893,68 @@ def patch_launchd_removable_view(unixnu: Path) -> None:
             print(f"Patched cached {vfs_c} (UniXNU-sheng#296 launchd removable view)")
 
 
+def patch_armdt_platform_nvram_options(unixnu: Path) -> bool:
+    """Exclude /options from IODTPlatformExpert generic nub creation so XNU's
+    IONVRAMV3Handler publishes /options (MLB/ROM) without collision.
+
+    CRLF-safe, idempotent, fail-closed on upstream drift, and invalidates cached
+    libArmDTPlatform.a archives only on an actual state transition.
+    """
+    src = unixnu / "drivers" / "ArmDTPlatform" / "ArmDTPlatform.cpp"
+    if not src.is_file():
+        return False
+    raw = src.read_bytes()
+    eol = b"\r\n" if b"\r\n" in raw else b"\n"
+    norm = raw.decode("utf-8").replace("\r\n", "\n")
+
+    del_pat = re.compile(
+        r'const\s+char\s*\*\s*ArmDTPlatform::deleteList\s*\(\s*(?:void)?\s*\)\s*\{\s*return\s+"([^"]*)"\s*;\s*\}'
+    )
+    del_m = del_pat.search(norm)
+    if del_m is None or del_m.group(1) != "()":
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) deleteList() unexpected or missing; refusing to patch"
+        )
+
+    excl_pat = re.compile(
+        r'(const\s+char\s*\*\s*ArmDTPlatform::excludeList\s*\(\s*(?:void)?\s*\)\s*\{\s*return\s+)"([^"]*)"(\s*;\s*\})'
+    )
+    excl_m = excl_pat.search(norm)
+    if excl_m is None:
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) excludeList() not found; refusing to patch"
+        )
+    if excl_m.group(2) == "('options')":
+        return False
+    if excl_m.group(2) != "()":
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) excludeList() drifted to {excl_m.group(2)!r}; refusing to patch"
+        )
+
+    updated = (
+        norm[: excl_m.start()]
+        + excl_m.group(1)
+        + "\"('options')\""
+        + excl_m.group(3)
+        + norm[excl_m.end() :]
+    )
+    del_after = del_pat.search(updated)
+    if del_after is None or del_after.group(1) != "()":
+        raise RuntimeError(f"ArmDTPlatform.cpp ({src}) deleteList() invariant violated")
+
+    out_bytes = updated.encode("utf-8")
+    if eol == b"\r\n":
+        out_bytes = out_bytes.replace(b"\n", b"\r\n")
+    src.write_bytes(out_bytes)
+
+    out_dir = unixnu / "out"
+    if out_dir.is_dir():
+        for arc in list(out_dir.rglob("libArmDTPlatform.a")):
+            shutil.rmtree(arc.parent, ignore_errors=True)
+    print(f"Patched {src}: ArmDTPlatform::excludeList() -> \"('options')\"")
+    return True
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--unixnu", type=Path, default=Path.cwd())
@@ -905,6 +968,7 @@ def main() -> int:
         patch_apple_keystore_pr10(unixnu)
         patch_ramblock_internal_ufs(unixnu)
         patch_vmm_hide_1024_and_plus_space(unixnu)
+        patch_armdt_platform_nvram_options(unixnu)
     if args.mode in ("post-fetch", "all"):
         patch_native_ufs_and_smmu(unixnu)
         patch_adreno_and_gmu(unixnu)
@@ -915,6 +979,7 @@ def main() -> int:
         patch_vmm_hide_1024_and_plus_space(unixnu)
         patch_launchd_removable_view(unixnu)
         patch_prepare_xnu_source_mirrors(unixnu)
+        patch_armdt_platform_nvram_options(unixnu)
     print(f"SM8475 UniXNU patches ({args.mode}) complete.")
     return 0
 
