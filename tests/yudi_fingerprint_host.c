@@ -246,6 +246,117 @@ static void test_t4_negative_ctl_and_acm_ttl(void) {
     assert(yudi_fp_acm_token_valid(1u, 1u, 1000u, 1000u, h1, 257u, h1, 257u) == 0);
 }
 
+static void test_t5_cbor_creds_and_iio_callback(void) {
+    /* CBOR credentials encoding: [0xa2, 0x01, 0x00, 0x06, 0x1b, be64(time_ms)] */
+    assert(yudi_fp_pack_cbor_creds(NULL, 1ULL) == 0u);
+    uint8_t cred[YUDI_FP_CRED_CBOR_BYTES];
+    const uint64_t ts = 0x0102030405060708ULL;
+    assert(yudi_fp_pack_cbor_creds(cred, ts) == YUDI_FP_CRED_CBOR_BYTES);
+    const uint8_t expect[13] = {
+        0xa2u, 0x01u, 0x00u, 0x06u, 0x1bu,
+        0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u
+    };
+    assert(memcmp(cred, expect, sizeof(expect)) == 0);
+
+    /* IIO GET_LENGTH (op=0) */
+    uint8_t out[32];
+    uint32_t written = 99u;
+    memset(out, 0, sizeof(out));
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_GET_LENGTH, 0u, 1u,
+                                      NULL, 0u, out, 8u, &written, cred, sizeof(cred)) == 0u);
+    assert(written == 8u && yudi_fp_get_le64(out) == 13ULL);
+    /* GET_LENGTH negative: nob=0, NULL out, short cap */
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_GET_LENGTH, 0u, 0u,
+                                      NULL, 0u, out, 8u, &written, cred, sizeof(cred)) == 2u && written == 0u);
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_GET_LENGTH, 0u, 1u,
+                                      NULL, 0u, NULL, 8u, &written, cred, sizeof(cred)) == 2u && written == 0u);
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_GET_LENGTH, 0u, 1u,
+                                      NULL, 0u, out, 7u, &written, cred, sizeof(cred)) == 2u && written == 0u);
+
+    /* IIO READ_AT_OFFSET (op=1): full read from offset 0 */
+    uint8_t off_in[8];
+    yudi_fp_put_le64(off_in, 0ULL);
+    memset(out, 0, sizeof(out));
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_READ_AT_OFFSET, 1u, 1u,
+                                      off_in, 8u, out, sizeof(out), &written, cred, sizeof(cred)) == 0u);
+    assert(written == 13u && memcmp(out, cred, 13u) == 0);
+
+    /* Chunked read: offset 5, cap 4 -> copies 4 bytes [5..8] */
+    yudi_fp_put_le64(off_in, 5ULL);
+    memset(out, 0, sizeof(out));
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_READ_AT_OFFSET, 1u, 1u,
+                                      off_in, 8u, out, 4u, &written, cred, sizeof(cred)) == 0u);
+    assert(written == 4u && memcmp(out, cred + 5, 4u) == 0);
+
+    /* Tail read: offset 10, cap 16 -> copies remaining 3 bytes */
+    yudi_fp_put_le64(off_in, 10ULL);
+    memset(out, 0, sizeof(out));
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_READ_AT_OFFSET, 1u, 1u,
+                                      off_in, 8u, out, 16u, &written, cred, sizeof(cred)) == 0u);
+    assert(written == 3u && memcmp(out, cred + 10, 3u) == 0);
+
+    /* Zero-cap read at valid offset -> ok, written=0 */
+    yudi_fp_put_le64(off_in, 0ULL);
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_READ_AT_OFFSET, 1u, 1u,
+                                      off_in, 8u, NULL, 0u, &written, cred, sizeof(cred)) == 0u && written == 0u);
+
+    /* Negative READ_AT_OFFSET: offset >= cred_len, short in_sz, missing nib/nob, NULL cred/out */
+    yudi_fp_put_le64(off_in, 13ULL);
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_READ_AT_OFFSET, 1u, 1u,
+                                      off_in, 8u, out, 8u, &written, cred, sizeof(cred)) == 2u && written == 0u);
+    yudi_fp_put_le64(off_in, UINT64_MAX);
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_READ_AT_OFFSET, 1u, 1u,
+                                      off_in, 8u, out, 8u, &written, cred, sizeof(cred)) == 2u && written == 0u);
+    yudi_fp_put_le64(off_in, 0ULL);
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_READ_AT_OFFSET, 1u, 1u,
+                                      off_in, 7u, out, 8u, &written, cred, sizeof(cred)) == 2u && written == 0u);
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_READ_AT_OFFSET, 0u, 1u,
+                                      off_in, 8u, out, 8u, &written, cred, sizeof(cred)) == 2u && written == 0u);
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_READ_AT_OFFSET, 1u, 0u,
+                                      off_in, 8u, out, 8u, &written, cred, sizeof(cred)) == 2u && written == 0u);
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_READ_AT_OFFSET, 1u, 1u,
+                                      off_in, 8u, NULL, 8u, &written, cred, sizeof(cred)) == 2u && written == 0u);
+    assert(yudi_fp_iio_handle_cred_cb(YUDI_FP_IIO_OP_READ_AT_OFFSET, 1u, 1u,
+                                      off_in, 8u, out, 8u, &written, NULL, sizeof(cred)) == 2u && written == 0u);
+
+    /* Unknown IIO op -> QTEE_MSG_ERROR_UNAVAIL (0xffffffa3u) */
+    assert(yudi_fp_iio_handle_cred_cb(99u, 1u, 1u, off_in, 8u, out, 8u, &written, cred, sizeof(cred)) == 0xffffffa3u);
+    assert(written == 0u);
+
+    /* yudi_fp_format_status: qerr/qres present, default < 192 B, worst-case 31-char ta_ver < 256 B */
+    YudiFpState def_st;
+    memset(&def_st, 0, sizeof(def_st));
+    def_st.stage = YudiFpStageReady;
+    def_st.powered = 1u;
+    def_st.qsee_stage = -2;
+    def_st.qsee_err = -3;
+    def_st.qsee_res = 0x10u;
+    char small_buf[192];
+    int slen = yudi_fp_format_status(&def_st, small_buf, sizeof(small_buf));
+    assert(slen > 0 && slen < 192);
+    assert(strstr(small_buf, "qsee=-2 qerr=-3 qres=0x10") != NULL);
+
+    YudiFpState max_st;
+    memset(&max_st, 0, sizeof(max_st));
+    max_st.stage = -11;
+    max_st.powered = 1u;
+    max_st.reset_count = 999999u;
+    max_st.irq_level = 1u;
+    max_st.irq_edges = 999999u;
+    max_st.last_error = 999u;
+    max_st.qsee_stage = -5;
+    max_st.qsee_err = INT32_MIN;
+    max_st.qsee_res = UINT32_MAX;
+    max_st.ta_ready = 0u;
+    max_st.qsee_fw_bytes = 6291456u;
+    memset(max_st.ta_ver, 'V', 31u);
+    max_st.ta_ver[31] = '\0';
+    char big_buf[256];
+    int blen = yudi_fp_format_status(&max_st, big_buf, sizeof(big_buf));
+    assert(blen > 0 && blen < 256);
+    assert(strstr(big_buf, "qres=0xffffffff") != NULL);
+}
+
 int main(void) {
     assert(strcmp(YUDI_FP_SENSOR_NAME, "goodix") == 0);
     assert(strcmp(YUDI_FP_COMPATIBLE, "goodix,fingerprint") == 0);
@@ -379,6 +490,7 @@ int main(void) {
     test_t2_qseecom_wire_and_below_4g();
     test_t3_gfyudi_payload_offsets();
     test_t4_negative_ctl_and_acm_ttl();
+    test_t5_cbor_creds_and_iio_callback();
 
     puts("yudi_fingerprint_host: PASS");
     return 0;

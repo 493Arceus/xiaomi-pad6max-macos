@@ -57,7 +57,7 @@ namespace {
 constexpr int64_t kScmInterrupted = 1;
 constexpr int64_t kScmBusy = -12;
 constexpr uint32_t kFpQseeInBytes = 64u * 1024u;
-constexpr uint32_t kFpQseeOutBytes = 64u * 1024u;
+constexpr uint32_t kFpQseeOutBytes = 4096u;
 constexpr uint32_t kFpFtsBufAlloc = 64u * 1024u;
 
 constexpr uint32_t kFpRpmbMemId = QTEE_OBJ_NS_BIT | 0x201u;
@@ -66,6 +66,7 @@ constexpr uint32_t kFpRpmbMapId = QTEE_OBJ_NS_BIT | 0x203u;
 constexpr uint32_t kFpFtsMemId  = QTEE_OBJ_NS_BIT | 0x204u;
 constexpr uint32_t kFpFtsCboId  = QTEE_OBJ_NS_BIT | 0x205u;
 constexpr uint32_t kFpFtsMapId  = QTEE_OBJ_NS_BIT | 0x206u;
+constexpr uint32_t kFpCredCboId = QTEE_OBJ_NS_BIT | 0x207u;
 
 struct Region { OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0; };
 
@@ -265,6 +266,8 @@ struct FpRuntime {
     AcmMatchSlot acm;
     uint32_t bioUnlocked;
     uint64_t bioUnlockedMs;
+    uint8_t credCbor[YUDI_FP_CRED_CBOR_BYTES];
+    uint8_t credMode;
 };
 
 struct FpCtlClient {
@@ -718,6 +721,43 @@ int qseeInvokeWithIn(FpRuntime *rt, DmaBuf &inBuf, uint32_t cxt, uint32_t op,
             } else if (cbOp == QTEE_CBO_OP_WAIT) {
                 res = QTEE_MSG_OK;
             }
+        } else if (cb->cxt == kFpCredCboId) {
+            bool boundsOk = true;
+            const uint8_t *inPtr = nullptr;
+            uint32_t inSz = 0u;
+            uint8_t *outPtr = nullptr;
+            uint32_t outCap = 0u;
+            if (cNib >= 1u) {
+                const uint32_t off = cb->args[0].b.offset;
+                const uint32_t sz = cb->args[0].b.size;
+                if (off <= rt->qseeOut.size && sz <= rt->qseeOut.size - off) {
+                    inPtr = static_cast<const uint8_t *>(rt->qseeOut.va) + off;
+                    inSz = sz;
+                } else {
+                    boundsOk = false;
+                }
+            }
+            if (boundsOk && cNob >= 1u) {
+                const uint32_t off = cb->args[cNib].b.offset;
+                const uint32_t sz = cb->args[cNib].b.size;
+                if (off <= rt->qseeOut.size && sz <= rt->qseeOut.size - off) {
+                    outPtr = static_cast<uint8_t *>(rt->qseeOut.va) + off;
+                    outCap = sz;
+                } else {
+                    boundsOk = false;
+                }
+            }
+            if (!boundsOk) {
+                res = QTEE_MSG_ERROR_INVALID;
+            } else {
+                uint32_t written = 0u;
+                res = yudi_fp_iio_handle_cred_cb(cbOp, cNib, cNob, inPtr, inSz, outPtr, outCap,
+                                                 &written, rt->credCbor, YUDI_FP_CRED_CBOR_BYTES);
+                if (res == QTEE_MSG_OK && cNob >= 1u) {
+                    cb->args[cNib].b.size = written;
+                }
+                for (unsigned i = 0; i < cNoo; ++i) cb->args[cNib + cNob + cNio + i].o = QTEE_OBJ_NULL;
+            }
         } else {
             uint32_t ibW0 = 0, ibW1 = 0, ibW2 = 0, ibW3 = 0;
             if (cNib >= 1 && cb->args[0].b.offset <= rt->qseeOut.size) {
@@ -859,6 +899,60 @@ void setQseeStageLocked(int32_t stage, int32_t err, bool setErr = false) {
     if (lock) IOLockUnlock(lock);
 }
 
+bool fpObtainClientEnv(FpRuntime *rt) {
+    const uint64_t ts = nowMs();
+    (void)yudi_fp_pack_cbor_creds(rt->credCbor, ts ? ts : 1ULL);
+    uint8_t zeroCred[YUDI_FP_LEGACY_CRED_BYTES];
+    memset(zeroCred, 0, sizeof zeroCred);
+
+    uint32_t clientEnv = 0;
+    uint8_t winMode = 0;
+    for (uint8_t mode = 1u; mode <= 5u; ++mode) {
+        clientEnv = 0;
+        int rc = -1;
+        if (mode == 1u) {
+            const uint32_t inObj = kFpCredCboId;
+            rc = qseeInvoke(rt, QTEE_OBJ_ROOT, YUDI_FP_CLIENT_ENV_OP_REG_CLIENT,
+                            nullptr, 0, nullptr, 0, nullptr, &inObj, 1, &clientEnv, 1);
+        } else if (mode == 2u) {
+            const qtee_buf_desc ib = {rt->credCbor, nullptr, YUDI_FP_CRED_CBOR_BYTES};
+            rc = qseeInvoke(rt, QTEE_OBJ_ROOT, YUDI_FP_CLIENT_ENV_OP_REG_LEGACY,
+                            &ib, 1, nullptr, 0, nullptr, nullptr, 0, &clientEnv, 1);
+        } else if (mode == 3u) {
+            const qtee_buf_desc ib = {zeroCred, nullptr, sizeof zeroCred};
+            rc = qseeInvoke(rt, QTEE_OBJ_ROOT, YUDI_FP_CLIENT_ENV_OP_REG_LEGACY,
+                            &ib, 1, nullptr, 0, nullptr, nullptr, 0, &clientEnv, 1);
+        } else if (mode == 4u) {
+            const uint32_t inObj = kFpCredCboId;
+            rc = qseeInvoke(rt, QTEE_OBJ_ROOT, YUDI_FP_CLIENT_ENV_OP_REG_WITH_CRED,
+                            nullptr, 0, nullptr, 0, nullptr, &inObj, 1, &clientEnv, 1);
+        } else {
+            const uint32_t inObj = QTEE_OBJ_NULL;
+            rc = qseeInvoke(rt, QTEE_OBJ_ROOT, YUDI_FP_CLIENT_ENV_OP_REG_WITH_CRED,
+                            nullptr, 0, nullptr, 0, nullptr, &inObj, 1, &clientEnv, 1);
+        }
+        if (rc == 0 && clientEnv != 0) {
+            winMode = mode;
+            break;
+        }
+    }
+    if (winMode != 0u && clientEnv != 0) {
+        rt->clientEnv = clientEnv;
+        rt->credMode = winMode;
+        IOLock *lock = __atomic_load_n(&gFp.cmdLock, __ATOMIC_ACQUIRE);
+        if (lock) IOLockLock(lock);
+        gFp.state.qsee_stage = YudiFpQseeClientEnv;
+        gFp.state.qsee_err = 0;
+        gFp.state.qsee_res = 0;
+        if (lock) IOLockUnlock(lock);
+        IOLog("[yudi-fp] QTEE clientEnv=0x%x mode=%u\n", clientEnv, winMode);
+        return true;
+    }
+    IOLog("[yudi-fp] QTEE clientEnv failed qerr=%d qres=0x%x\n", gFp.state.qsee_err, gFp.state.qsee_res);
+    setQseeStageLocked(-2, 0);
+    return false;
+}
+
 void probeQseeChannel(FpRuntime *rt) {
     if (!allocDma(rt->qseeIn, kFpQseeInBytes, false) || !allocDma(rt->qseeOut, kFpQseeOutBytes, false)) {
         setQseeStageLocked(-1, -12, true); return;
@@ -878,20 +972,16 @@ void probeQseeChannel(FpRuntime *rt) {
     }
     setQseeStageLocked(YudiFpQseeShmReady, 0);
 
-    const uint32_t credObj = QTEE_OBJ_NULL;
-    uint32_t clientEnv = 0;
-    if (qseeInvoke(rt, QTEE_OBJ_ROOT, QTEE_ROOT_OP_REG_WITH_CRED, nullptr, 0, nullptr, 0, nullptr,
-                   &credObj, 1, &clientEnv, 1) != 0 || !clientEnv) {
-        setQseeStageLocked(-2, 0); return;
-    }
-    rt->clientEnv = clientEnv;
-    setQseeStageLocked(YudiFpQseeClientEnv, 0);
+    if (!fpObtainClientEnv(rt)) return;
 
     const uint32_t loaderUid = QTEE_UID_QSEECOM_LOADER;
     const qtee_buf_desc loaderIb = {&loaderUid, nullptr, sizeof loaderUid};
     uint32_t appLoader = 0;
-    if (qseeInvoke(rt, rt->clientEnv, QTEE_CLIENT_ENV_OP_OPEN, &loaderIb, 1, nullptr, 0, nullptr,
-                   nullptr, 0, &appLoader, 1) != 0 || !appLoader) {
+    const int loaderRc = qseeInvoke(rt, rt->clientEnv, QTEE_CLIENT_ENV_OP_OPEN, &loaderIb, 1,
+                                    nullptr, 0, nullptr, nullptr, 0, &appLoader, 1);
+    IOLog("[yudi-fp] QTEE appLoader=0x%x rc=%d qerr=%d qres=0x%x\n",
+          appLoader, loaderRc, gFp.state.qsee_err, gFp.state.qsee_res);
+    if (loaderRc != 0 || !appLoader) {
         setQseeStageLocked(-3, 0); return;
     }
     rt->appLoader = appLoader;
@@ -952,16 +1042,33 @@ void probeQseeChannel(FpRuntime *rt) {
         static const char kAppName[7] = "gfyudi";
         uint8_t distName[256];
         memset(distName, 0, sizeof distName);
-        const qtee_buf_desc ib[2] = {
+        const qtee_buf_desc ib6[2] = {
             {fwBuf, nullptr, static_cast<uint32_t>(fwSize)},
-            {kAppName, nullptr, sizeof kAppName},
+            {kAppName, nullptr, sizeof(kAppName) - 1u},
         };
         const qtee_buf_desc ob[1] = {{nullptr, distName, sizeof distName}};
         uint32_t obLen = 0;
         loadRc = qseeInvokeWithIn(rt, loadIn.buf, rt->appLoader, QTEE_LOADER_OP_LOAD_BUF,
-                                  ib, 2, ob, 1, &obLen, nullptr, 0, &taObj, 1);
+                                  ib6, 2, ob, 1, &obLen, nullptr, 0, &taObj, 1);
+        if (loadRc != 0 && gFp.state.qsee_res == YUDI_FP_LOADER_ERR_ALREADY_LOADED) {
+            const qtee_buf_desc nameIb6 = {kAppName, nullptr, sizeof(kAppName) - 1u};
+            loadRc = qseeInvoke(rt, rt->appLoader, YUDI_FP_LOADER_OP_LOOKUP_TA,
+                                &nameIb6, 1, nullptr, 0, nullptr, nullptr, 0, &taObj, 1);
+        } else if (loadRc != 0) {
+            memset(distName, 0, sizeof distName);
+            const qtee_buf_desc ib7[2] = {
+                {fwBuf, nullptr, static_cast<uint32_t>(fwSize)},
+                {kAppName, nullptr, sizeof(kAppName)},
+            };
+            obLen = 0;
+            taObj = 0;
+            loadRc = qseeInvokeWithIn(rt, loadIn.buf, rt->appLoader, QTEE_LOADER_OP_LOAD_BUF,
+                                      ib7, 2, ob, 1, &obLen, nullptr, 0, &taObj, 1);
+        }
     } /* loadIn SHM_DELETE + release happens unconditionally right here */
     IOFreeData(fwBuf, static_cast<size_t>(fwSize));
+    IOLog("[yudi-fp] QTEE gfyudi load rc=%d taObj=0x%x fw=%llu qerr=%d qres=0x%x\n",
+          loadRc, taObj, static_cast<unsigned long long>(fwSize), gFp.state.qsee_err, gFp.state.qsee_res);
     if (loadRc != 0 || !taObj) {
         setQseeStageLocked(-5, 0);
         return;
@@ -970,6 +1077,7 @@ void probeQseeChannel(FpRuntime *rt) {
     rt->appController = taObj;
     gFp.state.qsee_ta_obj = taObj;
     gFp.state.qsee_err = 0;
+    gFp.state.qsee_res = 0;
     gFp.state.ta_ver_rc = -1;
     gFp.state.ta_sensor_rc = -1;
     gFp.state.qsee_stage = YudiFpQseeTaLoaded;
@@ -1016,7 +1124,14 @@ void probeQseeChannel(FpRuntime *rt) {
             gFp.state.ta_ready = 1u;
         }
     }
+    const int32_t logVerRc = gFp.state.ta_ver_rc;
+    const int32_t logDetRc = gFp.state.ta_sensor_rc;
+    const uint32_t logReady = gFp.state.ta_ready;
+    char logVer[48];
+    strlcpy(logVer, gFp.state.ta_ver[0] ? gFp.state.ta_ver : "none", sizeof logVer);
     if (lock) IOLockUnlock(lock);
+    IOLog("[yudi-fp] QTEE gfyudi init ver_rc=%d ver=%s det_rc=%d ta_ready=%u\n",
+          logVerRc, logVer, logDetRc, logReady);
 }
 
 errno_t fpCtlConnect(kern_ctl_ref, struct sockaddr_ctl *, void **unitinfo) {

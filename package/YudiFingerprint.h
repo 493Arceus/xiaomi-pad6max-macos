@@ -80,6 +80,17 @@
 /* ACM match one-shot token lifetime (milliseconds). */
 #define YUDI_FP_ACM_TTL_MS         15000u
 
+/* QTEE clientEnv registration, CAppLoader lookup, and IIO credential callback constants. */
+#define YUDI_FP_CLIENT_ENV_OP_REG_LEGACY    1u
+#define YUDI_FP_CLIENT_ENV_OP_REG_CLIENT    2u
+#define YUDI_FP_CLIENT_ENV_OP_REG_WITH_CRED 5u
+#define YUDI_FP_LOADER_OP_LOOKUP_TA         2u
+#define YUDI_FP_LOADER_ERR_ALREADY_LOADED   16u
+#define YUDI_FP_IIO_OP_GET_LENGTH           0u
+#define YUDI_FP_IIO_OP_READ_AT_OFFSET       1u
+#define YUDI_FP_CRED_CBOR_BYTES             13u
+#define YUDI_FP_LEGACY_CRED_BYTES           32u
+
 /* Bounded kernel FTS cache limits for GPFS/FTS CBO listener (0x5000). */
 #define YUDI_FP_FTS_SERVICE_ID     0x5000u
 #define YUDI_FP_FTS_MAX_FILES      24u
@@ -371,9 +382,62 @@ static inline void yudi_fp_put_le64(uint8_t *dst, uint64_t v)
     yudi_fp_put_le32(dst + 4, (uint32_t)(v >> 32));
 }
 
+static inline void yudi_fp_put_be64(uint8_t *dst, uint64_t v)
+{
+    dst[0] = (uint8_t)((v >> 56) & 0xffu);
+    dst[1] = (uint8_t)((v >> 48) & 0xffu);
+    dst[2] = (uint8_t)((v >> 40) & 0xffu);
+    dst[3] = (uint8_t)((v >> 32) & 0xffu);
+    dst[4] = (uint8_t)((v >> 24) & 0xffu);
+    dst[5] = (uint8_t)((v >> 16) & 0xffu);
+    dst[6] = (uint8_t)((v >> 8) & 0xffu);
+    dst[7] = (uint8_t)(v & 0xffu);
+}
+
 static inline uint64_t yudi_fp_get_le64(const uint8_t *src)
 {
     return (uint64_t)yudi_fp_get_le32(src) | ((uint64_t)yudi_fp_get_le32(src + 4) << 32);
+}
+
+/* Pack 13-byte CBOR HLOS client credentials: {1: 0, 6: uint64(time_ms)} = [0xa2, 0x01, 0x00, 0x06, 0x1b, be64(time_ms)]. */
+static inline uint32_t yudi_fp_pack_cbor_creds(uint8_t out[YUDI_FP_CRED_CBOR_BYTES], uint64_t time_ms)
+{
+    if (!out) return 0u;
+    out[0] = 0xa2u;
+    out[1] = 0x01u;
+    out[2] = 0x00u;
+    out[3] = 0x06u;
+    out[4] = 0x1bu;
+    yudi_fp_put_be64(out + 5, time_ms);
+    return YUDI_FP_CRED_CBOR_BYTES;
+}
+
+/* Handle MinkIPC IIO credential callback (GET_LENGTH=0, READ_AT_OFFSET=1). Pure C11, host-tested. */
+static inline uint32_t yudi_fp_iio_handle_cred_cb(uint32_t cb_op, unsigned nib, unsigned nob,
+                                                  const uint8_t *in_buf, uint32_t in_sz,
+                                                  uint8_t *out_buf, uint32_t out_cap,
+                                                  uint32_t *out_written,
+                                                  const uint8_t *cred, uint32_t cred_len)
+{
+    if (out_written) *out_written = 0u;
+    if (cb_op == YUDI_FP_IIO_OP_GET_LENGTH) {
+        if (nob < 1u || !out_buf || out_cap < 8u) return 2u;
+        yudi_fp_put_le64(out_buf, (uint64_t)cred_len);
+        if (out_written) *out_written = 8u;
+        return 0u;
+    }
+    if (cb_op == YUDI_FP_IIO_OP_READ_AT_OFFSET) {
+        if (nib < 1u || nob < 1u || !in_buf || in_sz < 8u || !cred || (out_cap > 0u && !out_buf))
+            return 2u;
+        const uint64_t offset = yudi_fp_get_le64(in_buf);
+        if (offset >= (uint64_t)cred_len) return 2u;
+        const uint64_t rem = (uint64_t)cred_len - offset;
+        const uint32_t to_copy = (rem < (uint64_t)out_cap) ? (uint32_t)rem : out_cap;
+        if (to_copy > 0u) memcpy(out_buf, cred + offset, to_copy);
+        if (out_written) *out_written = to_copy;
+        return 0u;
+    }
+    return 0xffffffa3u; /* QTEE_MSG_ERROR_UNAVAIL */
 }
 
 static inline int yudi_fp_ctl_validate_target(uint32_t raw_target, uint32_t *out_target)
@@ -802,10 +866,11 @@ static inline int yudi_fp_format_status(const YudiFpState *st, char *buf, size_t
     const char *ver = st->ta_ver[0] ? st->ta_ver : "none";
     const char *spi = st->ta_ready ? "tz-qsee" : "tz-blocked";
     return snprintf(buf, cap,
-                    "sensor=goodix rail=%s(%umV) rst=%u irq=%u stage=%d powered=%u resets=%u irq_lvl=%u edges=%u err=%u qsee=%d ta_ready=%u fw=%u ver=%s spi=%s",
+                    "sensor=goodix rail=%s(%umV) rst=%u irq=%u stage=%d powered=%u resets=%u irq_lvl=%u edges=%u err=%u qsee=%d qerr=%d qres=0x%x ta_ready=%u fw=%u ver=%s spi=%s",
                     YUDI_FP_SUPPLY_NAME, YUDI_FP_SUPPLY_MV, YUDI_FP_GPIO_RESET, YUDI_FP_GPIO_IRQ,
                     st->stage, st->powered, st->reset_count, st->irq_level, st->irq_edges,
-                    st->last_error, st->qsee_stage, st->ta_ready, st->qsee_fw_bytes, ver, spi);
+                    st->last_error, st->qsee_stage, st->qsee_err, st->qsee_res, st->ta_ready,
+                    st->qsee_fw_bytes, ver, spi);
 }
 
 /* NativeTouchID / yudi-biometricd still include ShengFingerprint.h names for
