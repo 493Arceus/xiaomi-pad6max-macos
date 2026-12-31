@@ -339,6 +339,13 @@ INITPLIST
   echo "OK: Upgraded /var/ngpu/bin/yudi-init + com.yudi.prewarm.plist (clean Login Item name, unified boot init)."
 fi
 
+# Prepare encrypted Goodix Touch ID FTS persistence directory (root-only 0700)
+install -d -m 0700 -o root -g wheel /private/var/db/unixnu_goodix_fts /var/db/yudi-fp
+FP_STAT="$(sysctl -n kern.yudi_fingerprint 2>/dev/null || true)"
+if [ -n "$FP_STAT" ]; then
+  echo "INFO: kern.yudi_fingerprint = $FP_STAT"
+fi
+
 echo ""
 echo "============================================================"
 echo " ALL DONE! 接下来仅需在平板上完成 3 步开启面容 ID（仅首次）："

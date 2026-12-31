@@ -1912,6 +1912,8 @@ def stage_device(
         "WifiAwdlIoucRing.h",
         "WifiLink.h",
         "YudiAwdlAbi.h",
+        "ShengScm.h",
+        "ShengScm.c",
         "YudiFingerprint.h",
         "YudiFingerprintProbe.cpp",
     ):

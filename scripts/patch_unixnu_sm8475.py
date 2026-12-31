@@ -573,6 +573,15 @@ def patch_apple_keystore_pr10(unixnu: Path) -> None:
         applied_any = True
         print(f"Patched {aks_dir} with off-stack keybag slot I/O (02-keybag-offstack-slot-io.patch)")
 
+    ev_txt = ev_cpp.read_text(encoding="utf-8") if ev_cpp.is_file() else ""
+    if (ev_cpp.is_file() and "args->scalarInput[3] != 0" in ev_txt and
+            "yudi_fp_consume_acm_match" not in ev_txt):
+        patch_03 = patch_dir / "03-biometric-acm-match.patch"
+        assert patch_03.is_file(), f"Missing AKS biometric ACM match patch: {patch_03}"
+        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_03)], check=True)
+        applied_any = True
+        print(f"Patched {aks_dir} with Goodix Touch ID ACM match hook (03-biometric-acm-match.patch)")
+
     if applied_any:
         # Invalidate cached AppleKeyStoreState archive and KeyStoreProbe/NativeKeyStoreEvents objects under out/.
         out_dir = unixnu / "out"
@@ -955,6 +964,39 @@ def patch_armdt_platform_nvram_options(unixnu: Path) -> bool:
     return True
 
 
+def patch_addon_libexec_bind(unixnu: Path) -> None:
+    """Bind /private/var/ngpu/libexec -> /usr/libexec alongside lib/sbin so launchd spawns yudi-biometricd."""
+    old_binds = '{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}};'
+    new_binds = (
+        '{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}, '
+        '{"/private/var/ngpu/libexec", "/usr/libexec"}};'
+    )
+    pfile = (
+        unixnu
+        / "profiles"
+        / "os"
+        / "macos-27.3-26C5035r"
+        / "patches"
+        / "xnu-12377"
+        / "macos-addon-sbin.patch"
+    )
+    if pfile.is_file():
+        txt = pfile.read_text(encoding="utf-8")
+        if old_binds in txt and "/private/var/ngpu/libexec" not in txt:
+            pfile.write_text(txt.replace(old_binds, new_binds, 1), encoding="utf-8")
+            print(f"Patched {pfile} (+/private/var/ngpu/libexec -> /usr/libexec)")
+
+    out_dir = unixnu / "out"
+    if out_dir.is_dir():
+        for kexec in list(out_dir.rglob("bsd/kern/kern_exec.c")):
+            if not kexec.is_file():
+                continue
+            txt = kexec.read_text(encoding="utf-8", errors="replace")
+            if old_binds in txt and "/private/var/ngpu/libexec" not in txt:
+                kexec.write_text(txt.replace(old_binds, new_binds, 1), encoding="utf-8")
+                print(f"Patched cached {kexec} (+/private/var/ngpu/libexec -> /usr/libexec)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--unixnu", type=Path, default=Path.cwd())
@@ -968,6 +1010,7 @@ def main() -> int:
         patch_apple_keystore_pr10(unixnu)
         patch_ramblock_internal_ufs(unixnu)
         patch_vmm_hide_1024_and_plus_space(unixnu)
+        patch_addon_libexec_bind(unixnu)
         patch_armdt_platform_nvram_options(unixnu)
     if args.mode in ("post-fetch", "all"):
         patch_native_ufs_and_smmu(unixnu)
@@ -977,6 +1020,7 @@ def main() -> int:
         patch_apple_keystore_pr10(unixnu)
         patch_ramblock_internal_ufs(unixnu)
         patch_vmm_hide_1024_and_plus_space(unixnu)
+        patch_addon_libexec_bind(unixnu)
         patch_launchd_removable_view(unixnu)
         patch_prepare_xnu_source_mirrors(unixnu)
         patch_armdt_platform_nvram_options(unixnu)

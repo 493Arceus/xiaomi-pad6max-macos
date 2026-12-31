@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Host tests for package/YudiFingerprint.h: stock yudi Goodix constants,
- * TZ SPI reservation, bring-up/rollback, IRQ debounce, fail-closed match. */
+ * TZ SPI reservation, bring-up/rollback, IRQ debounce, fail-closed match,
+ * T2 QSEECOM 128B/64B codec + <4 GiB enforcement, T3 payload struct offsets,
+ * and T4 negative/malformed control & ACM TTL validation. */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "../package/YudiFingerprint.h"
 
@@ -38,6 +41,211 @@ static void mock_delay(void *ctx, uint32_t ms) {
     ((struct MockHw *)ctx)->total_delay_ms += ms;
 }
 
+static void test_t2_qseecom_wire_and_below_4g(void) {
+    uint8_t req[YUDI_GF_QSEE_REQ_BYTES];
+    /* Valid 32-bit 4K-aligned physical address */
+    assert(yudi_gf_pack_qsee_req(req, 0x90001000ULL, YUDI_GF_QSEE_CMD_DMA_BYTES,
+                                 0x12345678u, YUDI_GF_TARGET_MAIN,
+                                 0x1122334455667788ULL, YUDI_GF_CMD_DETECT_SENSOR,
+                                 YUDI_GF_LEN_DETECT_SENSOR) == 1);
+    assert(yudi_fp_get_le32(req + 0) == 0x90001000u);
+    assert(yudi_fp_get_le32(req + 4) == 0u);
+    assert(yudi_fp_get_le32(req + 8) == 0x12345678u);
+    assert(yudi_fp_get_le32(req + 12) == YUDI_GF_TARGET_MAIN);
+    assert(yudi_fp_get_le64(req + 16) == 0x1122334455667788ULL);
+    assert(yudi_fp_get_le32(req + 24) == 0u);
+    assert(yudi_fp_get_le32(req + 28) == 0u);
+    assert(yudi_fp_get_le32(req + 32) == YUDI_GF_CMD_DETECT_SENSOR);
+    assert(yudi_fp_get_le32(req + 36) == YUDI_GF_LEN_DETECT_SENSOR);
+    for (unsigned i = 40; i < YUDI_GF_QSEE_REQ_BYTES; ++i) assert(req[i] == 0u);
+
+    /* SHM registered length formula: ((payload_len + 111) & ~63u) */
+    assert(yudi_gf_shm_reg_len(544u) == ((544u + 111u) & ~63u));
+    assert(yudi_gf_shm_reg_len(YUDI_GF_LEN_IRQ) == ((0x50000u + 111u) & ~63u));
+    assert(yudi_gf_shm_reg_len(YUDI_GF_LEN_IRQ) <= YUDI_GF_QSEE_CMD_DMA_BYTES);
+
+    /* Fail closed on >= 4 GiB physical address OR [pa, pa + dma_cap) crossing 4 GiB (P1-3) */
+    assert(yudi_gf_pack_qsee_req(req, 0x100000000ULL, YUDI_GF_QSEE_CMD_DMA_BYTES,
+                                 1u, YUDI_GF_TARGET_MAIN, 100u, YUDI_GF_CMD_INIT,
+                                 YUDI_GF_LEN_INIT) == 0);
+    assert(yudi_gf_pack_qsee_req(req, 0x180001000ULL, YUDI_GF_QSEE_CMD_DMA_BYTES,
+                                 1u, YUDI_GF_TARGET_MAIN, 100u, YUDI_GF_CMD_INIT,
+                                 YUDI_GF_LEN_INIT) == 0);
+    assert(yudi_gf_pack_qsee_req(req, 0xfffff000ULL, YUDI_GF_QSEE_CMD_DMA_BYTES,
+                                 1u, YUDI_GF_TARGET_MAIN, 100u, YUDI_GF_CMD_IRQ,
+                                 YUDI_GF_LEN_IRQ) == 0);
+    assert(yudi_gf_pack_qsee_req(req, 0xfffa1000ULL, YUDI_GF_QSEE_CMD_DMA_BYTES,
+                                 1u, YUDI_GF_TARGET_MAIN, 100u, YUDI_GF_CMD_IRQ,
+                                 YUDI_GF_LEN_IRQ) == 0);
+    assert(yudi_gf_pack_qsee_req(req, 0xfffa0000ULL, YUDI_GF_QSEE_CMD_DMA_BYTES,
+                                 1u, YUDI_GF_TARGET_MAIN, 100u, YUDI_GF_CMD_IRQ,
+                                 YUDI_GF_LEN_IRQ) == 1);
+    /* Fail closed on 0 or unaligned physical address */
+    assert(yudi_gf_pack_qsee_req(req, 0ULL, YUDI_GF_QSEE_CMD_DMA_BYTES,
+                                 1u, YUDI_GF_TARGET_MAIN, 100u, YUDI_GF_CMD_INIT,
+                                 YUDI_GF_LEN_INIT) == 0);
+    assert(yudi_gf_pack_qsee_req(req, 0x90001004ULL, YUDI_GF_QSEE_CMD_DMA_BYTES,
+                                 1u, YUDI_GF_TARGET_MAIN, 100u, YUDI_GF_CMD_INIT,
+                                 YUDI_GF_LEN_INIT) == 0);
+    /* Fail closed on payload_len < 96 for target 1 / 3 */
+    assert(yudi_gf_pack_qsee_req(req, 0x90001000ULL, YUDI_GF_QSEE_CMD_DMA_BYTES,
+                                 1u, YUDI_GF_TARGET_MAIN, 100u, YUDI_GF_CMD_INIT, 95u) == 0);
+    assert(yudi_gf_pack_qsee_req(req, 0x90001000ULL, YUDI_GF_QSEE_CMD_DMA_BYTES,
+                                 1u, YUDI_GF_TARGET_TEST, 100u, YUDI_GF_CMD_TEST_SET_CONFIG, 95u) == 0);
+    /* Fail closed when ((payload_len + 111) & ~63u) > dma_cap */
+    assert(yudi_gf_pack_qsee_req(req, 0x90001000ULL, 0x50000u,
+                                 1u, YUDI_GF_TARGET_MAIN, 100u, YUDI_GF_CMD_IRQ,
+                                 YUDI_GF_LEN_IRQ) == 0);
+    assert(yudi_gf_pack_qsee_req(req, 0x90001000ULL, YUDI_GF_QSEE_CMD_DMA_BYTES,
+                                 1u, YUDI_GF_TARGET_MAIN, 100u, YUDI_GF_CMD_IRQ,
+                                 YUDI_GF_LEN_IRQ) == 1);
+
+    /* Unpack response: transport_status != 0 MUST fail closed even if ta_result == 0 */
+    uint8_t rsp[YUDI_GF_QSEE_RSP_BYTES];
+    memset(rsp, 0, sizeof(rsp));
+    int32_t ta_res = -99, tstat = -99;
+    assert(yudi_gf_unpack_qsee_rsp(rsp, &ta_res, &tstat) == 0);
+    assert(ta_res == 0 && tstat == 0);
+
+    yudi_fp_put_le32(rsp + 0, 0u);
+    yudi_fp_put_le32(rsp + 4, (uint32_t)-1);
+    assert(yudi_gf_unpack_qsee_rsp(rsp, &ta_res, &tstat) == -1);
+    assert(ta_res == 0 && tstat == -1);
+
+    yudi_fp_put_le32(rsp + 0, 1005u);
+    yudi_fp_put_le32(rsp + 4, 0u);
+    assert(yudi_gf_unpack_qsee_rsp(rsp, &ta_res, &tstat) == 0);
+    assert(ta_res == 1005 && tstat == 0);
+}
+
+static void test_t3_gfyudi_payload_offsets(void) {
+    /* DETECT_SENSOR: 544 B, g_config at +96, auth_token_verify_flag at +184,
+     * enrolling_min_templates at +164, single_pass_irq at +304, flag at +536 */
+    assert(YUDI_GF_LEN_DETECT_SENSOR == 544u);
+    assert(YUDI_GF_CFG_OFFSET == 96u);
+    assert(YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_ENROLL_MIN_TMPL == 164u);
+    assert(YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_AUTH_TOKEN_FLAG == 184u);
+    assert(YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_SINGLE_PASS_IRQ == 304u);
+    assert(YUDI_GF_DETECT_FLAG_OFF == 536u);
+
+    uint8_t det[YUDI_GF_LEN_DETECT_SENSOR];
+    assert(yudi_gf_pack_detect_sensor(det, sizeof(det), 1u) == 544u);
+    assert(det[536] == 1u);
+
+    /* ENROLL: gid at +96, system_type at +104, hat at +105..173 */
+    uint8_t hat[YUDI_GF_HAT_BYTES];
+    for (unsigned i = 0; i < YUDI_GF_HAT_BYTES; ++i) hat[i] = (uint8_t)(i + 1u);
+    uint8_t enr[YUDI_GF_LEN_ENROLL];
+    assert(yudi_gf_pack_enroll(enr, sizeof(enr), 1u, 0u, hat) == 256u);
+    assert(yudi_fp_get_le32(enr + 96) == 1u);
+    assert(enr[104] == 0u);
+    assert(memcmp(enr + 105, hat, YUDI_GF_HAT_BYTES) == 0);
+
+    /* ENUMERATE: count at +96, gids at +100, fids at +140 */
+    uint8_t enb[YUDI_GF_LEN_ENUMERATE];
+    memset(enb, 0, sizeof(enb));
+    yudi_fp_put_le32(enb + 96, 2u);
+    yudi_fp_put_le32(enb + 100, 1u);
+    yudi_fp_put_le32(enb + 104, 1u);
+    yudi_fp_put_le32(enb + 140, 101u);
+    yudi_fp_put_le32(enb + 144, 202u);
+    uint32_t gids[YUDI_GF_MAX_ENUM_FINGERS], fids[YUDI_GF_MAX_ENUM_FINGERS], cnt = 0;
+    assert(yudi_gf_parse_enumerate(enb, sizeof(enb), gids, fids, &cnt) == 0);
+    assert(cnt == 2u && gids[0] == 1u && fids[0] == 101u && fids[1] == 202u);
+
+    /* SAVE & REMOVE offsets */
+    uint8_t save[YUDI_GF_LEN_SAVE];
+    assert(yudi_gf_pack_save(save, sizeof(save), 1u, 77u) == 128u);
+    assert(yudi_fp_get_le32(save + 96) == 1u && yudi_fp_get_le32(save + 100) == 77u);
+    uint8_t rem[YUDI_GF_LEN_REMOVE];
+    assert(yudi_gf_pack_remove(rem, sizeof(rem), 1u, 77u) == 256u);
+    assert(yudi_fp_get_le32(rem + 96) == 1u && yudi_fp_get_le32(rem + 100) == 77u);
+
+    /* IRQ (0x50000 B) exact offsets */
+    uint8_t *irq = (uint8_t *)calloc(1u, YUDI_GF_LEN_IRQ);
+    assert(irq != NULL);
+    assert(yudi_gf_pack_irq_init(irq, YUDI_GF_LEN_IRQ, YUDI_GF_IRQ_STEP_GET_TYPE) == 0x50000u);
+    assert(yudi_fp_get_le32(irq + 0x4ff9cu) == 1u);
+    yudi_fp_put_le32(irq + 96, YUDI_GF_IRQ_IMAGE);
+    yudi_fp_put_le32(irq + 100, YUDI_GF_OP_AUTH_IMAGE);
+    yudi_fp_put_le32(irq + 104, 2u);
+    irq[108] = 0u;
+    irq[109] = 1u;
+    yudi_fp_put_le32(irq + 0x4fcc0u, 1u);
+    yudi_fp_put_le32(irq + 0x4fcc4u, 42u);
+    yudi_fp_put_le16(irq + 0x4fcc8u, 3u);
+    yudi_fp_put_le32(irq + 0x4fcccU, 9u);
+    irq[0x4fcd0u] = 1u;
+    yudi_fp_put_le32(irq + 0x4ff98u, 8000000u);
+    yudi_fp_put_le32(irq + 0x4ff9cu, YUDI_GF_IRQ_STEP_PROCESS);
+    YudiGfIrqView v;
+    assert(yudi_gf_parse_irq(irq, YUDI_GF_LEN_IRQ, &v) == 0);
+    assert(v.irq_type == YUDI_GF_IRQ_IMAGE && v.operation == YUDI_GF_OP_AUTH_IMAGE && v.mode == 2);
+    assert(v.too_fast == 0u && v.mistake_touch == 1u);
+    assert(v.group_id == 1u && v.finger_id == 42u && v.samples_remaining == 3u);
+    assert(v.duplicate_fid == 9u && v.update_stitch_flag == 1u);
+    assert(v.spi_speed == 8000000u && v.irq_step == YUDI_GF_IRQ_STEP_PROCESS);
+    free(irq);
+
+    /* GET_DEV_INFO version extraction */
+    uint8_t devinfo[256];
+    memset(devinfo, 0, sizeof(devinfo));
+    memcpy(devinfo + 32, "V00.04.06.26", 12);
+    char ver[48];
+    yudi_gf_extract_dev_info_ver(devinfo, sizeof(devinfo), ver, sizeof(ver));
+    assert(strcmp(ver, "V00.04.06.26") == 0);
+}
+
+static void test_t4_negative_ctl_and_acm_ttl(void) {
+    /* target_id validation: 0 -> 1, 1..3 ok, >3 rejected (P2-3) */
+    uint32_t target = 0;
+    assert(yudi_fp_ctl_validate_target(0u, &target) == 0 && target == 1u);
+    assert(yudi_fp_ctl_validate_target(1u, &target) == 0 && target == 1u);
+    assert(yudi_fp_ctl_validate_target(3u, &target) == 0 && target == 3u);
+    assert(yudi_fp_ctl_validate_target(4u, &target) != 0);
+    assert(yudi_fp_ctl_validate_target(5u, &target) != 0);
+    assert(yudi_fp_ctl_validate_target(0xffffffffu, &target) != 0);
+
+    /* P0-1: RPMB block count uint32 overflow rejection */
+    assert(yudi_fp_rpmb_validate_blocks(0u, 20000u, 512u) == 0);
+    assert(yudi_fp_rpmb_validate_blocks(1u, 20000u, 512u) == 1);
+    assert(yudi_fp_rpmb_validate_blocks(39u, 20000u, 512u) == 1);
+    assert(yudi_fp_rpmb_validate_blocks(40u, 20000u, 512u) == 0);
+    assert(yudi_fp_rpmb_validate_blocks(0x00800001u, 20000u, 512u) == 0);
+    assert(yudi_fp_rpmb_validate_blocks(0xffffffffu, 20000u, 512u) == 0);
+    assert(yudi_fp_rpmb_validate_blocks(1u, 20000u, 0u) == 0);
+
+    /* P1-1: strict FTS filename validation */
+    assert(yudi_fp_fts_valid_name("finger_1_42.so") == 1);
+    assert(yudi_fp_fts_valid_name("auth_token_1.so") == 1);
+    assert(yudi_fp_fts_valid_name("finger-1_2.bak") == 1);
+    assert(yudi_fp_fts_valid_name(NULL) == 0);
+    assert(yudi_fp_fts_valid_name("") == 0);
+    assert(yudi_fp_fts_valid_name(".") == 0);
+    assert(yudi_fp_fts_valid_name("..") == 0);
+    assert(yudi_fp_fts_valid_name(".hidden") == 0);
+    assert(yudi_fp_fts_valid_name("/etc/evil") == 0);
+    assert(yudi_fp_fts_valid_name("sub/file") == 0);
+    assert(yudi_fp_fts_valid_name("sub\\file") == 0);
+    assert(yudi_fp_fts_valid_name("a..b") == 0);
+    assert(yudi_fp_fts_valid_name("../x") == 0);
+    assert(yudi_fp_fts_valid_name("bad\x01name") == 0);
+    assert(yudi_fp_fts_valid_name("bad name") == 0);
+
+    /* ACM match token TTL and constant-time equality */
+    const uint8_t h1[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    const uint8_t h2[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,17};
+    assert(yudi_fp_acm_token_valid(1u, 1u, 1000u, 1000u, h1, 16u, h1, 16u) == 1);
+    assert(yudi_fp_acm_token_valid(1u, 1u, 1000u, 16000u, h1, 16u, h1, 16u) == 1); /* exact 15s boundary */
+    assert(yudi_fp_acm_token_valid(1u, 1u, 1000u, 16001u, h1, 16u, h1, 16u) == 0); /* expired */
+    assert(yudi_fp_acm_token_valid(1u, 1u, 1000u, 999u, h1, 16u, h1, 16u) == 0);   /* clock rollback */
+    assert(yudi_fp_acm_token_valid(0u, 1u, 1000u, 1000u, h1, 16u, h1, 16u) == 0);  /* TA not ready */
+    assert(yudi_fp_acm_token_valid(1u, 0u, 1000u, 1000u, h1, 16u, h1, 16u) == 0);  /* already consumed */
+    assert(yudi_fp_acm_token_valid(1u, 1u, 1000u, 1000u, h1, 16u, h2, 16u) == 0);  /* mismatch */
+    assert(yudi_fp_acm_token_valid(1u, 1u, 1000u, 1000u, h1, 0u, h1, 0u) == 0);    /* empty handle */
+    assert(yudi_fp_acm_token_valid(1u, 1u, 1000u, 1000u, h1, 257u, h1, 257u) == 0);
+}
+
 int main(void) {
     assert(strcmp(YUDI_FP_SENSOR_NAME, "goodix") == 0);
     assert(strcmp(YUDI_FP_COMPATIBLE, "goodix,fingerprint") == 0);
@@ -48,6 +256,7 @@ int main(void) {
     assert(YUDI_FP_CMD_DB_BASE == 0x80860000ULL);
     assert(YUDI_FP_RSC_BASE == 0x17a20000ULL);
     assert(YUDI_FP_TLMM_BASE == 0x0f100000ULL);
+    assert(YUDI_FP_CTL_MAX_CMD_BYTES == 393216u);
     assert(yudi_fp_spi_owned_by_tz() == 1);
     assert(yudi_fp_gpio_is_tz_reserved(28) && yudi_fp_gpio_is_tz_reserved(31));
     assert(yudi_fp_gpio_is_tz_reserved(36) && yudi_fp_gpio_is_tz_reserved(39));
@@ -166,6 +375,10 @@ int main(void) {
     assert(yudi_fp_run(&io3, &st3, up, n) == -6);
     assert(st3.stage == -6 && st3.last_error == 6u);
     assert(st3.powered == 0 && mid_bad.rail_on == 0 && mid_bad.rail_mv == 0 && mid_bad.rst_high == 0);
+
+    test_t2_qseecom_wire_and_below_4g();
+    test_t3_gfyudi_payload_offsets();
+    test_t4_negative_ctl_and_acm_ttl();
 
     puts("yudi_fingerprint_host: PASS");
     return 0;

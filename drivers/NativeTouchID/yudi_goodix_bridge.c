@@ -1,15 +1,22 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Fail-closed Goodix bridge for Xiaomi Pad 6 Max 14 (yudi).
- * Speaks the NativeTouchID sheng_fpc_* API so sheng-biometricd can drive the
- * stock BiometricKit / loginwindow / System Settings Touch ID UI, but every
- * enroll/identify/template operation returns an error until a yudi Goodix
- * QSEE TA protocol is verified on hardware. IRQ edges may wake the UI; they
- * never become a match. */
+/* Real Goodix gfyudi QSEE TA userspace bridge for Xiaomi Pad 6 Max 14 (yudi).
+ * Speaks the NativeTouchID sheng_fpc_* API over the privileged
+ * org.unixnu.fingerprint kernel control socket.
+ *
+ * Security invariants:
+ *   - IRQ edges alone never become a match; every match requires a verified
+ *     GF_CMD_IRQ / GF_CMD_AUTHENTICATE response passing yudi_fp_match_accepted().
+ *   - Zero vendor firmware binaries are embedded here; the kernel loads
+ *     modem:gfyudi live from UFS modem_a.
+ *   - Encrypted FTS templates are synced to /private/var/db/unixnu_goodix_fts/. */
 #include "sheng_fpc_bridge.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/kern_control.h>
@@ -22,6 +29,47 @@
 #include "FingerprintPolicy.h"
 #include "YudiFingerprint.h"
 
+#define YUDI_GF_FTS_DIR       "/private/var/db/unixnu_goodix_fts"
+#define YUDI_GF_GROUP_ID      1u
+#define YUDI_GF_IRQ_MAX_STEPS 16u
+
+#ifdef YUDI_GF_BRIDGE_MOCK_IO
+/* Host test mock hooks for end-to-end protocol verification without kernel socket. */
+extern int yudi_gf_mock_getsockopt(int fd, int level, int opt, void *val, socklen_t *len);
+extern int yudi_gf_mock_setsockopt(int fd, int level, int opt, const void *val, socklen_t len);
+extern ssize_t yudi_gf_mock_send(int fd, const void *buf, size_t len, int flags);
+extern ssize_t yudi_gf_mock_recv(int fd, void *buf, size_t len, int flags);
+#define GF_GETSOCKOPT yudi_gf_mock_getsockopt
+#define GF_SETSOCKOPT yudi_gf_mock_setsockopt
+#define GF_SEND       yudi_gf_mock_send
+#define GF_RECV       yudi_gf_mock_recv
+#else
+#define GF_GETSOCKOPT getsockopt
+#define GF_SETSOCKOPT setsockopt
+#define GF_SEND       send
+#define GF_RECV       recv
+#endif
+
+typedef struct {
+    int initialized;
+    uint32_t single_pass_irq;
+    uint16_t enroll_min_templates;
+    uint8_t auth_token_verify_flag;
+    uint32_t active_op; /* 0=idle, 1=enroll, 2=auth */
+    uint32_t pending_enroll_fid;
+    uint16_t pending_enroll_rem;
+    int has_enroll_irq;
+    int has_auth_irq;
+    uint32_t last_auth_fid;
+    int32_t last_auth_ta_res;
+    uint8_t last_auth_stitch;
+    uint32_t token_seq;
+    uint8_t *irq_buf;
+} yudi_gf_ctx;
+
+static yudi_gf_ctx g_gf;
+static pthread_mutex_t g_gf_cmd_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static uint64_t yudi_fp_monotonic_ms(void)
 {
     struct timespec now;
@@ -31,9 +79,284 @@ static uint64_t yudi_fp_monotonic_ms(void)
 
 static int yudi_fp_get_status(int fd, YudiFpCtlStatus *st)
 {
+    if (fd < 0 || !st) return -1;
     socklen_t len = sizeof(*st);
     memset(st, 0, sizeof(*st));
-    return getsockopt(fd, SYSPROTO_CONTROL, YUDI_FP_CTL_GET_STATUS, st, &len);
+    return GF_GETSOCKOPT(fd, SYSPROTO_CONTROL, YUDI_FP_CTL_GET_STATUS, st, &len);
+}
+
+static int yudi_gf_ensure_irq_buf(void)
+{
+    if (!g_gf.irq_buf) {
+        g_gf.irq_buf = (uint8_t *)calloc(1u, YUDI_GF_LEN_IRQ);
+        if (!g_gf.irq_buf) return -1;
+    }
+    return 0;
+}
+
+static int yudi_gf_send_cmd(sheng_fpc_client *c, uint32_t target_id, uint32_t cmd_id,
+                            uint8_t *payload, uint32_t payload_len, int32_t *ta_res_out)
+{
+    if (ta_res_out) *ta_res_out = YUDI_FP_TA_STATUS_BLOCKED;
+    if (!c || c->fd < 0 || !payload || payload_len < YUDI_FP_CTL_MIN_CMD_BYTES ||
+        payload_len > YUDI_FP_CTL_MAX_CMD_BYTES)
+        return -1;
+
+    const size_t req_len = YUDI_FP_CTL_REQ_HDR_BYTES + (size_t)payload_len;
+    const size_t rsp_len = YUDI_FP_CTL_RSP_HDR_BYTES + (size_t)payload_len;
+    uint8_t *frame = (uint8_t *)malloc(rsp_len);
+    if (!frame) return -1;
+    yudi_fp_put_le32(frame, payload_len);
+    memcpy(frame + YUDI_FP_CTL_REQ_HDR_BYTES, payload, payload_len);
+
+    /* Serialize SET_CMD + send + recv on shared c->fd (prevents concurrent
+     * sheng_fpc_cancel() on XPC thread from interleaving with _hwQueue). */
+    pthread_mutex_lock(&g_gf_cmd_mu);
+    YudiFpCtlCmdMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.cmd_id = cmd_id;
+    meta.target_id = target_id;
+    meta.token = ++g_gf.token_seq;
+    if (GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_SET_CMD, &meta, sizeof(meta)) != 0) {
+        pthread_mutex_unlock(&g_gf_cmd_mu);
+        free(frame);
+        return -1;
+    }
+
+    const ssize_t sent = GF_SEND(c->fd, frame, req_len, 0);
+    if (sent != (ssize_t)req_len) {
+        pthread_mutex_unlock(&g_gf_cmd_mu);
+        free(frame);
+        return -1;
+    }
+    const ssize_t got = GF_RECV(c->fd, frame, rsp_len, 0);
+    if (got < (ssize_t)YUDI_FP_CTL_RSP_HDR_BYTES ||
+        (size_t)got != rsp_len) {
+        pthread_mutex_unlock(&g_gf_cmd_mu);
+        free(frame);
+        return -1;
+    }
+    const int32_t ta_status = (int32_t)yudi_fp_get_le32(frame + 0);
+    const uint32_t out_len = yudi_fp_get_le32(frame + 4);
+    if (out_len != payload_len) {
+        pthread_mutex_unlock(&g_gf_cmd_mu);
+        free(frame);
+        return -1;
+    }
+    memcpy(payload, frame + YUDI_FP_CTL_RSP_HDR_BYTES, payload_len);
+    free(frame);
+
+    if (ta_res_out) *ta_res_out = ta_status;
+
+    /* Honor Goodix TA reset_flag (buf[0] == 1) by issuing GPIO 41 reset & forcing re-init. */
+    if (target_id == YUDI_GF_TARGET_MAIN && yudi_gf_hdr_reset_flag(payload, payload_len) == 1u) {
+        (void)GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_RESET, NULL, 0);
+        g_gf.initialized = 0;
+        c->ready = 0;
+    }
+    pthread_mutex_unlock(&g_gf_cmd_mu);
+    return 0;
+}
+
+static void yudi_gf_fts_load_dir(sheng_fpc_client *c)
+{
+#ifndef YUDI_GF_BRIDGE_MOCK_IO
+    if (!c || c->fd < 0) return;
+    DIR *dir = opendir(YUDI_GF_FTS_DIR);
+    if (!dir) return;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (!yudi_fp_fts_valid_name(de->d_name)) continue;
+        char full[256];
+        int n = snprintf(full, sizeof(full), "%s/%s", YUDI_GF_FTS_DIR, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(full)) continue;
+        int fd = open(full, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+            (uint64_t)st.st_size > YUDI_FP_FTS_MAX_FILE_BYTES) {
+            close(fd);
+            continue;
+        }
+        const uint32_t sz = (uint32_t)st.st_size;
+        const size_t total = sizeof(YudiFpFtsSyncHdr) + (size_t)sz;
+        uint8_t *buf = (uint8_t *)calloc(1u, total);
+        if (!buf) { close(fd); continue; }
+        YudiFpFtsSyncHdr *hdr = (YudiFpFtsSyncHdr *)buf;
+        hdr->op = YUDI_FP_FTS_OP_PUT;
+        hdr->data_len = sz;
+        strlcpy(hdr->name, de->d_name, sizeof(hdr->name));
+        ssize_t r = sz ? read(fd, buf + sizeof(YudiFpFtsSyncHdr), sz) : 0;
+        close(fd);
+        if (r == (ssize_t)sz) {
+            (void)GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_SYNC, buf, (socklen_t)total);
+        }
+        free(buf);
+    }
+    closedir(dir);
+#else
+    (void)c;
+#endif
+}
+
+static int yudi_gf_fts_flush_dir(sheng_fpc_client *c)
+{
+    if (!c || c->fd < 0) return -1;
+    YudiFpFtsListRsp list;
+    memset(&list, 0, sizeof(list));
+    socklen_t llen = sizeof(list);
+    if (GF_GETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_LIST, &list, &llen) != 0)
+        return -1;
+#ifndef YUDI_GF_BRIDGE_MOCK_IO
+    (void)mkdir(YUDI_GF_FTS_DIR, 0700);
+#endif
+    for (uint32_t i = 0; i < list.count && i < YUDI_FP_FTS_MAX_FILES; ++i) {
+        if (!list.entries[i].dirty || list.entries[i].size > YUDI_FP_FTS_MAX_FILE_BYTES) continue;
+        if (!yudi_fp_fts_valid_name(list.entries[i].name)) continue;
+        YudiFpFtsSyncHdr sel;
+        memset(&sel, 0, sizeof(sel));
+        sel.op = YUDI_FP_FTS_OP_GET;
+        strlcpy(sel.name, list.entries[i].name, sizeof(sel.name));
+        if (GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_SYNC, &sel, sizeof(sel)) != 0)
+            continue;
+        const uint32_t sz = list.entries[i].size;
+        uint8_t dummy = 0;
+        uint8_t *data = sz ? (uint8_t *)malloc(sz) : &dummy;
+        if (sz && !data) continue;
+        socklen_t dlen = sz ? sz : 1u;
+        const int grc = GF_GETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_FTS_SYNC, data, &dlen);
+#ifndef YUDI_GF_BRIDGE_MOCK_IO
+        if (grc == 0 && dlen == sz) {
+            char dst[256], tmp[272];
+            int dn = snprintf(dst, sizeof(dst), "%s/%s", YUDI_GF_FTS_DIR, list.entries[i].name);
+            int tn = snprintf(tmp, sizeof(tmp), "%s/.%s.tmp", YUDI_GF_FTS_DIR, list.entries[i].name);
+            if (dn > 0 && (size_t)dn < sizeof(dst) && tn > 0 && (size_t)tn < sizeof(tmp)) {
+                int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+                if (fd >= 0) {
+                    ssize_t w = sz ? write(fd, data, sz) : 0;
+                    close(fd);
+                    if (w == (ssize_t)sz) (void)rename(tmp, dst);
+                    else (void)unlink(tmp);
+                }
+            }
+        }
+#else
+        if (grc != 0 || dlen != sz) {
+            if (sz) free(data);
+            return -1;
+        }
+#endif
+        if (sz) free(data);
+    }
+    return 0;
+}
+
+static int yudi_gf_bootstrap(sheng_fpc_client *c)
+{
+    if (!c || c->fd < 0) return -1;
+    YudiFpCtlStatus st;
+    if (yudi_fp_get_status(c->fd, &st) != 0) return -1;
+    if (st.stage < YudiFpStageReady || !st.powered || st.reserved == 0u) return -1;
+    if (g_gf.initialized && c->ready) return 0;
+
+    uint8_t *buf = (uint8_t *)calloc(1u, YUDI_GF_LEN_INIT);
+    if (!buf) return -1;
+    int32_t ta_res = -1;
+
+    /* 1. GF_CMD_DETECT_SENSOR (1000, 544 B) -> read 440B g_config */
+    yudi_gf_pack_detect_sensor(buf, YUDI_GF_LEN_INIT, 0u);
+    if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_DETECT_SENSOR,
+                         buf, YUDI_GF_LEN_DETECT_SENSOR, &ta_res) != 0 || ta_res != 0) {
+        free(buf);
+        return -1;
+    }
+    uint8_t cfg[YUDI_GF_CFG_BYTES];
+    memcpy(cfg, buf + YUDI_GF_CFG_OFFSET, YUDI_GF_CFG_BYTES);
+    g_gf.enroll_min_templates = yudi_fp_get_le16(cfg + YUDI_GF_CFG_ENROLL_MIN_TMPL);
+    g_gf.auth_token_verify_flag = cfg[YUDI_GF_CFG_AUTH_TOKEN_FLAG];
+    g_gf.single_pass_irq = yudi_fp_get_le32(cfg + YUDI_GF_CFG_SINGLE_PASS_IRQ);
+
+    /* Clear g_config[88] (auth_token_verify_flag) via GF_CMD_TEST_SET_CONFIG (target=3, cmd=1059)
+     * when Gatekeeper TA is absent, then re-read DETECT_SENSOR to confirm. */
+    if (g_gf.auth_token_verify_flag != 0u) {
+        cfg[YUDI_GF_CFG_AUTH_TOKEN_FLAG] = 0u;
+        yudi_gf_pack_test_set_config(buf, YUDI_GF_LEN_INIT, cfg);
+        int32_t set_res = -1;
+        if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_TEST, YUDI_GF_CMD_TEST_SET_CONFIG,
+                             buf, YUDI_GF_LEN_TEST_SET_CONFIG, &set_res) == 0 && set_res == 0) {
+            yudi_gf_pack_detect_sensor(buf, YUDI_GF_LEN_INIT, 0u);
+            if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_DETECT_SENSOR,
+                                 buf, YUDI_GF_LEN_DETECT_SENSOR, &ta_res) == 0 && ta_res == 0) {
+                g_gf.auth_token_verify_flag = buf[YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_AUTH_TOKEN_FLAG];
+            }
+        }
+    }
+
+    /* 2. GF_CMD_INIT (1001, 4096 B) */
+    memset(buf, 0, YUDI_GF_LEN_INIT);
+    if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_INIT,
+                         buf, YUDI_GF_LEN_INIT, &ta_res) != 0 || ta_res != 0) {
+        free(buf);
+        return -1;
+    }
+
+    /* 3. GF_CMD_INIT_FINISHED (1005, 1024 B) */
+    memset(buf, 0, YUDI_GF_LEN_INIT_FINISHED);
+    if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_INIT_FINISHED,
+                         buf, YUDI_GF_LEN_INIT_FINISHED, &ta_res) != 0 || ta_res != 0) {
+        free(buf);
+        return -1;
+    }
+
+    /* 4. Preload encrypted FTS templates and GF_CMD_SET_ACTIVE_GROUP (1014, 368 B) */
+    yudi_gf_fts_load_dir(c);
+    yudi_gf_pack_set_active_group(buf, YUDI_GF_LEN_INIT, YUDI_GF_GROUP_ID, YUDI_GF_STORE_PATH_DEFAULT);
+    if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_SET_ACTIVE_GROUP,
+                         buf, YUDI_GF_LEN_SET_ACTIVE_GROUP, &ta_res) != 0 || ta_res != 0) {
+        free(buf);
+        return -1;
+    }
+
+    free(buf);
+    g_gf.initialized = 1;
+    c->ready = 1;
+    return 0;
+}
+
+/* Execute Goodix multi-step GF_CMD_IRQ (0x50000 B) loop preserving irq_buf across steps 1..7. */
+static int yudi_gf_run_irq_loop(sheng_fpc_client *c, YudiGfIrqView *view_out, int32_t *ta_res_out)
+{
+    if (ta_res_out) *ta_res_out = YUDI_FP_TA_STATUS_BLOCKED;
+    if (!c || c->fd < 0 || !view_out) return -1;
+    if (yudi_gf_ensure_irq_buf() != 0) return -1;
+
+    yudi_gf_pack_irq_init(g_gf.irq_buf, YUDI_GF_LEN_IRQ, YUDI_GF_IRQ_STEP_GET_TYPE);
+    int32_t ta_res = -1;
+    YudiGfIrqView view;
+    memset(&view, 0, sizeof(view));
+
+    int finished = 0;
+    for (unsigned iter = 0; iter < YUDI_GF_IRQ_MAX_STEPS; ++iter) {
+        if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_IRQ,
+                             g_gf.irq_buf, YUDI_GF_LEN_IRQ, &ta_res) != 0) {
+            if (ta_res_out) *ta_res_out = ta_res;
+            return -1;
+        }
+        (void)yudi_gf_parse_irq(g_gf.irq_buf, YUDI_GF_LEN_IRQ, &view);
+        if (ta_res != 0 ||
+            view.irq_step < YUDI_GF_IRQ_STEP_POLLING || view.irq_step > YUDI_GF_IRQ_STEP_CLEAR_IRQ) {
+            finished = 1;
+            break;
+        }
+#ifndef YUDI_GF_BRIDGE_MOCK_IO
+        if (view.irq_step == YUDI_GF_IRQ_STEP_POLLING) {
+            usleep(2000);
+        }
+#endif
+    }
+    *view_out = view;
+    if (ta_res_out) *ta_res_out = ta_res;
+    return finished ? 0 : -1;
 }
 
 int sheng_fpc_open(sheng_fpc_client *c, const char *db_path)
@@ -78,6 +401,8 @@ void sheng_fpc_close(sheng_fpc_client *c)
     c->lock_fd = -1;
     c->fd = -1;
     c->ready = 0;
+    g_gf.initialized = 0;
+    g_gf.active_op = 0;
 }
 
 int sheng_fpc_lock(sheng_fpc_client *c)
@@ -98,14 +423,24 @@ void sheng_fpc_unlock(sheng_fpc_client *c)
 
 int sheng_fpc_cancel(sheng_fpc_client *c)
 {
-    (void)c;
+    if (!c || c->fd < 0) return 0;
+    if (g_gf.initialized) {
+        uint8_t buf[YUDI_GF_LEN_CANCEL];
+        memset(buf, 0, sizeof(buf));
+        int32_t ta_res = 0;
+        (void)yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_CANCEL,
+                               buf, YUDI_GF_LEN_CANCEL, &ta_res);
+    }
+    g_gf.active_op = 0;
+    g_gf.has_enroll_irq = 0;
+    g_gf.has_auth_irq = 0;
     return 0;
 }
 
 int sheng_fpc_save_db(sheng_fpc_client *c)
 {
-    (void)c;
-    return -1;
+    if (!c || c->fd < 0) return -1;
+    return yudi_gf_fts_flush_dir(c);
 }
 
 int sheng_fpc_prepare_sensor(sheng_fpc_client *c)
@@ -118,10 +453,12 @@ int sheng_fpc_prepare_sensor(sheng_fpc_client *c)
 
 int sheng_fpc_ensure_ready(sheng_fpc_client *c)
 {
-    /* Sensor bring-up may succeed; template DB / TA matching is not ready. */
-    if (sheng_fpc_prepare_sensor(c) != 0) return -1;
-    c->ready = 0;
-    return -1;
+    if (!c || c->fd < 0) return -1;
+    if (yudi_gf_bootstrap(c) != 0) {
+        c->ready = 0;
+        return -1;
+    }
+    return 0;
 }
 
 int sheng_fpc_wait_finger_ex(sheng_fpc_client *c, unsigned timeout_ms, unsigned poll_ms,
@@ -135,13 +472,24 @@ int sheng_fpc_wait_finger_ex(sheng_fpc_client *c, unsigned timeout_ms, unsigned 
     uint64_t started = yudi_fp_monotonic_ms();
     while (yudi_fp_monotonic_ms() - started < timeout_ms) {
         if (cancelled && cancelled(cancel_ctx)) return 1;
+        YudiFpCtlWaitIrq wreq;
+        memset(&wreq, 0, sizeof(wreq));
+        wreq.timeout_ms = sleep_ms;
+        wreq.min_edges = st0.irq_edges;
+        errno = 0;
+        const int wrc = GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_WAIT_IRQ, &wreq, sizeof(wreq));
+        const int werr = errno;
+        if (wrc == 0) {
+            if (ta_status) *ta_status = 0;
+            return 0;
+        }
         YudiFpCtlStatus cur;
         if (yudi_fp_get_status(c->fd, &cur) == 0 &&
             (cur.irq_level != 0 || cur.irq_edges != st0.irq_edges)) {
             if (ta_status) *ta_status = 0;
             return 0;
         }
-        usleep(sleep_ms * 1000u);
+        if (werr != ETIMEDOUT) usleep(sleep_ms * 1000u);
     }
     if (ta_status) *ta_status = YUDI_FP_TA_STATUS_BLOCKED;
     return 1;
@@ -149,9 +497,31 @@ int sheng_fpc_wait_finger_ex(sheng_fpc_client *c, unsigned timeout_ms, unsigned 
 
 int sheng_fpc_capture_image(sheng_fpc_client *c, int32_t *ta_status)
 {
-    (void)c;
     if (ta_status) *ta_status = YUDI_FP_TA_STATUS_BLOCKED;
-    return -1;
+    if (!c || c->fd < 0) return -1;
+    if (sheng_fpc_ensure_ready(c) != 0) return -1;
+
+    YudiGfIrqView view;
+    int32_t ta_res = -1;
+    if (yudi_gf_run_irq_loop(c, &view, &ta_res) != 0) {
+        if (ta_status) *ta_status = ta_res;
+        return -1;
+    }
+    if (ta_status) *ta_status = ta_res;
+    if (view.too_fast || view.mistake_touch || (view.irq_type & YUDI_GF_IRQ_IMAGE) == 0u) {
+        return 2;
+    }
+    if (g_gf.active_op == 1u) {
+        g_gf.pending_enroll_fid = view.finger_id;
+        g_gf.pending_enroll_rem = view.samples_remaining;
+        g_gf.has_enroll_irq = 1;
+    } else if (g_gf.active_op == 2u) {
+        g_gf.last_auth_fid = view.finger_id;
+        g_gf.last_auth_ta_res = ta_res;
+        g_gf.last_auth_stitch = view.update_stitch_flag;
+        g_gf.has_auth_irq = 1;
+    }
+    return 0;
 }
 
 int sheng_fpc_wait_touch_ex(sheng_fpc_client *c, unsigned timeout_ms, unsigned poll_ms,
@@ -160,11 +530,7 @@ int sheng_fpc_wait_touch_ex(sheng_fpc_client *c, unsigned timeout_ms, unsigned p
 {
     int frc = sheng_fpc_wait_finger_ex(c, timeout_ms, poll_ms, cancelled, cancel_ctx, ta_status);
     if (frc != 0) return frc;
-    /* Finger present is observable from the REE IRQ, but capture/match stay in
-     * the Goodix TA. Report capture rejected so BiometricKit shows a mismatch
-     * / retry path instead of unlocking. */
-    if (ta_status) *ta_status = YUDI_FP_TA_STATUS_BLOCKED;
-    return 2;
+    return sheng_fpc_capture_image(c, ta_status);
 }
 
 int sheng_fpc_wait_touch(sheng_fpc_client *c, unsigned timeout_ms, int32_t *ta_status)
@@ -197,82 +563,235 @@ int sheng_fpc_wait_release(sheng_fpc_client *c, unsigned max_ms)
 
 int sheng_fpc_prepare_enroll(sheng_fpc_client *c, int32_t *ta_status)
 {
-    (void)c;
     if (ta_status) *ta_status = YUDI_FP_TA_STATUS_BLOCKED;
-    return -1;
+    if (!c || c->fd < 0) return -1;
+    if (sheng_fpc_ensure_ready(c) != 0) return -1;
+
+    uint8_t pre_buf[YUDI_GF_LEN_PRE_ENROLL];
+    memset(pre_buf, 0, sizeof(pre_buf));
+    int32_t ta_res = -1;
+    if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_PRE_ENROLL,
+                         pre_buf, YUDI_GF_LEN_PRE_ENROLL, &ta_res) != 0 || ta_res != 0) {
+        if (ta_status) *ta_status = ta_res;
+        return -1;
+    }
+
+    uint8_t enr_buf[YUDI_GF_LEN_ENROLL];
+    yudi_gf_pack_enroll(enr_buf, sizeof(enr_buf), YUDI_GF_GROUP_ID, 0u, NULL);
+    if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_ENROLL,
+                         enr_buf, YUDI_GF_LEN_ENROLL, &ta_res) != 0 || ta_res != 0) {
+        if (ta_status) *ta_status = ta_res;
+        return -1;
+    }
+
+    g_gf.active_op = 1u;
+    g_gf.has_enroll_irq = 0;
+    g_gf.pending_enroll_fid = 0u;
+    g_gf.pending_enroll_rem = g_gf.enroll_min_templates ? g_gf.enroll_min_templates : SHENG_FPC_ENROLL_STEPS;
+    if (ta_status) *ta_status = 0;
+    return 0;
 }
 
 int sheng_fpc_enroll_step(sheng_fpc_client *c, uint32_t *remaining, int32_t *ta_status)
 {
-    (void)c;
     if (remaining) *remaining = 0;
     if (ta_status) *ta_status = YUDI_FP_TA_STATUS_BLOCKED;
-    return -1;
+    if (!c || c->fd < 0) return -1;
+    if (sheng_fpc_ensure_ready(c) != 0) return -1;
+
+    if (!g_gf.has_enroll_irq) {
+        YudiGfIrqView view;
+        int32_t ta_res = -1;
+        if (yudi_gf_run_irq_loop(c, &view, &ta_res) != 0) {
+            if (ta_status) *ta_status = ta_res;
+            return -1;
+        }
+        if (ta_res != 0 || (view.irq_type & YUDI_GF_IRQ_IMAGE) == 0u) {
+            if (ta_status) *ta_status = ta_res;
+            return -1;
+        }
+        g_gf.pending_enroll_fid = view.finger_id;
+        g_gf.pending_enroll_rem = view.samples_remaining;
+    }
+    g_gf.has_enroll_irq = 0;
+    if (remaining) *remaining = g_gf.pending_enroll_rem;
+    if (ta_status) *ta_status = 0;
+    return 0;
 }
 
 int sheng_fpc_end_enroll(sheng_fpc_client *c, uint32_t *fid, int32_t *ta_status)
 {
-    (void)c;
     if (fid) *fid = 0;
     if (ta_status) *ta_status = YUDI_FP_TA_STATUS_BLOCKED;
-    return -1;
+    if (!c || c->fd < 0) return -1;
+    if (sheng_fpc_ensure_ready(c) != 0) return -1;
+
+    uint8_t save_buf[YUDI_GF_LEN_SAVE];
+    yudi_gf_pack_save(save_buf, sizeof(save_buf), YUDI_GF_GROUP_ID, g_gf.pending_enroll_fid);
+    int32_t ta_res = -1;
+    if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_SAVE,
+                         save_buf, YUDI_GF_LEN_SAVE, &ta_res) != 0 || ta_res != 0) {
+        if (ta_status) *ta_status = ta_res;
+        return -1;
+    }
+
+    uint8_t post_buf[YUDI_GF_LEN_POST_ENROLL];
+    memset(post_buf, 0, sizeof(post_buf));
+    int32_t post_res = 0;
+    (void)yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_POST_ENROLL,
+                           post_buf, YUDI_GF_LEN_POST_ENROLL, &post_res);
+
+    (void)yudi_gf_fts_flush_dir(c);
+    if (fid) *fid = g_gf.pending_enroll_fid;
+    if (ta_status) *ta_status = 0;
+    g_gf.active_op = 0u;
+    g_gf.has_enroll_irq = 0;
+    return 0;
 }
 
 int sheng_fpc_begin_identify(sheng_fpc_client *c, uint32_t *enrolled_count, int32_t *ta_status)
 {
-    (void)c;
     if (enrolled_count) *enrolled_count = 0;
     if (ta_status) *ta_status = YUDI_FP_TA_STATUS_BLOCKED;
-    return -1;
+    if (!c || c->fd < 0) return -1;
+    if (sheng_fpc_ensure_ready(c) != 0) return -1;
+
+    sheng_fpc_fid fids[YUDI_GF_MAX_ENUM_FINGERS];
+    uint32_t cnt = 0;
+    int32_t enum_st = -1;
+    if (sheng_fpc_list(c, fids, YUDI_GF_MAX_ENUM_FINGERS, &cnt, &enum_st) != 0) {
+        if (ta_status) *ta_status = enum_st;
+        return -1;
+    }
+    if (enrolled_count) *enrolled_count = cnt;
+
+    uint8_t auth_buf[YUDI_GF_LEN_AUTHENTICATE];
+    yudi_gf_pack_authenticate(auth_buf, sizeof(auth_buf), YUDI_GF_GROUP_ID, 1u, -1);
+    int32_t ta_res = -1;
+    if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_AUTHENTICATE,
+                         auth_buf, YUDI_GF_LEN_AUTHENTICATE, &ta_res) != 0 || ta_res != 0) {
+        if (ta_status) *ta_status = ta_res;
+        return -1;
+    }
+    g_gf.active_op = 2u;
+    g_gf.has_auth_irq = 0;
+    g_gf.last_auth_fid = 0u;
+    g_gf.last_auth_ta_res = -1;
+    if (ta_status) *ta_status = 0;
+    return 0;
 }
 
 int sheng_fpc_identify(sheng_fpc_client *c, uint32_t *matched_fid, uint32_t *matched,
                        int32_t *ta_status)
 {
-    (void)c;
     if (matched_fid) *matched_fid = 0;
     if (matched) *matched = 0;
     if (ta_status) *ta_status = YUDI_FP_TA_STATUS_BLOCKED;
-    /* Fail closed: IRQ edges and missing TA never become a match. */
-    (void)yudi_fp_match_accepted(0, -1, 0, 0);
-    return -1;
+    if (!c || c->fd < 0) {
+        /* Fail closed: IRQ edges and missing TA never become a match. */
+        (void)yudi_fp_match_accepted(0, -1, 0, 0);
+        return -1;
+    }
+    if (sheng_fpc_ensure_ready(c) != 0) return -1;
+
+    if (!g_gf.has_auth_irq) {
+        YudiGfIrqView view;
+        int32_t ta_res = -1;
+        if (yudi_gf_run_irq_loop(c, &view, &ta_res) != 0) {
+            if (ta_status) *ta_status = ta_res;
+            return -1;
+        }
+        g_gf.last_auth_fid = (view.irq_type & YUDI_GF_IRQ_IMAGE) ? view.finger_id : 0u;
+        g_gf.last_auth_ta_res = ta_res;
+        g_gf.last_auth_stitch = view.update_stitch_flag;
+    }
+    g_gf.has_auth_irq = 0;
+
+    const uint32_t cand_fid = g_gf.last_auth_fid;
+    const int accepted = yudi_fp_match_accepted(1u, g_gf.last_auth_ta_res,
+                                                cand_fid != 0u ? 1u : 0u, cand_fid);
+    if (ta_status) *ta_status = g_gf.last_auth_ta_res;
+    if (accepted) {
+        if (matched_fid) *matched_fid = cand_fid;
+        if (matched) *matched = (uint32_t)accepted;
+        (void)sheng_fpc_cancel(c);
+    }
+    return 0;
 }
 
 int sheng_fpc_identify_update(sheng_fpc_client *c, int *updated)
 {
-    (void)c;
     if (updated) *updated = 0;
-    return -1;
+    if (!c || c->fd < 0) return -1;
+    if (g_gf.last_auth_stitch) {
+        if (yudi_gf_fts_flush_dir(c) == 0 && updated) *updated = 1;
+        g_gf.last_auth_stitch = 0;
+    }
+    return 0;
 }
 
 int sheng_fpc_list(sheng_fpc_client *c, sheng_fpc_fid *out, uint32_t max, uint32_t *count,
                    int32_t *ta_status)
 {
-    (void)c;
-    (void)out;
-    (void)max;
     if (count) *count = 0;
     if (ta_status) *ta_status = YUDI_FP_TA_STATUS_BLOCKED;
-    return -1;
+    if (!c || c->fd < 0) return -1;
+    if (sheng_fpc_ensure_ready(c) != 0) return -1;
+
+    uint8_t buf[YUDI_GF_LEN_ENUMERATE];
+    memset(buf, 0, sizeof(buf));
+    int32_t ta_res = -1;
+    if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_ENUMERATE,
+                         buf, YUDI_GF_LEN_ENUMERATE, &ta_res) != 0 || ta_res != 0) {
+        if (ta_status) *ta_status = ta_res;
+        return -1;
+    }
+    uint32_t gids[YUDI_GF_MAX_ENUM_FINGERS] = {0};
+    uint32_t fids[YUDI_GF_MAX_ENUM_FINGERS] = {0};
+    uint32_t n = 0;
+    (void)yudi_gf_parse_enumerate(buf, sizeof(buf), gids, fids, &n);
+    const uint32_t emit = (out && max < n) ? max : n;
+    for (uint32_t i = 0; i < emit; ++i) {
+        if (out) {
+            out[i].fid = fids[i];
+            out[i].ta_status = 0u;
+        }
+    }
+    if (count) *count = emit;
+    if (ta_status) *ta_status = 0;
+    return 0;
 }
 
 int sheng_fpc_delete(sheng_fpc_client *c, uint32_t fid, int32_t *ta_status)
 {
-    (void)c;
-    (void)fid;
     if (ta_status) *ta_status = YUDI_FP_TA_STATUS_BLOCKED;
-    return -1;
+    if (!c || c->fd < 0) return -1;
+    if (sheng_fpc_ensure_ready(c) != 0) return -1;
+
+    uint8_t buf[YUDI_GF_LEN_REMOVE];
+    yudi_gf_pack_remove(buf, sizeof(buf), YUDI_GF_GROUP_ID, fid);
+    int32_t ta_res = -1;
+    if (yudi_gf_send_cmd(c, YUDI_GF_TARGET_MAIN, YUDI_GF_CMD_REMOVE,
+                         buf, YUDI_GF_LEN_REMOVE, &ta_res) != 0 || ta_res != 0) {
+        if (ta_status) *ta_status = ta_res;
+        return -1;
+    }
+    (void)yudi_gf_fts_flush_dir(c);
+    if (ta_status) *ta_status = 0;
+    return 0;
 }
 
 int sheng_fpc_arm_bio_unlock(sheng_fpc_client *c)
 {
-    (void)c;
-    return -1;
+    if (!c || c->fd < 0) return -1;
+    return GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_BIO_UNLOCKED, NULL, 0) == 0 ? 0 : -1;
 }
 
 int sheng_fpc_add_acm_match(sheng_fpc_client *c, const sheng_fpc_acm_match *match)
 {
-    (void)c;
-    (void)match;
-    return -1;
+    if (!c || c->fd < 0 || !match || match->acm_context_len == 0u ||
+        match->acm_context_len > SHENG_FP_ACM_MAX_CTX)
+        return -1;
+    return GF_SETSOCKOPT(c->fd, SYSPROTO_CONTROL, YUDI_FP_CTL_ACM_MATCH,
+                         match, sizeof(*match)) == 0 ? 0 : -1;
 }

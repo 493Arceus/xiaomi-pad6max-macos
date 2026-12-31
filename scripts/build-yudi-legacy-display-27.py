@@ -1403,9 +1403,25 @@ compile_cpp(KITS / 'YudiTouchProbe.cpp', HID_OUT / 'YudiTouchProbe.o', ('-I', st
 require((KITS / 'YudiFingerprintProbe.cpp').is_file(), 'missing package/YudiFingerprintProbe.cpp')
 require((KITS / 'YudiFingerprint.h').is_file(), 'missing package/YudiFingerprint.h')
 require(not (KITS / 'FingerprintProbe.cpp').is_file(), 'sheng FingerprintProbe.cpp must not be staged on yudi')
+def parse_macho_data_bss_bytes(size_m_output: str) -> int:
+    total = 0
+    for line in size_m_output.splitlines():
+        s = line.strip()
+        if s.startswith((
+            'Section (__DATA, __data):', 'Section (__DATA, __bss):', 'Section (__DATA, __common):',
+            'Section __data:', 'Section __bss:', 'Section __common:',
+        )):
+            total += int(s.split(':', 1)[1].strip().split()[0])
+    return total
+
+
 compile_cpp(KITS / 'YudiFingerprintProbe.cpp', HID_OUT / 'YudiFingerprintProbe.o',
             ('-I', str(KITS), '-DXNU_TARGET_OS_OSX=1', '-mgeneral-regs-only', '-Oz'))
-print('Fingerprint: compiled yudi Goodix REE probe (fingerprint=1, SPI/TA fail-closed)')
+# Hard gate: Track B static .data + .bss in YudiFingerprintProbe.o MUST stay 0 < bytes < 2,048 B.
+fp_size_out = run([llvm / 'llvm-size', '-m', HID_OUT / 'YudiFingerprintProbe.o'], text=True)
+fp_data_bss = parse_macho_data_bss_bytes(fp_size_out)
+require(0 < fp_data_bss < 2048, f'YudiFingerprintProbe.o static .data+.bss={fp_data_bss} B (expected 0 < bytes < 2048)')
+print(f'Fingerprint: compiled yudi Goodix QTEE/gfyudi probe (fingerprint=1, static .data+.bss={fp_data_bss} B < 2048 B)')
 btn_src = HID_OUT / 'ButtonProbe.cpp'
 btn_txt = apply_replacements((KITS / 'ButtonProbe.cpp').read_text(), BTN_REPLS, 'ButtonProbe.cpp')
 btn_src.write_text(btn_txt)
@@ -1741,20 +1757,62 @@ require('r[q->box / 4] = QCOM_QMP_MESSAGE;\n    kick(q);' in qmp_c, 'QcomQmp.c m
     'r[q->box / 4] = QCOM_QMP_MESSAGE;\n    kick(q);',
     'r[q->box / 4] = QCOM_QMP_MESSAGE;\n    barrier();\n    (void)r[q->box / 4];\n    kick(q);', 1))
 
-# Patch AdspFirmware.c with read-only yudi_modem_probe() to inspect QCA6490/WCN6855 firmware paths in modem_a FAT
+# Patch AdspFirmware.c with IOLock serialization around gPart/gVolume (shared concurrently at boot
+# by AdspProbe, YudiWifiPlatform, YudiUsbCdc, and YudiFingerprintProbe) + yudi_modem_probe/read_file.
 fw_c = (KITS / 'AdspFirmware.c').read_text()
+require('#include <IOKit/IOLib.h>' in fw_c, 'AdspFirmware.c missing IOLib.h include')
+fw_c = fw_c.replace(
+    '#include <IOKit/IOLib.h>',
+    '#include <IOKit/IOLib.h>\n#include <IOKit/IOLocks.h>\n\n'
+    'static IOLock *gFwModemLock;\n'
+    'static IOLock *fwModemGetLock(void)\n'
+    '{\n'
+    '    IOLock *l = __atomic_load_n(&gFwModemLock, __ATOMIC_ACQUIRE);\n'
+    '    while (!l) {\n'
+    '        IOLock *c = IOLockAlloc();\n'
+    '        if (!c) { IOSleep(1); continue; }\n'
+    '        if (__atomic_compare_exchange_n(&gFwModemLock, &l, c, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) l = c;\n'
+    '        else IOLockFree(c);\n'
+    '    }\n'
+    '    return l;\n'
+    '}\n'
+    'static void fwModemLock(void) { IOLockLock(fwModemGetLock()); }\n'
+    'static void fwModemUnlock(void) { IOLockUnlock(__atomic_load_n(&gFwModemLock, __ATOMIC_ACQUIRE)); }',
+    1,
+)
+require('error = openModem(path + 6, &fw->modem, size);' in fw_c, 'AdspFirmware.c missing openModem call')
+fw_c = fw_c.replace(
+    'error = openModem(path + 6, &fw->modem, size);',
+    'fwModemLock(); error = openModem(path + 6, &fw->modem, size); fwModemUnlock();',
+    1,
+)
+require('if (fw->modem) return qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length) ? EIO : 0;' in fw_c,
+        'AdspFirmware.c missing qcom_mdt_split_read call')
+fw_c = fw_c.replace(
+    'if (fw->modem) return qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length) ? EIO : 0;',
+    'if (fw->modem) { fwModemLock(); int mrc = qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length) ? EIO : 0; fwModemUnlock(); return mrc; }',
+    1,
+)
+require('if (fw->modem) IOFreeType(fw->modem, struct modem_image);' in fw_c, 'AdspFirmware.c missing modem close')
+fw_c = fw_c.replace(
+    'if (fw->modem) IOFreeType(fw->modem, struct modem_image);',
+    'if (fw->modem) { fwModemLock(); IOFreeType(fw->modem, struct modem_image); fwModemUnlock(); }',
+    1,
+)
 fw_c += '''
 int yudi_modem_probe(char *out, size_t cap)
 {
     if (!out || !cap) return -22;
     out[0] = 0;
+    fwModemLock();
     int rc = mountPartition();
-    if (rc) { snprintf(out, cap, "mount fail rc=%d", rc); return rc; }
+    if (rc) { fwModemUnlock(); snprintf(out, cap, "mount fail rc=%d", rc); return rc; }
     static const char *const kPaths[] = {
         "image/qca6490/amss20.bin", "image/qca6490/amss.bin", "image/qca6490/m3.bin",
         "image/qca6490/regdb.bin", "image/qca6490/bdwlan.elf", "image/qca6490/board-2.bin",
         "image/amss20.bin", "image/amss.bin", "image/m3.bin", "image/regdb.bin",
-        "image/bdwlan.elf", "image/wlanmdsp.mbn", "image/adsp.mdt", "image/cdsp.mdt"
+        "image/bdwlan.elf", "image/wlanmdsp.mbn", "image/adsp.mdt", "image/cdsp.mdt",
+        "image/gfyudi.mdt"
     };
     size_t pos = 0;
     int found = 0;
@@ -1768,7 +1826,8 @@ int yudi_modem_probe(char *out, size_t cap)
             }
         }
     }
-    if (!found) snprintf(out, cap, "none of 13 known paths found");
+    fwModemUnlock();
+    if (!found) snprintf(out, cap, "none of 15 known paths found");
     return found > 0 ? 0 : -2;
 }
 
@@ -1777,18 +1836,21 @@ int yudi_modem_read_file(const char *relpath, uint8_t **data, size_t *size)
     if (!relpath || !data || !size) return -22;
     *data = NULL;
     *size = 0;
+    fwModemLock();
     int rc = mountPartition();
-    if (rc) return -rc;
+    if (rc) { fwModemUnlock(); return -rc; }
     FatFile f;
     rc = fat_open(gVolume, relpath, &f);
-    if (rc != FatOk) return -2;
-    if (f.directory || !f.size || f.size > 16u * 1024u * 1024u) return -22;
+    if (rc != FatOk) { fwModemUnlock(); return -2; }
+    if (f.directory || !f.size || f.size > 16u * 1024u * 1024u) { fwModemUnlock(); return -22; }
     uint8_t *buf = IOMallocData(f.size);
-    if (!buf) return -12;
+    if (!buf) { fwModemUnlock(); return -12; }
     if (fat_read(gVolume, &f, 0, buf, f.size) != FatOk) {
+        fwModemUnlock();
         IOFreeData(buf, f.size);
         return -5;
     }
+    fwModemUnlock();
     *data = buf;
     *size = f.size;
     return 0;
@@ -1857,6 +1919,12 @@ compile_c(ADSP_OUT / 'QcomQmp.c', ADSP_OUT / 'QcomQmp.o', extra=('-I', str(ADSP_
 adsp_c_objs.append(ADSP_OUT / 'QcomQmp.o')
 compile_c(ADSP_OUT / 'AdspFirmware.c', ADSP_OUT / 'AdspFirmware.o', 'bsd/DEVELOPMENT/kern_exec.o.json', extra=('-I', str(KITS)))
 adsp_c_objs.append(ADSP_OUT / 'AdspFirmware.o')
+compile_c(KITS / 'ShengScm.c', ADSP_OUT / 'ShengScm.o', 'bsd/DEVELOPMENT/kern_exec.o.json', extra=('-I', str(KITS)))
+adsp_c_objs.append(ADSP_OUT / 'ShengScm.o')
+scm_size_out = run([llvm / 'llvm-size', '-m', ADSP_OUT / 'ShengScm.o'], text=True)
+scm_data_bss = parse_macho_data_bss_bytes(scm_size_out)
+require(0 < fp_data_bss + scm_data_bss < 2048,
+        f'Track B static .data+.bss={fp_data_bss + scm_data_bss} B (YudiFingerprintProbe={fp_data_bss}, ShengScm={scm_data_bss}) >= 2048 B')
 
 # Track 4 (opt-in bluetooth=1): SM8475 WCN6855 Bluetooth on QUP2 SE5 (hsuart0@0x894000, SPI 587/INTID 619, SID 0x483)
 bt_objs = build_bluetooth(
