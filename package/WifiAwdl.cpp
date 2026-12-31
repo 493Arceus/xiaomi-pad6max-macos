@@ -286,7 +286,7 @@ void onAwdlRxFlush(void) {
   }
 }
 
-void onAwdlRx(const uint8_t *eth, size_t len) {
+void onAwdlRxCsum(const uint8_t *eth, size_t len, int hw_csum_ok) {
   if (!eth || len < 14 || len > 1514) { gAwdlRxDrop++; return; }
   ifnet_t ifp = sheng_ethernet_awdl_ifnet();
   if (!ifp) { gAwdlRxDrop++; return; }
@@ -295,14 +295,11 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
   constexpr unsigned kBatchSize = 64u;
   mbuf_t m = nullptr;
 
-  if (gAwdlRxLock) {
-    IOLockLock(gAwdlRxLock);
-    if (gAwdlRxSpare) {
-      m = gAwdlRxSpare;
-      gAwdlRxSpare = mbuf_nextpkt(m);
-      mbuf_setnextpkt(m, nullptr);
-    }
-    IOLockUnlock(gAwdlRxLock);
+  /* gAwdlRxSpare is worker-exclusive (single ath11k NAPI/worker thread). */
+  if (gAwdlRxSpare) {
+    m = gAwdlRxSpare;
+    gAwdlRxSpare = mbuf_nextpkt(m);
+    mbuf_setnextpkt(m, nullptr);
   }
   if (!m) {
     unsigned int maxchunks = 1;
@@ -312,15 +309,11 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
       mbuf_t rest = mbuf_nextpkt(batch);
       mbuf_setnextpkt(m, nullptr);
       if (rest) {
-        if (gAwdlRxLock) {
-          IOLockLock(gAwdlRxLock);
-          if (!gAwdlRxSpare) {
-            gAwdlRxSpare = rest;
-            rest = nullptr;
-          }
-          IOLockUnlock(gAwdlRxLock);
+        if (!gAwdlRxSpare) {
+          gAwdlRxSpare = rest;
+        } else {
+          mbuf_freem_list(rest);
         }
-        if (rest) mbuf_freem_list(rest);
       }
     } else {
       maxchunks = 1;
@@ -354,6 +347,15 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
     return;
   }
   mbuf_pkthdr_setlen(m, len);
+  if (hw_csum_ok != 0 && len >= 14u + 40u + 8u &&
+      eth[12] == 0x86u && eth[13] == 0xddu &&
+      (eth[14] >> 4) == 6u && (eth[20] == 6u || eth[20] == 17u)) {
+    const size_t minL4 = (eth[20] == 6u) ? 20u : 8u;
+    const size_t ip6Plen = (static_cast<size_t>(eth[18]) << 8) | eth[19];
+    if (ip6Plen >= minL4 && len == 14u + 40u + ip6Plen) {
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffffu);
+    }
+  }
   mbuf_setnextpkt(m, nullptr);
 
   mbuf_t flushHead = nullptr;
@@ -382,6 +384,10 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
     const unsigned delivered = sheng_receive_awdl_batch(flushHead);
     if (delivered < flushCount) gAwdlRxDrop += (flushCount - delivered);
   }
+}
+
+void onAwdlRx(const uint8_t *eth, size_t len) {
+  onAwdlRxCsum(eth, len, 0);
 }
 
 void onAwdlStateChanged(const struct nw_wifi_awdl_status *status) {
@@ -716,9 +722,11 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
 
   gAwdlRxLock = IOLockAlloc();
   nw_wifi_awdl_set_rx_flush(onAwdlRxFlush);
+  nw_wifi_awdl_set_rx_csum_hook(onAwdlRxCsum);
   nw_wifi_awdl_set_events(&kAwdlDriverEvents);
   if (!sheng_ethernet_awdl_attach(awdlOutput, awdlIoctlRequest, awdlKernelRequest)) {
     sheng_ethernet_awdl_set_mac_handler(nullptr);
+    nw_wifi_awdl_set_rx_csum_hook(nullptr);
     nw_wifi_awdl_set_rx_flush(nullptr);
     if (gAwdlRxLock) { IOLockFree(gAwdlRxLock); gAwdlRxLock = nullptr; }
     if (gAwdlNodes) IOFreeData(gAwdlNodes, sizeof(*gAwdlNodes));

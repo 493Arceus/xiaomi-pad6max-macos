@@ -107,6 +107,8 @@ extern "C" {
 #endif
 int nw_wifi_awdl_tx_iov(const struct yudi_awdl_iov *iov, size_t iov_cnt, size_t total_len);
 void nw_wifi_awdl_set_rx_flush(void (*flush_fn)(void));
+typedef void (*nw_wifi_awdl_rx_csum_fn)(const uint8_t *eth, size_t len, int hw_csum_ok);
+void nw_wifi_awdl_set_rx_csum_hook(nw_wifi_awdl_rx_csum_fn fn);
 uint32_t nw_wifi_awdl_next_wait_us(uint32_t default_us);
 int nw_wifi_awdl_diag_text(char *out, size_t cap);
 int nw_wifi_awdl_rxcfg(int set, int val);
