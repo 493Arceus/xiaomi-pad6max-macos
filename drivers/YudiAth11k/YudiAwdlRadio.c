@@ -82,15 +82,16 @@ enum {
     YUDI_AWDL_HWDP_SWEEP_PERIOD_MS = 4500,
     YUDI_AWDL_HWDP_SWEEP_DUR_MS = 180,
     YUDI_AWDL_RXCFG_NO_TDLS_WMI = 0x0004,
-    YUDI_AWDL_RXCFG_PEER_DEFAULT = 0x0008,
+    YUDI_AWDL_RXCFG_TDLS_ACTIVE = 0x0008,
     YUDI_AWDL_RXCFG_NO_HWDP = 0x0010,
     YUDI_AWDL_RXCFG_HWDP_RAW = 0x0020,
     YUDI_AWDL_RXCFG_WMI_ADDBA = 0x0040,
     YUDI_AWDL_RXCFG_NO_SW_ADDBA = 0x0080,
-    YUDI_AWDL_RXCFG_TCL_PEER_META = 0x0400,
+    YUDI_AWDL_RXCFG_WMI_AMPDU_FORCE = 0x0400,
     YUDI_AWDL_RXCFG_TCL_ADDRY = 0x0800,
     YUDI_AWDL_RXCFG_BA256_TXOP = 0x8000,
     YUDI_AWDL_RXCFG_NO_FP_ACT = 0x10000,
+    YUDI_AWDL_RXCFG_FP_ACT_ONLY = 0x20000,
     YUDI_AWDL_RXCFG_HWDP_SIG_MASK = (0x0004 | 0x0008 | 0x0040 | 0x0400 | 0x0800 | 0x8000),
 };
 
@@ -167,7 +168,7 @@ struct yudi_awdl_runtime {
     int p2p_added;
 
     int rx_filter_mode;
-    int rx_filter_nofp;
+    int rx_filter_act_cfg;
     int roc_active;
     int roc_ready;
     int cancel_req;
@@ -410,6 +411,56 @@ static struct ieee80211_channel *find_chan(struct ieee80211_hw *hw, uint32_t mhz
     return 0;
 }
 
+static void cancel_roc_worker(struct yudi_awdl_runtime *rt);
+
+static void teardown_p2p_vif_worker(struct yudi_awdl_runtime *rt)
+{
+    if (!rt || !rt->p2p_vif || !rt->p2p_added) {
+        return;
+    }
+    struct ieee80211_hw *hw = nw_wifi_hw();
+    const struct ieee80211_ops *ops = nw_wifi_ops();
+    int had_roc = 0;
+    int bt_off = 0;
+    void (*bt_cb)(int) = 0;
+
+    awdl_lock();
+    if (rt->roc_active) {
+        had_roc = 1;
+        rt->roc_active = 0;
+        rt->roc_ready = 0;
+        rt->have_roc_end = 1;
+        rt->last_roc_end_ms = awdl_now_ms();
+        rt->last_roc_dwell_ms = rt->roc_dwell_ms;
+    }
+    __atomic_store_n(&rt->scan_ev_foreign, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->scan_ev_complete, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->scan_ev_error, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_awdl_active_roc_freq, 0u, __ATOMIC_RELEASE);
+    if (rt->bt_coex_ch6) {
+        rt->bt_coex_ch6 = 0;
+        bt_off = 1;
+        bt_cb = g_ev.bt_coex_changed;
+    }
+    awdl_unlock();
+
+    if (had_roc) {
+        cancel_roc_worker(rt);
+    }
+    if (bt_off && bt_cb) {
+        bt_cb(0);
+    }
+
+    nw_wifi_vif_del(rt->p2p_vif);
+    if (hw && ops && ops->remove_interface) {
+        ops->remove_interface(hw, rt->p2p_vif);
+    }
+    rt->p2p_added = 0;
+    rt->p2p_vdev_id = -1;
+    __atomic_store_n(&g_awdl_p2p_vdev_id, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->wmi_tx_inflight, 0u, __ATOMIC_RELEASE);
+}
+
 /* Lazily create and reuse one NL80211_IFTYPE_P2P_DEVICE vif on wifiWorker. */
 static struct ieee80211_vif *ensure_p2p_vif_worker(struct yudi_awdl_runtime *rt)
 {
@@ -422,31 +473,23 @@ static struct ieee80211_vif *ensure_p2p_vif_worker(struct yudi_awdl_runtime *rt)
         if (memcmp(rt->p2p_vif->addr, rt->proto.self_mac, 6) == 0) {
             return rt->p2p_vif;
         }
-        /* MAC changed via mac_override: re-add P2P_DEVICE vif cleanly with new address. */
-        nw_wifi_vif_del(rt->p2p_vif);
-        if (ops->remove_interface) {
-            ops->remove_interface(hw, rt->p2p_vif);
-        }
-        rt->p2p_added = 0;
-        rt->p2p_vdev_id = -1;
-        __atomic_store_n(&g_awdl_p2p_vdev_id, -1, __ATOMIC_RELEASE);
+        /* MAC changed via mac_override: tear down P2P_DEVICE vif cleanly before re-adding. */
+        teardown_p2p_vif_worker(rt);
     }
     if (!ops->add_interface || !lx_plat || !lx_plat->alloc) {
         return nw_wifi_sta_vif();
     }
+    size_t sz = sizeof(struct ieee80211_vif) + (size_t)hw->vif_data_size;
     if (!rt->p2p_vif) {
-        size_t sz = sizeof(struct ieee80211_vif) + (size_t)hw->vif_data_size;
         struct ieee80211_vif *vif = (struct ieee80211_vif *)lx_plat->alloc(sz);
         if (!vif) {
             return 0;
         }
-        memset(vif, 0, sz);
-        vif->type = NL80211_IFTYPE_P2P_DEVICE;
-        memcpy(vif->addr, rt->proto.self_mac, 6);
         rt->p2p_vif = vif;
-    } else {
-        memcpy(rt->p2p_vif->addr, rt->proto.self_mac, 6);
     }
+    memset(rt->p2p_vif, 0, sz);
+    rt->p2p_vif->type = NL80211_IFTYPE_P2P_DEVICE;
+    memcpy(rt->p2p_vif->addr, rt->proto.self_mac, 6);
     int rc = ops->add_interface(hw, rt->p2p_vif);
     if (rc != 0) {
         return 0;
@@ -461,16 +504,16 @@ static struct ieee80211_vif *ensure_p2p_vif_worker(struct yudi_awdl_runtime *rt)
 static void set_rx_filter_worker(struct yudi_awdl_runtime *rt, int want_mode)
 {
     int rxcfg = __atomic_load_n(&g_awdl_rxcfg, __ATOMIC_RELAXED);
-    int nofp = (rxcfg & YUDI_AWDL_RXCFG_NO_FP_ACT) ? 1 : 0;
-    if (rt->rx_filter_mode == want_mode && (want_mode < 3 || rt->rx_filter_nofp == nofp)) {
+    int act_cfg = (rxcfg >> 16) & 3;
+    if (rt->rx_filter_mode == want_mode && (want_mode < 3 || rt->rx_filter_act_cfg == act_cfg)) {
         return;
     }
     if (yudi_ath11k_set_awdl_rx_filter(want_mode, rxcfg) == 0) {
         rt->rx_filter_mode = want_mode;
-        rt->rx_filter_nofp = nofp;
+        rt->rx_filter_act_cfg = act_cfg;
     } else if (want_mode == 0) {
         rt->rx_filter_mode = 0;
-        rt->rx_filter_nofp = nofp;
+        rt->rx_filter_act_cfg = act_cfg;
     }
 }
 
@@ -1738,7 +1781,7 @@ int nw_wifi_awdl_diag_text(char *out, size_t cap)
              rt->proto.country_code[0] ? rt->proto.country_code[0] : cc[0],
              rt->proto.country_code[1] ? rt->proto.country_code[1] : cc[1],
              rt->hwdp_active ? rt->hwdp_freq : (rt->roc_active ? rt->roc_freq : rt->proto.current_slot_freq_mhz),
-             rt->p2p_vdev_id,
+             rt->hwdp_active ? __atomic_load_n(&g_awdl_hwdp_vdev_id, __ATOMIC_RELAXED) : rt->p2p_vdev_id,
              rt->rx_filter_mode,
              __atomic_load_n(&g_awdl_rxcfg, __ATOMIC_RELAXED),
              (unsigned)rt->proto.peer_count,
@@ -2576,6 +2619,11 @@ void yudi_awdl_step(void)
                 }
                 roc_active = 0;
                 roc_ready = 0;
+            }
+            /* Cycle 5: P2P_DEVICE vdev and HWDP STA vdev are strictly mutually exclusive
+             * (never hold two WCN6855 vdevs with the same self_mac simultaneously!). */
+            if (rt->p2p_added) {
+                teardown_p2p_vif_worker(rt);
             }
             int was_active = __atomic_load_n(&rt->hwdp_active, __ATOMIC_ACQUIRE);
             uint32_t cfg_sig = (uint32_t)(yudi_awdl_hwdp_rxcfg() & YUDI_AWDL_RXCFG_HWDP_SIG_MASK);

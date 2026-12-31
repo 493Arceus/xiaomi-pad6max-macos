@@ -161,6 +161,7 @@ extern int yudi_awdl_roc_flags(void);
 extern int yudi_awdl_hwdp_raw_encap(void);
 extern int yudi_awdl_hwdp_wmi_addba(void);
 extern int yudi_awdl_hwdp_rxcfg(void);
+extern void yudi_awdl_set_hwdp_vdev_id(int vdev_id);
 extern void yudi_awdl_hw_dp_tx_compl_ext_hook(int status_code, uint32_t ppdu_id,
                                              uint16_t peer_id, uint8_t try_cnt,
                                              int rate_valid, uint8_t pkt_type,
@@ -2686,28 +2687,21 @@ int main(void) {
         dp_rx = mod.patch_ath11k_dp_rx((ref_dir / "dp_rx.c").read_text(encoding="utf-8"))
         mac_c = mod.patch_ath11k_mac((ref_dir / "mac.c").read_text(encoding="utf-8"))
 
-        # 1. core.h: ATH11K_SKB_AWDL_PEER_META & skb_cb peer metadata fields
-        self.assertIn("ATH11K_SKB_AWDL_PEER_META = BIT(5),", core_h)
-        self.assertIn("u16 awdl_peer_id;", core_h)
-        self.assertIn("u16 awdl_ast_idx;", core_h)
-        self.assertIn("u16 awdl_ast_hash;", core_h)
+        # 1. core.h & dp_tx.c: Cycle 5 reverted ATH11K_SKB_AWDL_PEER_META (must NOT be present)
+        self.assertNotIn("ATH11K_SKB_AWDL_PEER_META", core_h)
+        self.assertNotIn("awdl_peer_id", core_h)
+        self.assertNotIn("ATH11K_SKB_AWDL_PEER_META", dp_tx)
 
-        # 2. dp_tx.c: PEER_META TCL override
-        self.assertIn("if (skb_cb->flags & ATH11K_SKB_AWDL_PEER_META)", dp_tx)
-        self.assertIn("HTT_TCL_META_DATA_PEER_ID, skb_cb->awdl_peer_id", dp_tx)
-        self.assertIn("ti.search_type = HAL_TX_ADDR_SEARCH_INDEX;", dp_tx)
-        self.assertIn("ti.bss_ast_idx = skb_cb->awdl_ast_idx;", dp_tx)
-        self.assertIn("ti.bss_ast_hash = skb_cb->awdl_ast_hash;", dp_tx)
-
-        # 3. dp_rx.c: mode 4 (HWDP_ACTION_REO) & mode 3 (HWDP_ACTION_MCAST_REO) + NO_FP_ACT (0x10000)
+        # 2. dp_rx.c: mode 4 (HWDP_ACTION_REO) & mode 3 (HWDP_ACTION_MCAST_REO) + NO_FP_ACT (0x10000) / FP_ACT_ONLY (0x20000)
         rxf_fn = dp_rx.split("int yudi_ath11k_set_awdl_rx_filter(")[1].split("yudi_rxf_changed = true;")[0]
         mode4_blk = rxf_fn.split("if (eff_mode == 4) {")[1].split("} else if (eff_mode == 3) {")[0]
         self.assertIn("rxcfg & 0x10000", mode4_blk)
+        self.assertIn("rxcfg & 0x20000", mode4_blk)
         self.assertIn("buffers.pkt_filter_flags1 = hwdp_act;", mode4_blk)
         self.assertNotIn("HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3", mode4_blk)
         self.assertNotIn("HTT_RX_MON_FILTER_TLV_FLAGS_MON_STATUS_RING", mode4_blk)
 
-        # 4. mac.c: TDLS WMI-TLV helpers, WMM EDCA, anchor capture, peer_meta publish, strict LIFO teardown
+        # 3. mac.c: TDLS WMI-TLV helpers, WMM EDCA, anchor capture, strict LIFO teardown
         self.assertIn("WMI_TAG_TDLS_SET_STATE_CMD", mac_c)
         self.assertIn("WMI_TDLS_SET_STATE_CMDID", mac_c)
         self.assertIn("WMI_TAG_TDLS_PEER_UPDATE_CMD", mac_c)
@@ -2737,11 +2731,155 @@ int main(void) {
         del_all = mac_c.split("static void yudi_ath11k_awdl_dp_delete_unicast_peers_locked(")[1].split("static void yudi_ath11k_awdl_dp_delete_anchor_peer_locked(")[0]
         self.assertIn("yudi_ath11k_wmi_tdls_set_state(ar, dp->vdev_id, 0", del_all)
 
-        # Lock-free RCU tx_data fast path populates ATH11K_SKB_AWDL_PEER_META without conf_mutex
+        # Lock-free RCU tx_data fast path has zero conf_mutex & zero PEER_META
         tx_data = mac_c.split("static int yudi_ath11k_awdl_dp_tx_data(")[1].split("\n}\n")[0]
-        self.assertIn("ATH11K_SKB_AWDL_PEER_META", tx_data)
+        self.assertNotIn("ATH11K_SKB_AWDL_PEER_META", tx_data)
         self.assertNotIn("conf_mutex", tx_data)
         self.assertNotIn("mutex_lock", tx_data)
+
+    def test_t_c5_p2p_hwdp_vdev_mutual_exclusion(self) -> None:
+        body = r"""
+static int g_sync_calls = 0;
+static int g_td_calls = 0;
+static int g_remove_before_sync = 0;
+
+static int dp_sync(void *c, const uint8_t m[6], uint32_t f, uint8_t bw) {
+    (void)c;(void)m;(void)f;(void)bw;
+    if (g_remove_if_calls >= 1 && g_sync_calls == 0) g_remove_before_sync = 1;
+    g_sync_calls++;
+    yudi_awdl_set_hwdp_vdev_id(2);
+    return 0;
+}
+static int dp_ensure(void *c, const uint8_t m[6], int vht, uint8_t nss) { (void)c;(void)m;(void)vht;(void)nss; return 0; }
+static int dp_tx(void *c, const uint8_t *f, size_t l, uint8_t tid, int raw) {
+    (void)c;(void)f;(void)l;(void)tid;(void)raw;
+    yudi_awdl_hw_dp_tx_compl_hook(0);
+    return 0;
+}
+static int dp_mgmt(void *c, const uint8_t *f, size_t l, int na) { (void)c;(void)f;(void)l;(void)na; return 0; }
+static void dp_td(void *c) { (void)c; g_td_calls++; yudi_awdl_set_hwdp_vdev_id(-1); }
+static const struct yudi_awdl_hw_dp_ops g_ops_c5 = { dp_sync, dp_ensure, NULL, NULL, dp_tx, dp_mgmt, dp_td };
+
+int main(void) {
+    struct nw_wifi_awdl_events ev = { on_rx, on_state, on_bt, on_act };
+    nw_wifi_awdl_set_events(&ev);
+    yudi_awdl_register_hw_dp(&g_ops_c5, (void *)0x1);
+    uint8_t self_mac[6] = { 0x06, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    uint8_t peer_mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+    g_sta_state = NW_STA_UP;
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, self_mac) == 0);
+
+    /* 1. Start Track A P2P_DEVICE ROC first (vdev added once, remove_if == 0) */
+    g_now_ms += 1000;
+    yudi_awdl_step();
+    assert(g_add_if_calls == 1 && g_remove_if_calls == 0 && g_roc_calls == 1);
+
+    /* 2. Discover peer & send unicast TX -> MUST tear down P2P_DEVICE vif strictly BEFORE dp_sync()! */
+    struct nw_awdl_proto *peer = (struct nw_awdl_proto *)calloc(1, sizeof *peer);
+    assert(nw_awdl_proto_init(peer, peer_mac, g_now_ms) == 0);
+    nw_awdl_proto_set_country(peer, "CN");
+    nw_awdl_proto_set_vht80(peer, true, false);
+    nw_awdl_proto_set_enabled(peer, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    uint8_t psf[1500]; size_t psf_len = 0;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    yudi_awdl_step(); /* Ingest PSF so peer_count == 1 */
+    uint8_t eth[128] = {0};
+    memcpy(eth, peer_mac, 6); memcpy(eth + 6, self_mac, 6);
+    eth[12] = 0x86; eth[13] = 0xdd; eth[14] = 0x60;
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_remove_if_calls == 1 && g_remove_before_sync == 1 && g_sync_calls == 1);
+
+    /* 3. Diag reports active HWDP vdev_id (2), not stale P2P vdev_id */
+    char diag[640] = {0};
+    assert(nw_wifi_awdl_diag_text(diag, sizeof diag) == 0);
+    assert(strstr(diag, "vdev=2 ") != NULL);
+
+    /* 4. Live 0x20000 (FP_ACT_ONLY) toggle re-applies rxf WITHOUT tearing down HWDP! */
+    int rxf_before = g_rxf_calls;
+    nw_wifi_awdl_rxcfg(1, 0x20000);
+    eth[20] = 2; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_rxf_calls == rxf_before + 1 && g_last_rxf_cfg == 0x20000 && g_td_calls == 0);
+
+    /* 5. Disable HWDP via 0x10 kill-switch -> cleanly tears down HWDP and re-adds P2P_DEVICE vif on Track A ROC */
+    nw_wifi_awdl_rxcfg(1, 0x10);
+    yudi_awdl_step();
+    assert(g_td_calls == 1);
+    g_now_ms += 1000;
+    eth[20] = 3; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_add_if_calls == 2);
+
+    free(peer);
+    puts("T_C5_P2P_HWDP_VDEV_MUTUAL_EXCLUSION_PASS");
+    return 0;
+}
+"""
+        out = run_full_proto_harness(body, "t_c5_vdev_excl")
+        self.assertIn("T_C5_P2P_HWDP_VDEV_MUTUAL_EXCLUSION_PASS", out)
+
+    def test_t_c5_ath11k_anchor_assoc_no_default_and_wmi_diag_contract(self) -> None:
+        bld_path = ROOT / "scripts/build-yudi-ath11k.py"
+        spec = importlib.util.spec_from_file_location("build_yudi_ath11k_c5", bld_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        ref_dir, err = resolve_linux_ath11k_ref()
+        if err is not None:
+            self.fail(err)
+        if ref_dir is None:
+            self.skipTest("No Linux v7.0 ath11k checkout found")
+
+        mac_c = mod.patch_ath11k_mac((ref_dir / "mac.c").read_text(encoding="utf-8"))
+        wmi_c = mod.patch_ath11k_wmi((ref_dir / "wmi.c").read_text(encoding="utf-8"))
+        dp_rx = mod.patch_ath11k_dp_rx((ref_dir / "dp_rx.c").read_text(encoding="utf-8"))
+
+        # 1. ath11k_mac_op_remove_interface scrubs wmi_mgmt_tx_queue before vdev_delete AND before txmgmt_idr
+        rm_fn = mac_c.split("static void ath11k_mac_op_remove_interface(")[1].split("/* FIXME: Has to be verified. */")[0]
+        self.assertEqual(rm_fn.count("yudi_ath11k_scrub_vif_mgmt_queue(ar, vif);"), 2)
+        self.assertLess(rm_fn.index("yudi_ath11k_scrub_vif_mgmt_queue(ar, vif);"),
+                        rm_fn.index("ath11k_mac_vdev_delete(ar, arvif);"))
+        self.assertLess(rm_fn.rindex("yudi_ath11k_scrub_vif_mgmt_queue(ar, vif);"),
+                        rm_fn.index("idr_for_each(&ar->txmgmt_idr"))
+
+        # 2. Anchor peer PEER_ASSOC strictly before vdev_up (explicit freq_mhz, eff_bw, associd=1, do_authorize=false)
+        #    and WMI_PEER_AUTHORIZE=1 after vdev_up; de-authorize before vdev_down in teardown_locked
+        sync_fn = mac_c.split("static int yudi_ath11k_awdl_dp_sync_vdev(")[1].split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
+        self.assertIn("yudi_ath11k_awdl_dp_send_peer_assoc_locked(ar, arvif, freq_mhz, eff_bw,", sync_fn)
+        self.assertLess(sync_fn.index("yudi_awdl_bss_mac, 1,"),
+                        sync_fn.rindex("ath11k_wmi_vdev_up(ar, dp->vdev_id, 1, yudi_awdl_bss_mac"))
+        self.assertLess(sync_fn.rindex("ath11k_wmi_vdev_up(ar, dp->vdev_id, 1, yudi_awdl_bss_mac"),
+                        sync_fn.rindex("WMI_PEER_AUTHORIZE, 1"))
+        td_fn = mac_c.split("static void yudi_ath11k_awdl_dp_teardown_locked(")[1].split("static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(")[0]
+        self.assertLess(td_fn.index("WMI_PEER_AUTHORIZE, 0"), td_fn.index("ath11k_wmi_vdev_down(ar, vdev_id);"))
+
+        # 3. ensure_peer strictly WMI_PEER_TYPE_TDLS (zero WMI_PEER_TYPE_DEFAULT), 0x0008 TDLS_ACTIVE, 0x0400 WMI_AMPDU_FORCE
+        ensure_fn = mac_c.split("static int yudi_ath11k_awdl_dp_ensure_peer(")[1].split("static int yudi_ath11k_awdl_dp_reset_peer(")[0]
+        self.assertIn("WMI_PEER_TYPE_TDLS", ensure_fn)
+        self.assertNotIn("WMI_PEER_TYPE_DEFAULT", ensure_fn)
+        self.assertIn("rxcfg & 0x0008", ensure_fn)
+        self.assertIn("3u /* ACTIVE_EXTERNAL_CONTROL */", ensure_fn)
+        self.assertIn("rxcfg & 0x0400", ensure_fn)
+        self.assertIn("ath11k_wmi_addba_clear_resp(ar, dp->vdev_id, peer_mac);", ensure_fn)
+        self.assertIn("ath11k_wmi_addba_send(ar, dp->vdev_id, peer_mac, 0, 64);", ensure_fn)
+        tdls_st = mac_c.split("static int yudi_ath11k_wmi_tdls_set_state(")[1].split("static int yudi_ath11k_wmi_tdls_peer_update(")[0]
+        self.assertIn("cmd->tx_teardown_threshold = 65535;", tdls_st)
+        self.assertIn("cmd->rssi_teardown_threshold = (u32)-110;", tdls_st)
+
+        # 4. dp_rx.c: 0x20000 FP_ACT_ONLY in both mode 4 and mode 3
+        rxf_fn = dp_rx.split("int yudi_ath11k_set_awdl_rx_filter(")[1].split("yudi_rxf_changed = true;")[0]
+        self.assertEqual(rxf_fn.count("rxcfg & 0x20000"), 2)
+
+        # 5. wmi.c: bounded zero-alloc WMI_TX_ADDBA_COMPLETE_EVENTID / WMI_TDLS_PEER_EVENTID & mgmt_rx diag
+        self.assertIn("case WMI_TX_ADDBA_COMPLETE_EVENTID:", wmi_c)
+        self.assertIn("case WMI_TDLS_PEER_EVENTID:", wmi_c)
+        self.assertIn("yudi_ath11k_log_awdl_wmi_ev(ab, id, skb);", wmi_c)
+        self.assertIn("min_t(size_t, skb->len, sizeof(w))", wmi_c)
+        self.assertIn("y_wmi_ev_log_cnt >= 16", wmi_c)
+        self.assertIn("awdl_wmi: mgmt_rx len=%u freq=%u cat=%u act=%u", wmi_c)
+        self.assertIn("y_mgmt_rx_log_cnt < 8", wmi_c)
 
 
 if __name__ == "__main__":
