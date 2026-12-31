@@ -81,6 +81,7 @@ enum {
     YUDI_AWDL_HWDP_SWEEP_PERIOD_MS = 4500,
     YUDI_AWDL_HWDP_SWEEP_DUR_MS = 180,
     YUDI_AWDL_RXCFG_NO_HWDP = 0x10,
+    YUDI_AWDL_RXCFG_HWDP_RAW = 0x20,
 };
 
 struct yudi_awdl_hwdp_peer {
@@ -223,6 +224,7 @@ struct yudi_awdl_runtime {
     int hwdp_active;
     uint32_t hwdp_freq;
     uint8_t hwdp_bw;
+    uint8_t hwdp_raw_encap;
     uint32_t hwdp_fail_streak;
     uint64_t hwdp_xfer_hold_until_ms;
     uint64_t hwdp_last_sweep_ms;
@@ -807,7 +809,12 @@ void yudi_awdl_note_sta_reinject(void)
 
 int yudi_awdl_roc_flags(void)
 {
-    return (__atomic_load_n(&g_awdl_rxcfg, __ATOMIC_RELAXED) >> 4) & 3;
+    return (__atomic_load_n(&g_awdl_rxcfg, __ATOMIC_RELAXED) >> 8) & 3;
+}
+
+int yudi_awdl_hwdp_raw_encap(void)
+{
+    return (__atomic_load_n(&g_awdl_rxcfg, __ATOMIC_RELAXED) & YUDI_AWDL_RXCFG_HWDP_RAW) ? 1 : 0;
 }
 
 int yudi_awdl_is_dot11_data(const uint8_t *frame, size_t len)
@@ -1580,6 +1587,7 @@ static void hwdp_teardown_worker(struct yudi_awdl_runtime *rt)
     awdl_lock();
     rt->hwdp_freq = 0u;
     rt->hwdp_bw = 0u;
+    rt->hwdp_raw_encap = 0u;
     rt->proto.suppress_ch6_in_xfer = false;
     rt->proto.hwdp_5g_lock = false;
     memset(rt->hwdp_peers, 0, sizeof rt->hwdp_peers);
@@ -1897,7 +1905,8 @@ static void hwdp_tx_step_worker(struct yudi_awdl_runtime *rt, const struct yudi_
                 }
                 __atomic_fetch_add(&rt->tx_dp_inflight, 1u, __ATOMIC_ACQ_REL);
                 rt->tx_dp_last_submit_ms = now_ms ? now_ms : 1ULL;
-                int trc = ops->tx_data(ctx, rt->tx_dot11, dlen, 0u, 0);
+                int raw_encap = (int)rt->hwdp_raw_encap;
+                int trc = ops->tx_data(ctx, rt->tx_dot11, dlen, 0u, raw_encap);
                 if (trc == 0) {
                     awdl_lock();
                     rt->hwdp_tx_ok++;
@@ -2224,27 +2233,53 @@ void yudi_awdl_step(void)
                 roc_active = 0;
                 roc_ready = 0;
             }
-            int need_sync = !__atomic_load_n(&rt->hwdp_active, __ATOMIC_ACQUIRE) ||
-                            rt->hwdp_freq != want_freq;
+            int was_active = __atomic_load_n(&rt->hwdp_active, __ATOMIC_ACQUIRE);
+            int want_raw = yudi_awdl_hwdp_raw_encap();
             int bmiss_rec = __atomic_exchange_n(&rt->hwdp_bmiss_pending, 0, __ATOMIC_ACQ_REL);
+            int chan_or_bmiss_restart = was_active && (rt->hwdp_freq != want_freq || bmiss_rec);
+            int need_sync = !was_active || rt->hwdp_freq != want_freq ||
+                            (uint8_t)want_raw != rt->hwdp_raw_encap;
             if (need_sync || bmiss_rec) {
                 uint8_t self_mac_copy[6];
                 awdl_lock();
                 memcpy(self_mac_copy, rt->proto.self_mac, 6);
                 awdl_unlock();
-                uint8_t req_bw = (!need_sync && bmiss_rec) ? 0u : 80u;
+                uint8_t req_bw = (was_active && rt->hwdp_freq == want_freq && bmiss_rec) ? 0u : 80u;
                 int sret = dp_ops->sync_vdev(dp_ctx, self_mac_copy, want_freq, req_bw);
                 if (sret == 0) {
                     awdl_lock();
                     __atomic_store_n(&rt->hwdp_active, 1, __ATOMIC_RELEASE);
                     rt->hwdp_freq = want_freq;
                     rt->hwdp_bw = 80u;
+                    rt->hwdp_raw_encap = (uint8_t)want_raw;
                     rt->hwdp_fail_streak = 0u;
                     rt->proto.current_slot_freq_mhz = want_freq;
                     rt->proto.suppress_ch6_in_xfer = true;
+                    if (chan_or_bmiss_restart) {
+                        /* Firmware unicast peers were deleted before vdev_down; reset host BA state
+                         * so ADDBA re-negotiates cleanly on the restarted vdev. */
+                        memset(rt->hwdp_peers, 0, sizeof rt->hwdp_peers);
+                        rt->ba_rx_head = rt->ba_rx_tail = rt->ba_rx_count = 0u;
+                        rt->proto.hwdp_5g_lock = false;
+                    }
                     awdl_unlock();
                 } else {
                     rt->hwdp_fail_streak++;
+                    if (chan_or_bmiss_restart) {
+                        /* D-2: sync_vdev() already deleted unicast peers / tore down the vdev;
+                         * clear host HWDP & BA state so the next step retries cleanly instead of wedging. */
+                        __atomic_store_n(&rt->hwdp_active, 0, __ATOMIC_RELEASE);
+                        awdl_lock();
+                        rt->hwdp_freq = 0u;
+                        rt->hwdp_bw = 0u;
+                        rt->hwdp_raw_encap = 0u;
+                        rt->proto.suppress_ch6_in_xfer = false;
+                        rt->proto.hwdp_5g_lock = false;
+                        memset(rt->hwdp_peers, 0, sizeof rt->hwdp_peers);
+                        rt->ba_rx_head = rt->ba_rx_tail = rt->ba_rx_count = 0u;
+                        __atomic_store_n(&rt->tx_dp_inflight, 0u, __ATOMIC_RELEASE);
+                        awdl_unlock();
+                    }
                     if (rt->hwdp_fail_streak >= YUDI_AWDL_HWDP_FAIL_MAX) {
                         hwdp_teardown_worker(rt);
                         awdl_lock();
@@ -3234,6 +3269,11 @@ void yudi_awdl_hw_dp_bmiss_hook(void)
 }
 
 int yudi_awdl_hwdp_busy(void)
+{
+    return 0;
+}
+
+int yudi_awdl_hwdp_raw_encap(void)
 {
     return 0;
 }

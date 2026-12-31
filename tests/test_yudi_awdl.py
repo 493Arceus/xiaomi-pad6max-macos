@@ -158,6 +158,7 @@ extern int yudi_awdl_reinject_allowed(void);
 extern int yudi_awdl_sta_reinject_seen(uint16_t peer_id, uint8_t tid, uint16_t seq, uint64_t now_ns);
 extern void yudi_awdl_note_sta_reinject(void);
 extern int yudi_awdl_roc_flags(void);
+extern int yudi_awdl_hwdp_raw_encap(void);
 extern int yudi_awdl_is_dot11_data(const uint8_t *frame, size_t len);
 
 struct nw_wifi_stats nw_wifi_stats;
@@ -1745,13 +1746,13 @@ int main(void) {
         self.assertLess(tx_mgmt_free.index("bool y_awdl_dp = !!(ATH11K_SKB_CB(msdu)->flags & ATH11K_SKB_AWDL_DP);"),
                         tx_mgmt_free.index("memset(&info->status, 0, sizeof(info->status));"))
         self.assertIn("if (!y_awdl_dp)", tx_mgmt_free)
-        # AT-1 & D-01: WCN6855 vdev_start_delay=true ordering + wmi_mgmt_tx_queue drain before kfree(vif)
+        # AT-1 & D-01: WCN6855 vdev_start_delay=true LIFO ordering + wmi_mgmt_tx_queue drain before kfree(vif)
         create_fn = mac_c.split("static int yudi_ath11k_awdl_dp_create_vdev_locked(")[1].split("static int yudi_ath11k_awdl_dp_sync_vdev(")[0]
         self.assertIn("yudi_ath11k_awdl_dp_create_peer_locked(ar, arvif, yudi_awdl_bss_mac", create_fn)
         td_fn = mac_c.split("static void yudi_ath11k_awdl_dp_teardown_locked(")[1].split("static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(")[0]
-        self.assertLess(td_fn.index("ath11k_wmi_vdev_stop(ar, vdev_id)"), td_fn.index("yudi_ath11k_awdl_dp_delete_all_peers_locked("))
-        self.assertLess(td_fn.index("ar->wmi_mgmt_tx_queue.lock"), td_fn.index("kfree(vif);"))
-        self.assertLess(td_fn.index("ath11k_mgmt_over_wmi_tx_drop(ar, qskb);"), td_fn.index("kfree(vif);"))
+        self.assertLess(td_fn.index("yudi_ath11k_awdl_dp_delete_unicast_peers_locked("), td_fn.index("ath11k_wmi_vdev_down(ar, vdev_id)"))
+        self.assertLess(td_fn.index("ath11k_wmi_vdev_stop(ar, vdev_id)"), td_fn.index("yudi_ath11k_awdl_dp_delete_anchor_peer_locked("))
+        self.assertLess(td_fn.index("yudi_ath11k_awdl_dp_scrub_mgmt_queue_locked(ar, vif);"), td_fn.index("kfree(vif);"))
         self.assertNotIn("flush_work(", td_fn)
         # AT-1: lock-free RCU fast-path (NEVER mutex_lock(&ar->conf_mutex) in tx_data / tx_mgmt)
         tx_data_fn = mac_c.split("static int yudi_ath11k_awdl_dp_tx_data(")[1].split("static int yudi_ath11k_awdl_dp_tx_mgmt(")[0]
@@ -1841,6 +1842,257 @@ int main(void) {
         self.assertIn("sheng_receive_awdl_batch(", awdl_cpp)
         self.assertIn("nw_wifi_awdl_set_rx_flush(onAwdlRxFlush)", awdl_cpp)
         self.assertGreaterEqual(awdl_cpp.count("onAwdlRxFlush();"), 2)
+
+    def test_t_hwdp_lifo_teardown_order(self) -> None:
+        bld_path = ROOT / "scripts/build-yudi-ath11k.py"
+        spec = importlib.util.spec_from_file_location("build_yudi_ath11k_lifo", bld_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        ref_dir, err = resolve_linux_ath11k_ref()
+        if err is not None:
+            self.fail(err)
+        if ref_dir is None:
+            self.skipTest("No Linux v7.0 ath11k checkout found")
+
+        mac_c = mod.patch_ath11k_mac((ref_dir / "mac.c").read_text(encoding="utf-8"))
+        dp_rx = mod.patch_ath11k_dp_rx((ref_dir / "dp_rx.c").read_text(encoding="utf-8"))
+
+        # 1. Strict LIFO teardown order in yudi_ath11k_awdl_dp_teardown_locked
+        td_fn = mac_c.split("static void yudi_ath11k_awdl_dp_teardown_locked(")[1].split("static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(")[0]
+        idx_scrub = td_fn.index("yudi_ath11k_awdl_dp_scrub_mgmt_queue_locked(ar, vif);")
+        idx_ucast = td_fn.index("yudi_ath11k_awdl_dp_delete_unicast_peers_locked(ar, dp);")
+        idx_down = td_fn.index("ath11k_wmi_vdev_down(ar, vdev_id);")
+        idx_stop = td_fn.index("ath11k_wmi_vdev_stop(ar, vdev_id)")
+        idx_anchor = td_fn.index("yudi_ath11k_awdl_dp_delete_anchor_peer_locked(ar, dp);")
+        idx_del = td_fn.index("ath11k_wmi_vdev_delete(ar, vdev_id)")
+        idx_kfree = td_fn.index("kfree(vif);")
+        self.assertLess(idx_scrub, idx_ucast)
+        self.assertLess(idx_ucast, idx_down)
+        self.assertLess(idx_down, idx_stop)
+        self.assertLess(idx_stop, idx_anchor)
+        self.assertLess(idx_anchor, idx_del)
+        self.assertLess(idx_del, idx_kfree)
+
+        # 2. Single unicast peer teardown sequence: deauth -> stop RX BA -> dp_peer_cleanup -> flush TIDs -> peer_delete
+        del_one = mac_c.split("static int yudi_ath11k_awdl_dp_delete_one_unicast_peer_locked(")[1].split("static void yudi_ath11k_awdl_dp_delete_unicast_peers_locked(")[0]
+        self.assertLess(del_one.index("WMI_PEER_AUTHORIZE, 0"), del_one.index("yudi_ath11k_awdl_dp_stop_peer_rx_ba_locked("))
+        self.assertLess(del_one.index("yudi_ath11k_awdl_dp_stop_peer_rx_ba_locked("), del_one.index("ath11k_dp_peer_cleanup("))
+        self.assertLess(del_one.index("ath11k_dp_peer_cleanup("), del_one.index("ath11k_wmi_send_peer_flush_tids_cmd("))
+        self.assertIn("0xffffffffu", del_one)
+        self.assertLess(del_one.index("ath11k_wmi_send_peer_flush_tids_cmd("), del_one.index("ath11k_peer_delete("))
+
+        # 3. AT-1: yudi_ath11k_awdl_dp_stop_peer_rx_ba_locked releases base_lock strictly BEFORE WMI setup call
+        stop_ba = dp_rx.split("void yudi_ath11k_awdl_dp_stop_peer_rx_ba_locked(")[1].split("int ath11k_dp_peer_rx_pn_replay_config(")[0]
+        self.assertLess(stop_ba.index("ath11k_peer_rx_tid_reo_update("), stop_ba.index("spin_unlock_bh(&ab->base_lock);"))
+        self.assertLess(stop_ba.index("spin_unlock_bh(&ab->base_lock);"), stop_ba.index("ath11k_wmi_peer_rx_reorder_queue_setup("))
+
+        # 4. Every ath11k_wmi_vdev_down in sync_vdev is preceded by scrub_mgmt_queue + delete_unicast_peers
+        sync_fn = mac_c.split("static int yudi_ath11k_awdl_dp_sync_vdev(")[1].split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
+        parts = sync_fn.split("ath11k_wmi_vdev_down(ar, dp->vdev_id);")
+        self.assertEqual(len(parts), 3, "Expected exactly 2 ath11k_wmi_vdev_down calls in sync_vdev")
+        for seg in parts[:-1]:
+            self.assertIn("yudi_ath11k_awdl_dp_scrub_mgmt_queue_locked(ar, dp->vif);", seg)
+            self.assertIn("yudi_ath11k_awdl_dp_delete_unicast_peers_locked(ar, dp);", seg)
+            self.assertLess(seg.rindex("yudi_ath11k_awdl_dp_scrub_mgmt_queue_locked(ar, dp->vif);"),
+                            seg.rindex("yudi_ath11k_awdl_dp_delete_unicast_peers_locked(ar, dp);"))
+
+        # D-1: tx_data gates ATH11K_SKB_AWDL_RAW on synced READ_ONCE(dp->tx_encap_raw)
+        tx_data_fn = mac_c.split("static int yudi_ath11k_awdl_dp_tx_data(")[1].split("static int yudi_ath11k_awdl_dp_tx_mgmt(")[0]
+        self.assertIn("raw_encap && READ_ONCE(dp->tx_encap_raw)", tx_data_fn)
+
+        # 5. reset_peer delegates to delete_one_unicast_peer_locked
+        reset_fn = mac_c.split("static int yudi_ath11k_awdl_dp_reset_peer(")[1].split("static int yudi_ath11k_awdl_dp_setup_rx_ba(")[0]
+        self.assertIn("yudi_ath11k_awdl_dp_delete_one_unicast_peer_locked(ar, dp, i);", reset_fn)
+
+    def test_t_mcs_1024qam_4096qam_clamp_bounds(self) -> None:
+        bld_path = ROOT / "scripts/build-yudi-ath11k.py"
+        spec = importlib.util.spec_from_file_location("build_yudi_ath11k_mcs", bld_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        ref_dir, err = resolve_linux_ath11k_ref()
+        if err is not None:
+            self.fail(err)
+        if ref_dir is None:
+            self.skipTest("No Linux v7.0 ath11k checkout found")
+
+        dp_rx = mod.patch_ath11k_dp_rx((ref_dir / "dp_rx.c").read_text(encoding="utf-8"))
+        dp_tx = mod.patch_ath11k_dp_tx((ref_dir / "dp_tx.c").read_text(encoding="utf-8"))
+
+        # Anchor A: ath11k_update_per_peer_tx_stats
+        tx_stats = dp_rx.split("ath11k_update_per_peer_tx_stats(struct ath11k *ar,")[1].split("static void ath11k_htt_update_ppdu_stats(")[0]
+        self.assertIn("if (mcs > 13)", tx_stats)
+        self.assertIn("mcs = ATH11K_HE_MCS_MAX;", tx_stats)
+        self.assertIn("if (mcs > 11)", tx_stats)
+        self.assertIn("mcs = ATH11K_VHT_MCS_MAX;", tx_stats)
+
+        # Anchor B: ath11k_dp_rx_h_rate (NSS guard, clamp without early break, RX_ENC_HE always set)
+        rx_rate = dp_rx.split("static void ath11k_dp_rx_h_rate(")[1].split("static void ath11k_dp_rx_h_ppdu(")[0]
+        blk_11n = rx_rate.split("case RX_MSDU_START_PKT_TYPE_11N:")[1].split("case RX_MSDU_START_PKT_TYPE_11AC:")[0]
+        blk_11ac = rx_rate.split("case RX_MSDU_START_PKT_TYPE_11AC:")[1].split("case RX_MSDU_START_PKT_TYPE_11AX:")[0]
+        blk_11ax = rx_rate.split("case RX_MSDU_START_PKT_TYPE_11AX:")[1]
+        self.assertIn("if (!nss || nss > 4)", blk_11n)
+        self.assertIn("rate_mcs = ATH11K_HT_MCS_MAX;", blk_11n)
+        self.assertEqual(blk_11n.count("break;"), 1)
+        self.assertIn("if (!nss || nss > 8)", blk_11ac)
+        self.assertIn("if (rate_mcs > 11)", blk_11ac)
+        self.assertIn("rate_mcs = ATH11K_VHT_MCS_MAX;", blk_11ac)
+        self.assertEqual(blk_11ac.count("break;"), 1)
+        self.assertIn("if (!nss || nss > 8)", blk_11ax)
+        self.assertIn("if (rate_mcs > 13)", blk_11ax)
+        self.assertIn("rate_mcs = ATH11K_HE_MCS_MAX;", blk_11ax)
+        self.assertIn("rx_status->encoding = RX_ENC_HE;", blk_11ax)
+        self.assertEqual(blk_11ax.count("break;"), 1)
+
+        # Anchor C: ath11k_dp_tx_update_txcompl
+        tx_compl = dp_tx.split("ath11k_dp_tx_update_txcompl(struct ath11k *ar,")[1].split("static void ath11k_dp_tx_complete_msdu(")[0]
+        self.assertIn("if (mcs > 11)", tx_compl)
+        self.assertIn("arsta->txrate.mcs = min_t(u8, mcs, ATH11K_VHT_MCS_MAX);", tx_compl)
+        self.assertIn("if (mcs > 13)", tx_compl)
+        self.assertIn("arsta->txrate.mcs = min_t(u8, mcs, ATH11K_HE_MCS_MAX);", tx_compl)
+
+    def test_t_hwdp_runtime_raw_toggle_and_roc_flags(self) -> None:
+        body = r"""
+static int g_sync_calls = 0;
+static int g_sync_fail_once = 0;
+static uint8_t g_last_bw = 0xff;
+static int g_last_raw_encap = -1;
+static int g_addba_req_tx = 0;
+
+static int dp_sync(void *c, const uint8_t m[6], uint32_t f, uint8_t bw) {
+    (void)c; (void)m; (void)f;
+    g_sync_calls++;
+    g_last_bw = bw;
+    if (g_sync_fail_once) {
+        g_sync_fail_once = 0;
+        return -5; /* -EIO */
+    }
+    return 0;
+}
+static int dp_ensure(void *c, const uint8_t m[6], int vht, uint8_t nss) { (void)c;(void)m;(void)vht;(void)nss; return 0; }
+static int dp_setup_ba(void *c, const uint8_t m[6], uint8_t tid, uint16_t win, uint16_t ssn) {
+    (void)c;(void)m;(void)tid;(void)win;(void)ssn; return 0;
+}
+static int dp_tx(void *c, const uint8_t *f, size_t l, uint8_t tid, int raw_encap) {
+    (void)c;(void)f;(void)l;(void)tid;
+    g_last_raw_encap = raw_encap;
+    yudi_awdl_hw_dp_tx_compl_hook(0);
+    return 0;
+}
+static int dp_mgmt(void *c, const uint8_t *f, size_t l, int na) {
+    (void)c;(void)na;
+    if (l >= 33u && (f[0] & 0xfcu) == 0xd0u && f[24] == 3u && f[25] == 0u) g_addba_req_tx++;
+    return 0;
+}
+static void dp_td(void *c) { (void)c; }
+static const struct yudi_awdl_hw_dp_ops g_ops_raw = { dp_sync, dp_ensure, NULL, dp_setup_ba, dp_tx, dp_mgmt, dp_td };
+
+int main(void) {
+    /* 1. AT-3: rxcfg 0x10 / 0x20 / 0x30 must NOT collide with yudi_awdl_roc_flags() (bits 8..9)! */
+    nw_wifi_awdl_rxcfg(1, 0x00);
+    assert(yudi_awdl_roc_flags() == 0 && yudi_awdl_hwdp_raw_encap() == 0);
+    nw_wifi_awdl_rxcfg(1, 0x10);
+    assert(yudi_awdl_roc_flags() == 0 && yudi_awdl_hwdp_raw_encap() == 0);
+    nw_wifi_awdl_rxcfg(1, 0x20);
+    assert(yudi_awdl_roc_flags() == 0 && yudi_awdl_hwdp_raw_encap() == 1);
+    nw_wifi_awdl_rxcfg(1, 0x30);
+    assert(yudi_awdl_roc_flags() == 0 && yudi_awdl_hwdp_raw_encap() == 1);
+    nw_wifi_awdl_rxcfg(1, 0x100);
+    assert(yudi_awdl_roc_flags() == 1 && yudi_awdl_hwdp_raw_encap() == 0);
+    nw_wifi_awdl_rxcfg(1, 0x200);
+    assert(yudi_awdl_roc_flags() == 2);
+    nw_wifi_awdl_rxcfg(1, 0x300);
+    assert(yudi_awdl_roc_flags() == 3);
+    nw_wifi_awdl_rxcfg(1, 0x00);
+
+    /* 2. Bring up HWDP + full TX/RX BA lock (16/16 ch 149 slots) */
+    struct nw_wifi_awdl_events ev = { on_rx, on_state, on_bt, on_act };
+    nw_wifi_awdl_set_events(&ev);
+    yudi_awdl_register_hw_dp(&g_ops_raw, (void *)0x1);
+    uint8_t self_mac[6] = { 0x06, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    uint8_t peer_mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+    g_sta_state = NW_STA_UP;
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, self_mac) == 0);
+
+    struct nw_awdl_proto *peer = (struct nw_awdl_proto *)calloc(1, sizeof *peer);
+    assert(nw_awdl_proto_init(peer, peer_mac, g_now_ms) == 0);
+    nw_awdl_proto_set_country(peer, "CN");
+    nw_awdl_proto_set_vht80(peer, true, false);
+    nw_awdl_proto_set_enabled(peer, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    uint8_t psf[1500]; size_t psf_len = 0;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    yudi_awdl_step();
+
+    uint8_t eth[128] = {0};
+    memcpy(eth, peer_mac, 6); memcpy(eth + 6, self_mac, 6);
+    eth[12] = 0x86; eth[13] = 0xdd; eth[14] = 0x60;
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_sync_calls == 1 && g_last_raw_encap == 0);
+
+    /* Establish both RX & TX BA */
+    uint16_t bap = (uint16_t)(1u | 2u | (0u << 2) | (64u << 6));
+    uint8_t ba[33] = {0};
+    ba[0] = 0xd0; memcpy(ba + 4, self_mac, 6); memcpy(ba + 10, peer_mac, 6); memcpy(ba + 16, yudi_awdl_bssid, 6);
+    ba[24] = 3u; ba[25] = 0u; ba[26] = 1u; ba[27] = (uint8_t)(bap & 0xffu); ba[28] = (uint8_t)(bap >> 8);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(ba, sizeof ba, 5745u, -45) == 1);
+    ba[25] = 1u; ba[27] = 0u; ba[28] = 0u; ba[29] = (uint8_t)(bap & 0xffu); ba[30] = (uint8_t)(bap >> 8);
+    assert(yudi_awdl_dp_rx_dot11_hook(ba, sizeof ba, -45, 5745u, 3) == 1);
+    yudi_awdl_step();
+
+    struct nw_wifi_awdl_status st;
+    nw_wifi_awdl_status_get(&st);
+    int ch149 = 0;
+    for (int i = 0; i < 16; i++) if (st.chanseq[i] == 149) ch149++;
+    assert(ch149 == 16);
+    int addba_before = g_addba_req_tx;
+
+    /* 3. D-1: If sync_vdev fails on rxcfg = 0x20, tx_data MUST stay on synced raw_encap=0! */
+    g_sync_fail_once = 1;
+    nw_wifi_awdl_rxcfg(1, 0x20);
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_sync_calls == 2 && g_last_raw_encap == 0);
+
+    /* Next step retries sync_vdev() -> succeeds, passes raw_encap=1, PRESERVES BA lock! */
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_sync_calls == 3 && g_last_bw == 80u && g_last_raw_encap == 1);
+    assert(g_addba_req_tx == addba_before); /* BA preserved, no spurious ADDBA_REQ */
+    nw_wifi_awdl_status_get(&st);
+    ch149 = 0;
+    for (int i = 0; i < 16; i++) if (st.chanseq[i] == 149) ch149++;
+    assert(ch149 == 16);
+
+    /* Toggle back to rxcfg = 0 -> triggers in-place sync_vdev(), passes raw_encap=0, still preserves BA */
+    nw_wifi_awdl_rxcfg(1, 0x00);
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_sync_calls == 4 && g_last_raw_encap == 0);
+
+    /* 4. D-2: A single failed BMISS sync_vdev() resets hwdp_active/BA state and retries cleanly next step! */
+    g_sync_fail_once = 1;
+    yudi_awdl_hw_dp_bmiss_hook();
+    yudi_awdl_step();
+    assert(g_sync_calls == 5 && g_last_bw == 0u);
+    assert(yudi_awdl_hwdp_busy() == 0); /* Reset to inactive after failed BMISS restart */
+    /* Next step cleanly retries sync_vdev(80) and re-negotiates ADDBA */
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_sync_calls == 6 && g_last_bw == 80u);
+    assert(g_addba_req_tx == addba_before + 1);
+
+    free(peer);
+    puts("T_HWDP_RUNTIME_RAW_TOGGLE_AND_ROC_FLAGS_PASS");
+    return 0;
+}
+"""
+        out = run_full_proto_harness(body, "t_hwdp_raw_roc")
+        self.assertIn("T_HWDP_RUNTIME_RAW_TOGGLE_AND_ROC_FLAGS_PASS", out)
 
 
 if __name__ == "__main__":
