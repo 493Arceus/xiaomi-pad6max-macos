@@ -91,8 +91,10 @@ enum {
     YUDI_AWDL_RXCFG_TCL_ADDRY = 0x0800,
     YUDI_AWDL_RXCFG_BA256_TXOP = 0x8000,
     YUDI_AWDL_RXCFG_NO_FP_ACT = 0x10000,
-    YUDI_AWDL_RXCFG_FP_ACT_ONLY = 0x20000,
-    YUDI_AWDL_RXCFG_HWDP_SIG_MASK = (0x0004 | 0x0008 | 0x0040 | 0x0400 | 0x0800 | 0x8000),
+    YUDI_AWDL_RXCFG_MDMO_ACT = 0x20000,
+    YUDI_AWDL_RXCFG_AP_VDEV = 0x40000,
+    YUDI_AWDL_RXCFG_AP_AWDL_BSSID = 0x80000,
+    YUDI_AWDL_RXCFG_HWDP_SIG_MASK = (0x0004 | 0x0008 | 0x0040 | 0x0400 | 0x0800 | 0x8000 | 0x40000 | 0x80000),
 };
 
 struct yudi_awdl_hwdp_peer {
@@ -2337,7 +2339,6 @@ void yudi_awdl_step(void)
     memset(&sta_st, 0, sizeof sta_st);
     nw_wifi_status_get(&sta_st);
     int sta_up = (sta_st.state == NW_STA_UP);
-    uint32_t sta_home_freq = sta_up ? sta_st.freq_mhz : 0u;
     uint32_t sta_data_frames = nw_wifi_stats.frames - nw_wifi_stats.beacons;
     if (!sta_up || !rt->sta_frames_init) {
         rt->sta_last_frames = sta_data_frames;
@@ -2843,8 +2844,7 @@ void yudi_awdl_step(void)
         }
 
         uint64_t min_gap = 0ULL;
-        int offchan_sta = (sta_up && !(sta_home_freq != 0u && next_freq == sta_home_freq)) ? 1 : 0;
-        if (offchan_sta) {
+        if (sta_up) {
             if (sta_busy) {
                 if (tx_queued || escalated) {
                     min_gap = YUDI_AWDL_GAP_STA_BUSY_XFER_MS; /* 80 ms balanced gap under active STA */
@@ -2872,7 +2872,7 @@ void yudi_awdl_step(void)
                     multi = YUDI_AWDL_MAX_BURST_DWELL_MS;
                 }
                 next_dwell = (multi >= YUDI_AWDL_DISC_DWELL_MS) ? multi : YUDI_AWDL_DISC_DWELL_MS;
-            } else if (sta_busy && offchan_sta) {
+            } else if (sta_busy && sta_up) {
                 next_dwell = YUDI_AWDL_STA_BUSY_DWELL_MS; /* 36 ms brief probe under active STA */
             }
         }

@@ -1103,14 +1103,22 @@ int main(void) {
     assert(strstr(diag, "reinj=1") != NULL);
     assert(strstr(diag, "sta_busy=1") != NULL);
 
-    /* 5. Same-channel home_freq == next_freq -> 0 ms gap! */
+    /* 5. Cycle 6: Same-channel home_freq == next_freq STILL enforces STA-priority 960 ms quiet gap & 36 ms dwell! */
     uint32_t same_freq = g_last_roc_freq;
     yudi_awdl_scan_event_hook(2, same_freq);
     yudi_awdl_step();
     g_sta_home_freq = same_freq;
     rocs_before = g_roc_calls;
-    yudi_awdl_step(); /* 0 ms elapsed -> starts immediately! */
-    assert(g_roc_calls == rocs_before + 1);
+    nw_wifi_stats.frames += 10u; /* keep sta_busy=1 */
+    yudi_awdl_step();
+    assert(g_roc_calls == rocs_before); /* 0 ms < 960 ms -> held! */
+    g_now_ms += 959;
+    nw_wifi_stats.frames += 10u;
+    yudi_awdl_step();
+    assert(g_roc_calls == rocs_before); /* 959 ms < 960 ms -> still held! */
+    g_now_ms += 1;
+    yudi_awdl_step();
+    assert(g_roc_calls == rocs_before + 1 && g_last_roc_dur == 36);
     yudi_awdl_scan_event_hook(2, g_last_roc_freq);
     yudi_awdl_step();
 
@@ -1757,7 +1765,7 @@ int main(void) {
         self.assertIn("if (!y_awdl_dp)", tx_mgmt_free)
         # AT-1 & D-01: WCN6855 vdev_start_delay=true LIFO ordering + wmi_mgmt_tx_queue drain before kfree(vif)
         create_fn = mac_c.split("static int yudi_ath11k_awdl_dp_create_vdev_locked(")[1].split("static int yudi_ath11k_awdl_dp_sync_vdev(")[0]
-        self.assertIn("yudi_ath11k_awdl_dp_create_peer_locked(ar, arvif, yudi_awdl_bss_mac", create_fn)
+        self.assertIn("yudi_ath11k_awdl_dp_create_peer_locked(ar, arvif, anchor_mac", create_fn)
         td_fn = mac_c.split("static void yudi_ath11k_awdl_dp_teardown_locked(")[1].split("static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(")[0]
         self.assertLess(td_fn.index("yudi_ath11k_awdl_dp_delete_unicast_peers_locked("), td_fn.index("ath11k_wmi_vdev_down(ar, vdev_id)"))
         self.assertLess(td_fn.index("ath11k_wmi_vdev_stop(ar, vdev_id)"), td_fn.index("yudi_ath11k_awdl_dp_delete_anchor_peer_locked("))
@@ -2849,16 +2857,16 @@ int main(void) {
         sync_fn = mac_c.split("static int yudi_ath11k_awdl_dp_sync_vdev(")[1].split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
         self.assertIn("yudi_ath11k_awdl_dp_send_peer_assoc_locked(ar, arvif, freq_mhz, eff_bw,", sync_fn)
         self.assertLess(sync_fn.index("yudi_awdl_bss_mac, 1,"),
-                        sync_fn.rindex("ath11k_wmi_vdev_up(ar, dp->vdev_id, 1, yudi_awdl_bss_mac"))
-        self.assertLess(sync_fn.rindex("ath11k_wmi_vdev_up(ar, dp->vdev_id, 1, yudi_awdl_bss_mac"),
+                        sync_fn.rindex("ath11k_wmi_vdev_up(ar, dp->vdev_id, up_aid, up_bssid"))
+        self.assertLess(sync_fn.rindex("ath11k_wmi_vdev_up(ar, dp->vdev_id, up_aid, up_bssid"),
                         sync_fn.rindex("WMI_PEER_AUTHORIZE, 1"))
         td_fn = mac_c.split("static void yudi_ath11k_awdl_dp_teardown_locked(")[1].split("static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(")[0]
         self.assertLess(td_fn.index("WMI_PEER_AUTHORIZE, 0"), td_fn.index("ath11k_wmi_vdev_down(ar, vdev_id);"))
 
-        # 3. ensure_peer strictly WMI_PEER_TYPE_TDLS (zero WMI_PEER_TYPE_DEFAULT), 0x0008 TDLS_ACTIVE, 0x0400 WMI_AMPDU_FORCE
+        # 3. ensure_peer strictly WMI_PEER_TYPE_TDLS on STA (zero fallback), WMI_PEER_TYPE_DEFAULT on AP, 0x0008 TDLS_ACTIVE, 0x0400 WMI_AMPDU_FORCE
         ensure_fn = mac_c.split("static int yudi_ath11k_awdl_dp_ensure_peer(")[1].split("static int yudi_ath11k_awdl_dp_reset_peer(")[0]
-        self.assertIn("WMI_PEER_TYPE_TDLS", ensure_fn)
-        self.assertNotIn("WMI_PEER_TYPE_DEFAULT", ensure_fn)
+        self.assertIn("u32 peer_type = dp->is_ap ? WMI_PEER_TYPE_DEFAULT : WMI_PEER_TYPE_TDLS;", ensure_fn)
+        self.assertEqual(ensure_fn.count("yudi_ath11k_awdl_dp_create_peer_locked("), 1)
         self.assertIn("rxcfg & 0x0008", ensure_fn)
         self.assertIn("3u /* ACTIVE_EXTERNAL_CONTROL */", ensure_fn)
         self.assertIn("rxcfg & 0x0400", ensure_fn)
@@ -2880,6 +2888,158 @@ int main(void) {
         self.assertIn("y_wmi_ev_log_cnt >= 16", wmi_c)
         self.assertIn("awdl_wmi: mgmt_rx len=%u freq=%u cat=%u act=%u", wmi_c)
         self.assertIn("y_mgmt_rx_log_cnt < 8", wmi_c)
+
+    def test_t_c6_same_chan_en0_roc_pacing_and_ap_sig_resync(self) -> None:
+        body = r"""
+static int g_sync_calls = 0;
+static int g_td_calls = 0;
+static int g_last_op = 0;
+static int g_td_before_sync = 0;
+
+static int dp_sync(void *c, const uint8_t m[6], uint32_t f, uint8_t bw) {
+    (void)c;(void)m;(void)f;(void)bw;
+    if (g_last_op == 1) g_td_before_sync++;
+    g_last_op = 2;
+    g_sync_calls++;
+    return 0;
+}
+static int dp_ensure(void *c, const uint8_t m[6], int vht, uint8_t nss) { (void)c;(void)m;(void)vht;(void)nss; return 0; }
+static int dp_tx(void *c, const uint8_t *f, size_t l, uint8_t tid, int raw) {
+    (void)c;(void)f;(void)l;(void)tid;(void)raw;
+    yudi_awdl_hw_dp_tx_compl_hook(0);
+    return 0;
+}
+static int dp_mgmt(void *c, const uint8_t *f, size_t l, int na) { (void)c;(void)f;(void)l;(void)na; return 0; }
+static void dp_td(void *c) { (void)c; g_td_calls++; g_last_op = 1; }
+static const struct yudi_awdl_hw_dp_ops g_ops_c6 = { dp_sync, dp_ensure, NULL, NULL, dp_tx, dp_mgmt, dp_td };
+
+int main(void) {
+    struct nw_wifi_awdl_events ev = { on_rx, on_state, on_bt, on_act };
+    nw_wifi_awdl_set_events(&ev);
+    yudi_awdl_register_hw_dp(&g_ops_c6, (void *)0x1);
+    uint8_t self_mac[6] = { 0x06, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    uint8_t peer_mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+    g_sta_state = NW_STA_UP;
+    g_sta_home_freq = 5745u; /* same channel as CN AWDL social ch 149 */
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, self_mac) == 0);
+
+    /* 1. Same-channel en0 ROC pacing: after discovery boost expires & sta_busy=1, gap=960ms & dwell=36ms */
+    yudi_awdl_step(); /* init sta_frames_init & first boost ROC */
+    yudi_awdl_scan_event_hook(2, g_last_roc_freq);
+    yudi_awdl_step();
+    g_now_ms += 4000; /* expire 3000 ms discovery boost */
+    int rocs = g_roc_calls;
+    nw_wifi_stats.frames += 10u;
+    yudi_awdl_step();
+    assert(g_roc_calls == rocs + 1 && g_last_roc_dur == 36);
+    yudi_awdl_scan_event_hook(2, g_last_roc_freq);
+    yudi_awdl_step();
+    rocs = g_roc_calls;
+    g_now_ms += 500;
+    nw_wifi_stats.frames += 10u;
+    yudi_awdl_step();
+    assert(g_roc_calls == rocs); /* held during 960 ms quiet gap even on same channel! */
+    g_now_ms += 460;
+    yudi_awdl_step();
+    assert(g_roc_calls == rocs + 1 && g_last_roc_dur == 36);
+
+    /* 2. Bring up HWDP -> verify 0x20000 (MDMO_ACT) re-applies rxf WITHOUT teardown,
+     *    while 0x40000 (AP_VDEV) and 0x80000 (AP_AWDL_BSSID) force teardown BEFORE sync_vdev! */
+    struct nw_awdl_proto *peer = (struct nw_awdl_proto *)calloc(1, sizeof *peer);
+    assert(nw_awdl_proto_init(peer, peer_mac, g_now_ms) == 0);
+    nw_awdl_proto_set_country(peer, "CN");
+    nw_awdl_proto_set_vht80(peer, true, false);
+    nw_awdl_proto_set_enabled(peer, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    uint8_t psf[1500]; size_t psf_len = 0;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    yudi_awdl_step();
+    uint8_t eth[128] = {0};
+    memcpy(eth, peer_mac, 6); memcpy(eth + 6, self_mac, 6);
+    eth[12] = 0x86; eth[13] = 0xdd; eth[14] = 0x60;
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_sync_calls == 1 && g_td_calls == 0 && g_last_rxf_mode == 4);
+
+    int rxf_before = g_rxf_calls;
+    nw_wifi_awdl_rxcfg(1, 0x20000);
+    eth[20] = 2; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_rxf_calls == rxf_before + 1 && g_last_rxf_cfg == 0x20000 && g_td_calls == 0);
+
+    nw_wifi_awdl_rxcfg(1, 0x40000);
+    eth[20] = 3; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_td_calls == 1 && g_sync_calls == 2 && g_td_before_sync == 1);
+
+    nw_wifi_awdl_rxcfg(1, 0xc0000); /* 0x40000 | 0x80000 */
+    eth[20] = 4; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_td_calls == 2 && g_sync_calls == 3 && g_td_before_sync == 2);
+
+    free(peer);
+    puts("T_C6_SAME_CHAN_EN0_ROC_PACING_AND_AP_SIG_RESYNC_PASS");
+    return 0;
+}
+"""
+        out = run_full_proto_harness(body, "t_c6_pacing_ap")
+        self.assertIn("T_C6_SAME_CHAN_EN0_ROC_PACING_AND_AP_SIG_RESYNC_PASS", out)
+
+    def test_t_c6_ath11k_fp_act_default_and_ap_vdev_lifecycle_contract(self) -> None:
+        bld_path = ROOT / "scripts/build-yudi-ath11k.py"
+        spec = importlib.util.spec_from_file_location("build_yudi_ath11k_c6", bld_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        ref_dir, err = resolve_linux_ath11k_ref()
+        if err is not None:
+            self.fail(err)
+        if ref_dir is None:
+            self.skipTest("No Linux v7.0 ath11k checkout found")
+
+        wmi_c = mod.patch_ath11k_wmi((ref_dir / "wmi.c").read_text(encoding="utf-8"))
+        dp_rx = mod.patch_ath11k_dp_rx((ref_dir / "dp_rx.c").read_text(encoding="utf-8"))
+        mac_c = mod.patch_ath11k_mac((ref_dir / "mac.c").read_text(encoding="utf-8"))
+
+        # 1. wmi.c: ath11k_bcn_tx_status_event drops awdl_dp cleanly before invalid vdev warning
+        bcn_ev = wmi_c.split("static void ath11k_bcn_tx_status_event(")[1].split("static void ath11k_vdev_stopped_event(")[0]
+        self.assertIn("if (arvif && arvif->awdl_dp)", bcn_ev)
+        self.assertLess(bcn_ev.index("arvif->awdl_dp"), bcn_ev.index("invalid vdev id"))
+
+        # 2. dp_rx.c: eff_mode == 4 defaults to fp_act (0x20000 -> action, 0x10000 -> action & ~fp_act)
+        rxf_fn = dp_rx.split("int yudi_ath11k_set_awdl_rx_filter(")[1].split("yudi_rxf_changed = true;")[0]
+        mode4_blk = rxf_fn.split("if (eff_mode == 4) {")[1].split("} else if (eff_mode == 3) {")[0]
+        self.assertIn("(rxcfg & 0x20000) ? action : fp_act", mode4_blk)
+        self.assertNotIn("HTT_RX_MON_FILTER_TLV_FLAGS_MON_STATUS_RING", mode4_blk)
+
+        # 3. mac.c: AP beacon helper (54-byte hidden SSID, tim_offset=48, tim_length=6, no undocumented bcn_offload_control)
+        bcn_fn = mac_c.split("static int yudi_ath11k_awdl_dp_install_ap_bcn_locked(")[1].split("static int yudi_ath11k_awdl_dp_create_vdev_locked(")[0]
+        self.assertIn("WMI_PDEV_PARAM_BEACON_TX_MODE", bcn_fn)
+        self.assertIn("WMI_BEACON_STAGGERED_MODE", bcn_fn)
+        self.assertIn("skb_put_zero(bcn, 54)", bcn_fn)
+        self.assertIn("offs.tim_offset = 48;", bcn_fn)
+        self.assertIn("offs.tim_length = 6;", bcn_fn)
+        self.assertIn("ath11k_wmi_bcn_tmpl(ar, vdev_id, &offs, bcn, 0);", bcn_fn)
+        self.assertIn("kfree_skb(bcn);", bcn_fn)
+        self.assertNotIn("ath11k_wmi_send_bcn_offload_control_cmd", mac_c)
+
+        # 4. mac.c: create_vdev_locked, delete_anchor_peer_locked, sync_vdev, ensure_peer AP mode contracts
+        create_fn = mac_c.split("static int yudi_ath11k_awdl_dp_create_vdev_locked(")[1].split("static int yudi_ath11k_awdl_dp_sync_vdev(")[0]
+        self.assertIn("bool want_ap = !!(rxcfg & 0x40000);", create_fn)
+        self.assertIn("bool want_ap_awdl_bssid = want_ap && !!(rxcfg & 0x80000);", create_fn)
+        self.assertIn("WMI_VDEV_TYPE_AP : WMI_VDEV_TYPE_STA", create_fn)
+        self.assertIn("WMI_VDEV_PARAM_AP_KEEPALIVE_MAX_UNRESPONSIVE_TIME_SECS", create_fn)
+
+        del_anchor = mac_c.split("static void yudi_ath11k_awdl_dp_delete_anchor_peer_locked(")[1].split("static void yudi_ath11k_awdl_dp_teardown_locked(")[0]
+        self.assertIn("dp->is_ap ? dp->self_mac : yudi_awdl_bss_mac", del_anchor)
+
+        sync_fn = mac_c.split("static int yudi_ath11k_awdl_dp_sync_vdev(")[1].split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
+        self.assertIn("sarg.hidden_ssid = dp->is_ap;", sync_fn)
+        ap_up_blk = sync_fn.split("if (dp->is_ap) {")[1].split("} else {")[0]
+        self.assertLess(ap_up_blk.index("yudi_ath11k_awdl_dp_install_ap_bcn_locked("),
+                        ap_up_blk.index("ath11k_wmi_vdev_up(ar, dp->vdev_id, up_aid, up_bssid"))
+
+        ensure_fn = mac_c.split("static int yudi_ath11k_awdl_dp_ensure_peer(")[1].split("static int yudi_ath11k_awdl_dp_reset_peer(")[0]
+        self.assertIn("use_tdls_wmi = !dp->is_ap &&", ensure_fn)
+        self.assertIn("dp->is_ap ? (free_idx + 1) : (free_idx + 2)", ensure_fn)
 
 
 if __name__ == "__main__":
