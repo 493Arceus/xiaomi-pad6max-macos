@@ -3320,6 +3320,89 @@ int main(void) {
             self.assertEqual(len(abi["interface_slots"]), 346)
             self.assertEqual(abi["slots"][363][1], "0xa34d")
 
+    def test_t_c7b_selfhosted_workflow_macos26_dual_runner_contract(self) -> None:
+        wf_path = ROOT / ".github/workflows/build-yudi-selfhosted.yml"
+        wf = wf_path.read_text(encoding="utf-8")
+
+        # 1. Valid YAML (parse via PyYAML if installed, else Ruby stdlib YAML) + header / runner / concurrency / timeout
+        try:
+            import yaml  # type: ignore
+            doc = yaml.safe_load(wf)
+            on_cfg = doc.get("on") if "on" in doc else doc.get(True)
+            runner_in = on_cfg["workflow_dispatch"]["inputs"]["runner"]
+            self.assertEqual(runner_in["options"], ["self-hosted", "macos-26"])
+            self.assertEqual(runner_in["default"], "self-hosted")
+            self.assertIn("inputs.runner || 'self-hosted'", doc["concurrency"]["group"])
+            job = doc["jobs"]["xnu-build-selfhosted"]
+            self.assertIn("inputs.runner || 'self-hosted'", job["runs-on"])
+            self.assertGreaterEqual(int(job["timeout-minutes"]), 300)
+        except ModuleNotFoundError:
+            res = subprocess.run(
+                ["ruby", "-ryaml", "-e", "YAML.load_file(ARGV[0])", str(wf_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"YAML parse failed: {res.stderr}")
+            self.assertIn("options:\n          - self-hosted\n          - macos-26", wf)
+            self.assertIn("default: self-hosted", wf)
+            self.assertIn("group: yudi-selfhosted-xnu-${{ inputs.runner || 'self-hosted' }}", wf)
+            self.assertIn("runs-on: ${{ inputs.runner || 'self-hosted' }}", wf)
+            self.assertIn("timeout-minutes: 300", wf)
+
+        # 2. Homebrew keg-only symlinks (NO $BREW_LLVM/bin in PATH, NO clang/clang++ symlink, Apple clang guard)
+        brew_sec = wf.split('if command -v brew >/dev/null 2>&1 && [ "$(command -v brew)" != "$TOOLS/bin/brew" ]; then')[1].split("\n          else\n")[0]
+        self.assertIn("llvm-objcopy", brew_sec)
+        self.assertIn("llvm-nm", brew_sec)
+        self.assertIn("ld.lld", brew_sec)
+        self.assertIn('"$TOOLS/bin/$t"', brew_sec)
+        self.assertNotIn('PATH="$BREW_LLVM/bin', brew_sec)
+        self.assertNotIn('"$BREW_LLVM/bin" >> "$GITHUB_PATH"', brew_sec)
+        self.assertNotIn("clang++", brew_sec)
+        self.assertNotIn("ln -sf \"$BREW_LLVM/bin/clang\"", brew_sec)
+        self.assertIn('case "$(command -v clang)" in', wf)
+        self.assertIn("FATAL: non-Apple clang shadowed Xcode clang", wf)
+        verify_sec = wf.split('echo "=== VERIFIED TOOLCHAIN ==="')[1].split("- name: Sync repositories")[0]
+        self.assertIn("hash -r\n          echo \"=== VERIFIED TOOLCHAIN ===\"", wf)
+        self.assertIn('if command -v brew >/dev/null 2>&1 && [ "$(command -v brew)" != "$TOOLS/bin/brew" ]; then\n            ld.lld --version | head -n 1\n          elif command -v ld.lld >/dev/null 2>&1; then\n            ld.lld --version | head -n 1\n          fi', verify_sec)
+        self.assertNotIn("\n          ld.lld --version | head -n 1\n", verify_sec)
+
+        # 3. Direct-first ordering on RUNNER_MODE != "self-hosted" (no CN insteadOf hijack)
+        self.assertIn('if [ "$RUNNER_MODE" = "self-hosted" ]; then', wf)
+        self.assertIn("skipping scutil proxy & CN mirror probing; using direct GitHub.", wf)
+        git_retry_sec = wf.split("git_retry() {")[1].split("\n          }\n")[0]
+        self.assertIn('if [ "$RUNNER_MODE" != "self-hosted" ]; then', git_retry_sec)
+        self.assertIn("retrying direct github.com", git_retry_sec)
+        linux_sec = wf.split("if [ ! -d linux-ath11k/.git ]; then")[1].split("if [ ! -f linux-ath11k/drivers")[0]
+        self.assertLess(
+            linux_sec.index('if [ "$RUNNER_MODE" != "self-hosted" ]; then'),
+            linux_sec.index("https://github.com/torvalds/linux.git"),
+        )
+        self.assertIn('ASSET_MIRRORS=("" "https://gh-proxy.org/" "https://ghfast.top/" "https://hk.gh-proxy.com/")', wf)
+        fetch_sec = wf.split("FETCH_OK=0")[1].split('for gp in "${FETCH_MIRRORS[@]}"; do')[0]
+        self.assertIn('if [ "$RUNNER_MODE" != "self-hosted" ]; then', fetch_sec)
+        self.assertLess(fetch_sec.index('"https://github.com/"'), fetch_sec.index('"https://hk.gh-proxy.com/https://github.com/"'))
+
+        # 4. Post-clone actions/cache/restore@v4 & save@v4 gated on macos-26 && !clean_build, ZERO driver archives cached
+        sync_idx = wf.index("- name: Sync repositories into persistent NVMe workspace")
+        key_idx = wf.index("- name: Compute macos-26 XNU cache key")
+        restore_idx = wf.index("- name: Restore feeds and XNU build cache (macos-26)")
+        test_idx = wf.index("- name: Run unit tests and preflight red-line audit")
+        save_idx = wf.index("- name: Save feeds and XNU build cache (macos-26)")
+        self.assertLess(sync_idx, key_idx)
+        self.assertLess(key_idx, restore_idx)
+        self.assertLess(restore_idx, test_idx)
+        self.assertLess(test_idx, save_idx)
+        self.assertEqual(wf.count("uses: actions/cache/restore@v4"), 1)
+        self.assertEqual(wf.count("uses: actions/cache/save@v4"), 1)
+        restore_blk = wf[restore_idx:test_idx]
+        save_blk = wf[save_idx:]
+        for blk in (restore_blk, save_blk):
+            self.assertIn("inputs.runner == 'macos-26' && !inputs.clean_build && inputs.extra_tag != 'turnip-bundle-only'", blk)
+            self.assertIn("-${{ github.run_id }}-${{ github.run_attempt }}", blk)
+            self.assertIn("~/yudi-ci-ws/UniXNU/out/feeds", blk)
+            self.assertIn("tree/build/xnu", blk)
+            for forbidden in ("native-legacy-display", "adreno740", "build-ath11k", "armdt-platform"):
+                self.assertNotIn(forbidden, blk)
+
 
 if __name__ == "__main__":
     unittest.main()
