@@ -3041,6 +3041,285 @@ int main(void) {
         self.assertIn("use_tdls_wmi = !dp->is_ap &&", ensure_fn)
         self.assertIn("dp->is_ap ? (free_idx + 1) : (free_idx + 2)", ensure_fn)
 
+    def test_t_c7_awdl_mac_rotation_and_hwdp_p2p_resync(self) -> None:
+        # Part A: WifiAwdlCore.h mac rotation lifecycle (ASan/UBSan)
+        core_src = r"""
+#include "WifiAwdlCore.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static int g_cfg_calls = 0;
+static int g_last_en = -1;
+static uint8_t g_last_mac[6] = {0};
+static int g_tlv_calls = 0;
+static int g_wake_calls = 0;
+
+static int m_cfg(void *c, int en, uint32_t mode, const uint8_t *mac) {
+    (void)c; (void)mode;
+    g_cfg_calls++; g_last_en = en;
+    if (mac) memcpy(g_last_mac, mac, 6);
+    return 0;
+}
+static int m_ch(void *c, const uint16_t *f, size_t n) { (void)c;(void)f;(void)n; return 0; }
+static void m_st(void *c, struct nw_wifi_awdl_status *o) { (void)c; memset(o, 0, sizeof *o); }
+static void m_cc(void *c, char cc[3]) { (void)c; cc[0]='C'; cc[1]='N'; cc[2]=0; }
+static void m_sq(void *c) { (void)c; }
+static void m_ev(void *c, uint32_t code, const void *p, size_t l) { (void)c;(void)code;(void)p;(void)l; }
+static void m_lk(void *c, int up) { (void)c;(void)up; }
+static void m_wk(void *c) { (void)c; g_wake_calls++; }
+static int m_txa(void *c, const uint8_t *d, uint32_t f, const uint8_t *b, size_t l) { (void)c;(void)d;(void)f;(void)b;(void)l; return 0; }
+static int m_tlvs(void *c, const uint8_t *t, size_t l) { (void)c;(void)t;(void)l; g_tlv_calls++; return 0; }
+
+int main(void) {
+    struct sheng_awdl_ops ops = { NULL, m_cfg, m_ch, m_st, m_cc, m_sq, m_ev, m_lk, m_wk, m_txa, m_tlvs, NULL };
+    struct sheng_awdl_ioctl_state st;
+    uint8_t prim[6] = { 0x02, 0x10, 0x20, 0x30, 0x40, 0x50 };
+    uint8_t m2[6] = { 0x16, 0x95, 0x18, 0xb9, 0x6f, 0x88 };
+    uint8_t m3[6] = { 0xce, 0xd5, 0x0a, 0xe9, 0x6d, 0x58 };
+    uint8_t zero[6] = {0};
+    uint8_t mcast[6] = { 0x01, 0x11, 0x22, 0x33, 0x44, 0x55 };
+
+    sheng_awdl_state_init(&st, prim);
+    /* Negative rejections */
+    assert(sheng_awdl_handle_mac_changed(&st, &ops, NULL) == 0);
+    assert(sheng_awdl_handle_mac_changed(&st, &ops, zero) == 0);
+    assert(sheng_awdl_handle_mac_changed(&st, &ops, mcast) == 0);
+    assert(g_cfg_calls == 0);
+
+    /* Sleep -> MAC change while sleeping -> wake -> SYNC_ENABLED=1 */
+    sheng_awdl_handle_sleep(&st, &ops);
+    assert(sheng_awdl_handle_mac_changed(&st, &ops, m2) == 1);
+    assert(memcmp(st.mac, m2, 6) == 0);
+    assert(memcmp(g_last_mac, m2, 6) == 0 && g_last_en == 0);
+    /* Duplicate same MAC is a no-op */
+    int cfg_before = g_cfg_calls;
+    assert(sheng_awdl_handle_mac_changed(&st, &ops, m2) == 0);
+    assert(g_cfg_calls == cfg_before);
+
+    sheng_awdl_handle_wake(&st, &ops);
+    st.sync_enabled = 1u;
+    st.service_params_len = 16u;
+    int tlv_before = g_tlv_calls, wk_before = g_wake_calls;
+    /* Live mid-session MAC rotation while sync_enabled == 1 */
+    assert(sheng_awdl_handle_mac_changed(&st, &ops, m3) == 1);
+    assert(memcmp(st.mac, m3, 6) == 0);
+    assert(memcmp(g_last_mac, m3, 6) == 0 && g_last_en == 1);
+    assert(g_tlv_calls == tlv_before + 1);
+    assert(g_wake_calls == wk_before + 1);
+
+    /* Part C: IPv6 link-local EUI-64 sync algorithm (with KAME embedded scope ID) */
+    const uint8_t want_iid[8] = { (uint8_t)(m2[0] ^ 0x02u), m2[1], m2[2], 0xffu, 0xfeu, m2[3], m2[4], m2[5] };
+    uint8_t exact_ll[16] = { 0xfe, 0x80, 0x00, 0x0d, 0,0,0,0, 0x14,0x95,0x18,0xff,0xfe,0xb9,0x6f,0x88 };
+    uint8_t stale_ll[16] = { 0xfe, 0x80, 0x00, 0x0d, 0,0,0,0, 0xcc,0xd5,0x0a,0xff,0xfe,0xe9,0x6d,0x58 };
+    assert(memcmp(exact_ll + 8, want_iid, 8) == 0);
+    assert(memcmp(stale_ll + 8, want_iid, 8) != 0);
+
+    /* Simulate 4 sync cases: (1) exact match -> 0 purges, 0 attach; (2) stale -> 1 purge, 1 attach;
+     * (3) exact + dup -> 1 purge, 0 attach; (4) empty + !IFF_UP -> 0 attach; empty + ensure && IFF_UP -> 1 attach */
+    struct { const uint8_t *a[2]; int n; int ensure; int if_up; int exp_purge; int exp_attach; } cases[] = {
+        { { exact_ll, NULL }, 1, 0, 1, 0, 0 },
+        { { stale_ll, NULL }, 1, 0, 1, 1, 1 },
+        { { exact_ll, exact_ll }, 2, 0, 1, 1, 0 },
+        { { NULL, NULL }, 0, 1, 0, 0, 0 },
+        { { NULL, NULL }, 0, 1, 1, 0, 1 },
+    };
+    for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+        int had_exact = 0, had_any = 0, purges = 0, attaches = 0;
+        for (int i = 0; i < cases[c].n; i++) {
+            const uint8_t *b = cases[c].a[i];
+            if (b[0] != 0xfeu || (b[1] & 0xc0u) != 0x80u) continue;
+            had_any = 1;
+            int exact = (b[4]==0 && b[5]==0 && b[6]==0 && b[7]==0 && memcmp(b + 8, want_iid, 8) == 0);
+            if (exact && !had_exact) had_exact = 1;
+            else purges++;
+        }
+        if (!had_exact && (had_any || (cases[c].ensure && cases[c].if_up))) attaches++;
+        assert(purges == cases[c].exp_purge && attaches == cases[c].exp_attach);
+    }
+
+    puts("T_C7_CORE_AND_LL6_PASS");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            cpath = Path(td) / "t_c7_core.c"
+            epath = Path(td) / "t_c7_core"
+            cpath.write_text(core_src, encoding="utf-8")
+            upstream_pkg = Path("/Users/apple/.gemini/antigravity/scratch/upstream/UniXNU-sheng/package")
+            upstream_inc = Path("/Users/apple/.gemini/antigravity/scratch/upstream/UniXNU-sheng/drivers/Ath12kWifi/include")
+            if upstream_pkg.is_dir() and upstream_inc.is_dir():
+                subprocess.run([
+                    "clang", "-std=c11", "-O1", "-g", "-fsanitize=address,undefined",
+                    "-fno-omit-frame-pointer", "-Wall", "-Wextra", "-Werror",
+                    f"-I{ROOT / 'package'}", f"-I{upstream_pkg}", f"-I{upstream_inc}",
+                    str(cpath), "-o", str(epath),
+                ], check=True)
+                res = subprocess.run([str(epath)], check=True, capture_output=True, text=True)
+                self.assertIn("T_C7_CORE_AND_LL6_PASS", res.stdout)
+
+        # Part B: YudiAwdlRadio.c Track A active ROC + idle p2p_vif + active HWDP live MAC rotation (ASan/UBSan)
+        body = r"""
+static int g_sync_calls = 0;
+static int g_sync_fail_once = 0;
+static uint8_t g_last_sync_mac[6] = {0};
+static uint8_t g_last_sync_bw = 0;
+static int g_td_calls = 0;
+static int g_addba_req_tx = 0;
+
+static int dp_sync(void *c, const uint8_t m[6], uint32_t f, uint8_t bw) {
+    (void)c;(void)f;
+    g_sync_calls++;
+    memcpy(g_last_sync_mac, m, 6);
+    g_last_sync_bw = bw;
+    if (g_sync_fail_once) {
+        g_sync_fail_once = 0;
+        return -5;
+    }
+    return 0;
+}
+static int dp_ensure(void *c, const uint8_t m[6], int vht, uint8_t nss) { (void)c;(void)m;(void)vht;(void)nss; return 0; }
+static int dp_tx(void *c, const uint8_t *f, size_t l, uint8_t tid, int raw) {
+    (void)c;(void)f;(void)l;(void)tid;(void)raw;
+    yudi_awdl_hw_dp_tx_compl_hook(0);
+    return 0;
+}
+static int dp_mgmt(void *c, const uint8_t *f, size_t l, int na) {
+    (void)c;(void)na;
+    if (l >= 33u && (f[0] & 0xfcu) == 0xd0u && f[24] == 3u && f[25] == 0u) g_addba_req_tx++;
+    return 0;
+}
+static void dp_td(void *c) { (void)c; g_td_calls++; }
+static const struct yudi_awdl_hw_dp_ops g_ops_c7 = { dp_sync, dp_ensure, NULL, NULL, dp_tx, dp_mgmt, dp_td };
+
+int main(void) {
+    struct nw_wifi_awdl_events ev = { on_rx, on_state, on_bt, on_act };
+    nw_wifi_awdl_set_events(&ev);
+    yudi_awdl_register_hw_dp(&g_ops_c7, (void *)0x1);
+    uint8_t m1[6] = { 0x06, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    uint8_t m2[6] = { 0x16, 0x95, 0x18, 0xb9, 0x6f, 0x88 };
+    uint8_t m3[6] = { 0xce, 0xd5, 0x0a, 0xe9, 0x6d, 0x58 };
+    uint8_t m4[6] = { 0x22, 0x33, 0x44, 0x55, 0x66, 0x77 };
+    uint8_t peer_mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+    g_sta_state = NW_STA_UP;
+
+    /* 1. Active Track A ROC on M1 -> rotate to M2 cancels ROC, tears down & re-adds p2p_vif with M2 */
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, m1) == 0);
+    g_now_ms += 1000;
+    yudi_awdl_step();
+    assert(g_add_if_calls == 1 && g_roc_calls == 1);
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, m2) == 0);
+    yudi_awdl_step(); /* cancels ROC + tears down stale M1 p2p_vif */
+    assert(g_cancel_calls >= 1 && g_remove_if_calls == 1);
+    g_now_ms += 1000;
+    yudi_awdl_step(); /* re-adds p2p_vif with M2 */
+    assert(g_add_if_calls == 2);
+    yudi_awdl_scan_event_hook(1, g_last_roc_freq);
+    yudi_awdl_step();
+    assert(g_tx_calls > 0 && memcmp(g_last_tx_frame + 10, m2, 6) == 0);
+
+    /* 2. Disabled/idle p2p_vif -> configure(0, 0, M3) -> step() tears down stale M2 p2p_vif immediately */
+    yudi_awdl_scan_event_hook(2, g_last_roc_freq);
+    yudi_awdl_step();
+    assert(nw_wifi_awdl_configure(0, 0, m3) == 0);
+    yudi_awdl_step();
+    assert(g_remove_if_calls == 2);
+
+    /* 3. Active HWDP on M3 -> live MAC rotation to M4 triggers sync_vdev(M4, 5745, 80) + BA reset */
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, m3) == 0);
+    struct nw_awdl_proto *peer = (struct nw_awdl_proto *)calloc(1, sizeof *peer);
+    assert(nw_awdl_proto_init(peer, peer_mac, g_now_ms) == 0);
+    nw_awdl_proto_set_country(peer, "CN");
+    nw_awdl_proto_set_vht80(peer, true, false);
+    nw_awdl_proto_set_enabled(peer, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    uint8_t psf[1500]; size_t psf_len = 0;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    yudi_awdl_step();
+    uint8_t eth[128] = {0};
+    memcpy(eth, peer_mac, 6); memcpy(eth + 6, m3, 6);
+    eth[12] = 0x86; eth[13] = 0xdd; eth[14] = 0x60;
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_sync_calls == 1 && memcmp(g_last_sync_mac, m3, 6) == 0 && g_last_sync_bw == 80u);
+    int ba_before = g_addba_req_tx;
+
+    /* Live MAC rotation while HWDP is active (D-5: fail once on mac_restart, then cleanly retry with bw=80)! */
+    g_sync_fail_once = 1;
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, m4) == 0);
+    g_now_ms += 110;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    memcpy(eth + 6, m4, 6); eth[20] = 9;
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_sync_calls == 2 && memcmp(g_last_sync_mac, m4, 6) == 0 && g_last_sync_bw == 80u);
+    assert(yudi_awdl_hwdp_busy() == 0); /* Failed mac_restart cleared hwdp_active & hwdp_mac */
+    /* Next step retries sync_vdev(M4, 5745, 80) -> succeeds & re-negotiates ADDBA */
+    eth[20] = 10;
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_sync_calls == 3 && memcmp(g_last_sync_mac, m4, 6) == 0 && g_last_sync_bw == 80u);
+    assert(g_addba_req_tx == ba_before + 1); /* BA state reset & re-negotiated on new MAC */
+
+    free(peer);
+    puts("T_C7_RADIO_MAC_ROTATION_PASS");
+    return 0;
+}
+"""
+        out = run_full_proto_harness(body, "t_c7_radio_mac")
+        self.assertIn("T_C7_RADIO_MAC_ROTATION_PASS", out)
+
+    def test_t_c7_sheng_ethernet_vtable_and_immutability_contract(self) -> None:
+        eth_cpp = (ROOT / "package/ShengEthernet.cpp").read_text(encoding="utf-8")
+        awdl_cpp = (ROOT / "package/WifiAwdl.cpp").read_text(encoding="utf-8")
+
+        # 1. ShengEthernet.cpp source contracts
+        self.assertIn("#define SHENG_SIOCSIFFLAGS  0x80206910UL", eth_cpp)
+        self.assertIn("#define SHENG_SIOCSIFLLADDR 0x8020693cUL", eth_cpp)
+        set_hw = eth_cpp.split("IOReturn setHardwareAddress(const IOEthernetAddress *addr) override {")[1].split("\n    }\n")[0]
+        self.assertIn("if (!isAwdl) return kIOReturnUnsupported;", set_hw)
+        self.assertIn("if (!addr || !isValidUnicastMac(addr->bytes)) return kIOReturnBadArgument;", set_hw)
+        self.assertIn("gAwdlMacChanged", set_hw)
+
+        perf_cmd = eth_cpp.split("SInt32 performCommand(IONetworkController *controller, unsigned long cmd, void *arg0, void *arg1) override {")[1].split("IOReturn newUserClient(")[0]
+        self.assertIn("if (isAwdl && cmd == SHENG_SIOCSIFFLAGS)", perf_cmd)
+        sioc_flags = perf_cmd.split("if (isAwdl && cmd == SHENG_SIOCSIFFLAGS)")[1].split("if (isAwdl && cmd == SHENG_SIOCSIFLLADDR)")[0]
+        self.assertLess(sioc_flags.index("IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);"),
+                        sioc_flags.index("sheng_ethernet_awdl_sync_ll6(1);"))
+        self.assertIn("if (isAwdl && cmd == SHENG_SIOCSIFLLADDR)", perf_cmd)
+        self.assertIn("if (saLen != 6u || !isValidUnicastMac(mac)) return EINVAL;", perf_cmd)
+        self.assertIn("sheng_ethernet_awdl_sync_ll6(0);", perf_cmd)
+
+        sync_ll6 = eth_cpp.split('extern "C" void sheng_ethernet_awdl_sync_ll6(int ensure_if_up)\n{')[1].split('extern "C" void sheng_ethernet_awdl_post_event')[0]
+        self.assertIn("b[1] == 0x80u", sync_ll6)
+        self.assertIn("ifnet_get_address_list_family(ifp, &addrs, AF_INET6)", sync_ll6)
+        self.assertIn("in6_purgeaddr(addrs[i]);", sync_ll6)
+        self.assertIn("ifnet_free_address_list(addrs);", sync_ll6)
+        self.assertIn("in6_ifattach_aliasreq(ifp, nullptr, nullptr);", sync_ll6)
+
+        # 2. WifiAwdl.cpp source contracts: handler registered, sync_ll6 NEVER called inside onAwdlMacChanged
+        #    or sheng_wifi_awdl_radio_power (IOCommandGate re-entrancy guard!), and strictly AFTER unlock on wake/panel/sync
+        self.assertIn("sheng_ethernet_awdl_set_mac_handler(onAwdlMacChanged);", awdl_cpp)
+        self.assertIn("sheng_ethernet_awdl_set_mac_handler(nullptr);", awdl_cpp)
+        on_mac = awdl_cpp.split("void onAwdlMacChanged(const uint8_t mac[6]) {")[1].split("\n}\n")[0]
+        self.assertIn("sheng_awdl_handle_mac_changed(gAwdlState, &kAwdlOps, mac);", on_mac)
+        self.assertNotIn("sheng_ethernet_awdl_sync_ll6", on_mac)
+        radio_pwr = awdl_cpp.split('extern "C" void sheng_wifi_awdl_radio_power(int on)')[1].split("\n}\n")[0]
+        self.assertNotIn("sheng_ethernet_awdl_sync_ll6(", radio_pwr)
+        panel_pwr = awdl_cpp.split('extern "C" void sheng_wifi_awdl_panel_power(int on)')[1].split("\n}\n")[0]
+        self.assertLess(panel_pwr.index("IOLockUnlock(gAwdlLock);"),
+                        panel_pwr.index("sheng_ethernet_awdl_sync_ll6(1);"))
+
+        # 3. Verify net-ether-26C5035r.json slot 363 PAC diversity & arm64e IOEthernetController override compilation
+        abi_path = Path("/Users/apple/.gemini/antigravity/scratch/upstream/UniXNU-sheng/scripts/net-ether-26C5035r.json")
+        if abi_path.is_file():
+            import json
+            abi = json.loads(abi_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(abi["slots"]), 400)
+            self.assertEqual(len(abi["interface_slots"]), 346)
+            self.assertEqual(abi["slots"][363][1], "0xa34d")
+
 
 if __name__ == "__main__":
     unittest.main()

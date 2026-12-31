@@ -40,6 +40,8 @@ extern "C" bool sheng_ethernet_awdl_attach(int (*output)(mbuf_t), int (*request)
 extern "C" void sheng_ethernet_awdl_link(bool up);
 extern "C" ifnet_t sheng_ethernet_awdl_ifnet(void);
 extern "C" bool sheng_ethernet_awdl_mac(uint8_t out[6]);
+extern "C" void sheng_ethernet_awdl_set_mac_handler(void (*handler)(const uint8_t mac[6]));
+extern "C" void sheng_ethernet_awdl_sync_ll6(int ensure_if_up);
 extern "C" void sheng_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t length);
 extern "C" unsigned sheng_receive_awdl_batch(mbuf_t packets);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
@@ -252,6 +254,13 @@ const sheng_awdl_ops kAwdlOps = {
 };
 
 const sheng_awdl_errnos kAwdlErrnos = { EINVAL, EOPNOTSUPP };
+
+void onAwdlMacChanged(const uint8_t mac[6]) {
+  if (!gAwdlLock || !gAwdlState || !mac) return;
+  IOLockLock(gAwdlLock);
+  (void)sheng_awdl_handle_mac_changed(gAwdlState, &kAwdlOps, mac);
+  IOLockUnlock(gAwdlLock);
+}
 
 void onAwdlRxFlush(void) {
   mbuf_t head = nullptr;
@@ -545,13 +554,16 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
   bool logCtrlSet = false;
 
   IOLockLock(gAwdlLock);
+  const uint8_t wasSync = gAwdlState->sync_enabled;
   rc = sheng_awdl_handle_ioctl(gAwdlState, &kAwdlOps, &kAwdlErrnos,
                                isSet ? 1 : 0, rq->req_type, &reqVal, &outLen, buf, cap);
+  const uint8_t nowSync = gAwdlState->sync_enabled;
   if (isKeyCtrlSet && gAwdlCtrlLogCount < kAwdlDiagLogLimit) {
     gAwdlCtrlLogCount++;
     logCtrlSet = true;
   }
   IOLockUnlock(gAwdlLock);
+  if (!wasSync && nowSync) sheng_ethernet_awdl_sync_ll6(1);
   if (isSet && rq->req_type == SHENG_A80211_AWDL_PEER_PRESENCE) drainAwdlNodes();
 
   if (rc == 0 && !isSet) {
@@ -598,9 +610,13 @@ IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void 
   if (message == kIOMessageSystemWillSleep) {
     sheng_wifi_awdl_sleep_quiesce();
   } else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) {
+    uint8_t ethMac[6];
+    const bool haveMac = sheng_ethernet_awdl_mac(ethMac);
     IOLockLock(gAwdlLock);
+    if (haveMac) (void)sheng_awdl_handle_mac_changed(gAwdlState, &kAwdlOps, ethMac);
     sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);
     IOLockUnlock(gAwdlLock);
+    sheng_ethernet_awdl_sync_ll6(1);
   }
   return kIOReturnSuccess;
 }
@@ -625,9 +641,14 @@ extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
 extern "C" void sheng_wifi_awdl_radio_power(int on) {
   if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
   if (!on) onAwdlRxFlush();
+  uint8_t ethMac[6];
+  const bool haveMac = on && sheng_ethernet_awdl_mac(ethMac);
   IOLockLock(gAwdlLock);
+  if (haveMac) (void)sheng_awdl_handle_mac_changed(gAwdlState, &kAwdlOps, ethMac);
   sheng_awdl_handle_radio_power(gAwdlState, &kAwdlOps, on);
   IOLockUnlock(gAwdlLock);
+  /* NOTE: Called under IOCommandGate from ShengEthernet::enable()/disable() — NEVER call
+   * LL6 sync here (handled post-gate in SIOCSIFFLAGS performCommand). */
   if (!on && gAwdlNodeLock && gAwdlNodes) {
     IOLockLock(gAwdlNodeLock);
     sheng_awdl_nodes_clear(gAwdlNodes);
@@ -642,7 +663,10 @@ extern "C" void sheng_wifi_awdl_panel_power(int on) {
     return;
   }
   if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+  uint8_t ethMac[6];
+  const bool haveMac = sheng_ethernet_awdl_mac(ethMac);
   IOLockLock(gAwdlLock);
+  if (haveMac) (void)sheng_awdl_handle_mac_changed(gAwdlState, &kAwdlOps, ethMac);
   if (gAwdlState->sleeping || gAwdlState->power_on || gAwdlState->power_before_sleep) {
     sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);
     if (gAwdlState->power_on) {
@@ -650,6 +674,7 @@ extern "C" void sheng_wifi_awdl_panel_power(int on) {
     }
   }
   IOLockUnlock(gAwdlLock);
+  sheng_ethernet_awdl_sync_ll6(1);
 }
 
 extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
@@ -681,15 +706,19 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
     gAwdlNodeLock = nullptr;
     awdlLog(3, "wifi-awdl: neighbour table allocation failed");
   }
+  sheng_ethernet_awdl_set_mac_handler(onAwdlMacChanged);
   uint8_t ethMac[6];
   if (sheng_ethernet_awdl_mac(ethMac)) {
+    IOLockLock(gAwdlLock);
     memcpy(gAwdlState->mac, ethMac, 6);
+    IOLockUnlock(gAwdlLock);
   }
 
   gAwdlRxLock = IOLockAlloc();
   nw_wifi_awdl_set_rx_flush(onAwdlRxFlush);
   nw_wifi_awdl_set_events(&kAwdlDriverEvents);
   if (!sheng_ethernet_awdl_attach(awdlOutput, awdlIoctlRequest, awdlKernelRequest)) {
+    sheng_ethernet_awdl_set_mac_handler(nullptr);
     nw_wifi_awdl_set_rx_flush(nullptr);
     if (gAwdlRxLock) { IOLockFree(gAwdlRxLock); gAwdlRxLock = nullptr; }
     if (gAwdlNodes) IOFreeData(gAwdlNodes, sizeof(*gAwdlNodes));

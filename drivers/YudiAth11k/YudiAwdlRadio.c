@@ -250,6 +250,7 @@ struct yudi_awdl_runtime {
     uint32_t hwdp_freq;
     uint8_t hwdp_bw;
     uint8_t hwdp_raw_encap;
+    uint8_t hwdp_mac[6];
     uint32_t hwdp_cfg_sig;
     uint32_t hwdp_fail_streak;
     uint64_t hwdp_xfer_hold_until_ms;
@@ -427,6 +428,7 @@ static void teardown_p2p_vif_worker(struct yudi_awdl_runtime *rt)
     void (*bt_cb)(int) = 0;
 
     awdl_lock();
+    rt->cancel_req = 0;
     if (rt->roc_active) {
         had_roc = 1;
         rt->roc_active = 0;
@@ -1233,8 +1235,9 @@ int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_ov
         return 0;
     }
     if (enable) {
+        int mac_changed = 0;
         if (mac_override && nw_p2p_mac_is_valid_unicast(mac_override)) {
-            int mac_changed = (memcmp(rt->proto.self_mac, mac_override, 6) != 0);
+            mac_changed = (memcmp(rt->proto.self_mac, mac_override, 6) != 0);
             memcpy(rt->proto.self_mac, mac_override, 6);
             nw_awdl_mac_to_ipv6_ll(mac_override, rt->proto.self_ipv6_ll);
             if (mac_changed) {
@@ -1250,13 +1253,21 @@ int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_ov
         }
         nw_awdl_proto_set_enabled(&rt->proto, true, oper_mode ? oper_mode : NW_AWDL_OPER_MODE_AUTO, now_ms);
         nw_awdl_rx_ring_set_enabled(&rt->mgmt_rx, true);
-        rt->cancel_req = 0;
+        rt->cancel_req = (mac_changed && rt->roc_active) ? 1 : 0;
         if (now_ms >= rt->discovery_boost_cooldown_until_ms) {
             rt->discovery_boost_until_ms = now_ms + YUDI_AWDL_DISC_BOOST_MS;
             rt->discovery_boost_cooldown_until_ms = rt->discovery_boost_until_ms + YUDI_AWDL_DISC_COOLDOWN_MS;
         }
         __atomic_store_n(&g_awdl_active, 1, __ATOMIC_RELEASE);
     } else {
+        if (mac_override && nw_p2p_mac_is_valid_unicast(mac_override)) {
+            memcpy(rt->proto.self_mac, mac_override, 6);
+            nw_awdl_mac_to_ipv6_ll(mac_override, rt->proto.self_ipv6_ll);
+            if (rt->proto.peer_count == 0u) {
+                memcpy(rt->proto.election.master_addr, rt->proto.self_mac, 6);
+                memcpy(rt->proto.election.sync_addr, rt->proto.self_mac, 6);
+            }
+        }
         nw_awdl_proto_set_enabled(&rt->proto, false, oper_mode, now_ms);
         rt->proto.election.self_metric = YUDI_AWDL_SELF_METRIC;
         rt->proto.election.master_metric = YUDI_AWDL_SELF_METRIC;
@@ -1862,6 +1873,7 @@ static void hwdp_teardown_worker(struct yudi_awdl_runtime *rt)
     rt->hwdp_freq = 0u;
     rt->hwdp_bw = 0u;
     rt->hwdp_raw_encap = 0u;
+    memset(rt->hwdp_mac, 0, sizeof rt->hwdp_mac);
     rt->proto.suppress_ch6_in_xfer = false;
     rt->proto.hwdp_5g_lock = false;
     memset(rt->hwdp_peers, 0, sizeof rt->hwdp_peers);
@@ -2535,6 +2547,18 @@ void yudi_awdl_step(void)
     if (notify_bt && bt_cb) {
         bt_cb(bt_val);
     }
+    /* Cycle 7: Immediately tear down stale-MAC P2P_DEVICE vif even when !enabled or idle. */
+    if (rt->p2p_added && rt->p2p_vif) {
+        uint8_t self_mac_snap[6];
+        awdl_lock();
+        memcpy(self_mac_snap, rt->proto.self_mac, 6);
+        awdl_unlock();
+        if (memcmp(rt->p2p_vif->addr, self_mac_snap, 6) != 0) {
+            teardown_p2p_vif_worker(rt);
+            roc_active = 0;
+            roc_ready = 0;
+        }
+    }
     if (!enabled || coex_busy) {
         if (__atomic_load_n(&rt->hwdp_active, __ATOMIC_ACQUIRE)) {
             hwdp_teardown_worker(rt);
@@ -2634,17 +2658,18 @@ void yudi_awdl_step(void)
                 hwdp_teardown_worker(rt);
                 was_active = 0;
             }
+            uint8_t self_mac_copy[6];
+            awdl_lock();
+            memcpy(self_mac_copy, rt->proto.self_mac, 6);
+            awdl_unlock();
             int want_raw = yudi_awdl_hwdp_raw_encap();
             int bmiss_rec = __atomic_exchange_n(&rt->hwdp_bmiss_pending, 0, __ATOMIC_ACQ_REL);
-            int chan_or_bmiss_restart = was_active && (rt->hwdp_freq != want_freq || bmiss_rec);
+            int mac_restart = was_active && (memcmp(rt->hwdp_mac, self_mac_copy, 6) != 0);
+            int chan_or_bmiss_restart = was_active && (rt->hwdp_freq != want_freq || bmiss_rec || mac_restart);
             int need_sync = !was_active || rt->hwdp_freq != want_freq ||
-                            (uint8_t)want_raw != rt->hwdp_raw_encap;
+                            (uint8_t)want_raw != rt->hwdp_raw_encap || mac_restart;
             if (need_sync || bmiss_rec) {
-                uint8_t self_mac_copy[6];
-                awdl_lock();
-                memcpy(self_mac_copy, rt->proto.self_mac, 6);
-                awdl_unlock();
-                uint8_t req_bw = (was_active && rt->hwdp_freq == want_freq && bmiss_rec) ? 0u : 80u;
+                uint8_t req_bw = (was_active && !mac_restart && rt->hwdp_freq == want_freq && bmiss_rec) ? 0u : 80u;
                 int sret = dp_ops->sync_vdev(dp_ctx, self_mac_copy, want_freq, req_bw);
                 if (sret == 0) {
                     awdl_lock();
@@ -2652,6 +2677,7 @@ void yudi_awdl_step(void)
                     rt->hwdp_freq = want_freq;
                     rt->hwdp_bw = 80u;
                     rt->hwdp_raw_encap = (uint8_t)want_raw;
+                    memcpy(rt->hwdp_mac, self_mac_copy, 6);
                     rt->hwdp_cfg_sig = cfg_sig;
                     rt->hwdp_fail_streak = 0u;
                     rt->proto.current_slot_freq_mhz = want_freq;
@@ -2675,6 +2701,7 @@ void yudi_awdl_step(void)
                         rt->hwdp_freq = 0u;
                         rt->hwdp_bw = 0u;
                         rt->hwdp_raw_encap = 0u;
+                        memset(rt->hwdp_mac, 0, sizeof rt->hwdp_mac);
                         rt->proto.suppress_ch6_in_xfer = false;
                         rt->proto.hwdp_5g_lock = false;
                         memset(rt->hwdp_peers, 0, sizeof rt->hwdp_peers);
@@ -3140,6 +3167,11 @@ int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_ov
 
     awdl_lock();
     g_st.oper_mode = oper_mode;
+    if (mac_override && (mac_override[0] & 1u) == 0u &&
+        (uint8_t)(mac_override[0] | mac_override[1] | mac_override[2] |
+                  mac_override[3] | mac_override[4] | mac_override[5]) != 0u) {
+        memcpy(g_st.self_mac, mac_override, 6);
+    }
     if (!enable) {
         g_st.enabled = 0;
         g_st.sync_enabled = 0;
@@ -3156,9 +3188,6 @@ int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_ov
             notify_bt_off = 1;
         }
     } else {
-        if (mac_override) {
-            memcpy(g_st.self_mac, mac_override, 6);
-        }
         g_st.enabled = 1;
         g_st.sync_enabled = 1;
         g_cancel_req = 0;
