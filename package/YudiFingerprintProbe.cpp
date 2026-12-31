@@ -45,7 +45,6 @@ int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length) __attr
 void sheng_fw_close(void *handle) __attribute__((weak_import));
 int native_ufs_query_desc(uint8_t idn, uint8_t index, void *dst, uint32_t max_bytes, uint32_t *actual_bytes) __attribute__((weak_import));
 int native_ufs_rpmb_scsi(const uint8_t *cdb, uint32_t cdb_len, int direction, void *buf, uint32_t bytes, uint32_t *scsi_status) __attribute__((weak_import));
-void yudi_fp_notify_bio_unlocked(void) __attribute__((weak_import));
 }
 
 extern "C" {
@@ -1220,7 +1219,6 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         gFp.rt->bioUnlocked = 1u;
         gFp.rt->bioUnlockedMs = nowMs();
         IOLockUnlock(lock);
-        if (&yudi_fp_notify_bio_unlocked != nullptr) yudi_fp_notify_bio_unlocked();
         return 0;
     }
     if (opt == YUDI_FP_CTL_ACM_MATCH) {
