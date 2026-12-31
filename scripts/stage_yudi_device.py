@@ -1055,6 +1055,37 @@ static int unixnu_require_root(const struct sysctl_req *req) {
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
 }
 
+extern int nw_wifi_awdl_diag_text(char *out, size_t cap) __attribute__((weak_import));
+extern int nw_wifi_awdl_rxcfg(int set, int val) __attribute__((weak_import));
+
+static int yudi_awdl_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[384];
+  buf[0] = 0;
+  if (&nw_wifi_awdl_diag_text) {
+    (void)nw_wifi_awdl_diag_text(buf, sizeof(buf));
+  } else {
+    snprintf(buf, sizeof(buf), "en=0 (unavailable)");
+  }
+  return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_awdl, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_awdl_sysctl, "A", "Yudi WCN6855 software AWDL diagnostic snapshot");
+
+static int yudi_awdl_rxcfg_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&nw_wifi_awdl_rxcfg) return ENOTSUP;
+  int value = nw_wifi_awdl_rxcfg(0, 0);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  (void)nw_wifi_awdl_rxcfg(1, value);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_awdl_rxcfg_sysctl, "I", "Yudi WCN6855 software AWDL RX filter config");
+
 static int yudi_reboot_fastboot_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   int value = 0;

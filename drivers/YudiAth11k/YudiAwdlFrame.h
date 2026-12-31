@@ -74,9 +74,18 @@ static inline size_t yudi_awdl_data_to_eth(const uint8_t *dot11, size_t len,
         hdr_len += 6u;
     }
     if ((subtype & 0x08u) != 0u) { /* QoS Data */
-        hdr_len += 2u;
-        if ((fc & 0x8000u) != 0u) { /* +HTC / Order bit */
-            hdr_len += 4u;
+        /* WCN6855 DP_RX_DECAP_TYPE_NATIVE_WIFI strips the 2-byte QoS Control field
+         * while keeping FC bit 0x0080 set, placing LLC/SNAP directly at byte +24. */
+        if ((fc & 0x0300u) != 0x0300u && (fc & 0x8000u) == 0u &&
+            len >= 32u &&
+            dot11[24] == 0xaau && dot11[25] == 0xaau && dot11[26] == 0x03u &&
+            !(len >= 34u && dot11[26] == 0xaau && dot11[27] == 0xaau && dot11[28] == 0x03u)) {
+            hdr_len = 24u;
+        } else {
+            hdr_len += 2u;
+            if ((fc & 0x8000u) != 0u) { /* +HTC / Order bit */
+                hdr_len += 4u;
+            }
         }
     }
     if (len < hdr_len + 8u) {
@@ -86,16 +95,35 @@ static inline size_t yudi_awdl_data_to_eth(const uint8_t *dot11, size_t len,
     if (llc[0] != 0xaau || llc[1] != 0xaau || llc[2] != 0x03u) {
         return 0u;
     }
-    const size_t payload_len = len - (hdr_len + 8u);
+    uint8_t et0, et1;
+    const uint8_t *payload;
+    size_t payload_len;
+    if (llc[3] == yudi_awdl_oui[0] && llc[4] == yudi_awdl_oui[1] && llc[5] == yudi_awdl_oui[2] &&
+        llc[6] == 0x08u && llc[7] == 0x00u) {
+        /* Apple AWDL LLC/SNAP (AA AA 03 00 17 F2 08 00) + 8-byte AWDL data subheader
+         * (03 04 <seq_le16> 00 00 <ethertype_be16>). */
+        if (len < hdr_len + 16u) {
+            return 0u;
+        }
+        et0 = llc[14];
+        et1 = llc[15];
+        payload = llc + 16u;
+        payload_len = len - (hdr_len + 16u);
+    } else {
+        et0 = llc[6];
+        et1 = llc[7];
+        payload = llc + 8u;
+        payload_len = len - (hdr_len + 8u);
+    }
     if (payload_len > 1500u || 14u + payload_len > eth_cap) {
         return 0u;
     }
     memcpy(eth_out, dot11 + 4, 6);
     memcpy(eth_out + 6, dot11 + 10, 6);
-    eth_out[12] = llc[6];
-    eth_out[13] = llc[7];
+    eth_out[12] = et0;
+    eth_out[13] = et1;
     if (payload_len > 0u) {
-        memcpy(eth_out + 14, llc + 8, payload_len);
+        memcpy(eth_out + 14, payload, payload_len);
     }
     return 14u + payload_len;
 }

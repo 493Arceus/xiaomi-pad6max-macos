@@ -108,6 +108,8 @@ int yudi_audio_status_text(char *, size_t) __attribute__((weak_import));
 int yudi_audio_step(uint32_t, char *, size_t) __attribute__((weak_import));
 int yudi_wifi_launch(unsigned) __attribute__((weak_import));
 int yudi_wifi_status_text(char *, size_t) __attribute__((weak_import));
+int nw_wifi_awdl_diag_text(char *, size_t) __attribute__((weak_import));
+int nw_wifi_awdl_rxcfg(int, int) __attribute__((weak_import));
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_cdsp_stats[16] __attribute__((weak_import));
@@ -1268,6 +1270,32 @@ static void handleConsoleCmd(const char *cmd) {
             conPrint("\r\n");
         } else {
             conPrint("wifi info: unavailable\r\n");
+        }
+    } else if (!strcmp(cmd, "awdl")) {
+        if (nw_wifi_awdl_diag_text) {
+            char abuf[384];
+            abuf[0] = 0;
+            const int rc = nw_wifi_awdl_diag_text(abuf, sizeof(abuf));
+            snprintf(buf, sizeof(buf), "awdl rc=%d ", rc);
+            conPrint(buf);
+            conPrint(abuf);
+            conPrint("\r\n");
+        } else {
+            conPrint("awdl: unavailable\r\n");
+        }
+    } else if (!strncmp(cmd, "awdl rxcfg", 10)) {
+        if (nw_wifi_awdl_rxcfg) {
+            int32_t v = 0;
+            int res = 0;
+            if (cmd[10] == ' ' && parseIntList(cmd + 11, &v, 1) == 1) {
+                res = nw_wifi_awdl_rxcfg(1, v);
+            } else {
+                res = nw_wifi_awdl_rxcfg(0, 0);
+            }
+            snprintf(buf, sizeof(buf), "awdl_rxcfg=%d\r\n", res);
+            conPrint(buf);
+        } else {
+            conPrint("awdl rxcfg: unavailable\r\n");
         }
     } else if (!strncmp(cmd, "audio start", 11)) {
         int32_t args[3] = {1, 0, 2};

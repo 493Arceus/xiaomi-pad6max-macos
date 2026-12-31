@@ -32,6 +32,853 @@ def find_llvm_tool(name: str) -> str:
     raise RuntimeError(f'Missing LLVM tool: {name} (install Homebrew llvm)')
 
 
+def _replace_once(text: str, old: str, new: str, label: str) -> str:
+    n = text.count(old)
+    if n != 1:
+        raise RuntimeError(f'{label}: expected 1 anchor match, found {n}')
+    return text.replace(old, new, 1)
+
+
+def patch_ath11k_wmi(wmi_source: str) -> str:
+    """Apply fail-fast Track A AWDL off-channel TX/RX/scan patches to Linux v7.0 ath11k wmi.c."""
+    # 1. WMI TLV policy for WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT
+    wmi_source = _replace_once(
+        wmi_source,
+        '\t[WMI_TAG_MGMT_TX_COMPL_EVENT]\n\t\t= { .min_len = sizeof(struct wmi_mgmt_tx_compl_event) },',
+        '\t[WMI_TAG_MGMT_TX_COMPL_EVENT]\n\t\t= { .min_len = sizeof(struct wmi_mgmt_tx_compl_event) },\n'
+        '\t[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT]\n\t\t= { .min_len = 3 * sizeof(u32) },',
+        'wmi.c wmi_tlv_policies OFFCHAN_DATA_TX_COMPL_EVENT',
+    )
+
+    # 2. ath11k_wmi_mgmt_send: off-channel unicast data -> WMI_OFFCHAN_DATA_TX_SEND_CMDID + chanfreq fallback
+    wmi_source = _replace_once(
+        wmi_source,
+        '\tcmd = (struct wmi_mgmt_send_cmd *)skb->data;\n'
+        '\tcmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_MGMT_TX_SEND_CMD) |\n'
+        '\t\t\t  FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);\n'
+        '\tcmd->vdev_id = vdev_id;\n'
+        '\tcmd->desc_id = buf_id;\n'
+        '\tcmd->chanfreq = ath11k_wmi_mgmt_get_freq(ar, info);\n'
+        '\tcmd->paddr_lo = lower_32_bits(ATH11K_SKB_CB(frame)->paddr);\n'
+        '\tcmd->paddr_hi = upper_32_bits(ATH11K_SKB_CB(frame)->paddr);\n'
+        '\tcmd->frame_len = frame->len;\n'
+        '\tcmd->buf_len = buf_len;\n'
+        '\tcmd->tx_params_valid = !!tx_params_valid;\n'
+        '\n'
+        '\tframe_tlv = (struct wmi_tlv *)(skb->data + sizeof(*cmd));\n'
+        '\tframe_tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_BYTE) |\n'
+        '\t\t\t    FIELD_PREP(WMI_TLV_LEN, buf_len);\n'
+        '\n'
+        '\tmemcpy(frame_tlv->value, frame->data, buf_len);\n'
+        '\n'
+        '\tath11k_ce_byte_swap(frame_tlv->value, buf_len);\n'
+        '\n'
+        '\tif (tx_params_valid) {\n'
+        '\t\tparams =\n'
+        '\t\t(struct wmi_mgmt_send_params *)(skb->data + (len - sizeof(*params)));\n'
+        '\t\tparams->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_TX_SEND_PARAMS) |\n'
+        '\t\t\t\t     FIELD_PREP(WMI_TLV_LEN,\n'
+        '\t\t\t\t\t\tsizeof(*params) - TLV_HDR_SIZE);\n'
+        '\t\tparams->tx_params_dword1 |= WMI_TX_PARAMS_DWORD1_CFR_CAPTURE;\n'
+        '\t}\n'
+        '\n'
+        '\tret = ath11k_wmi_cmd_send(wmi, skb, WMI_MGMT_TX_SEND_CMDID);',
+        '\t{\n'
+        '\t\textern u32 yudi_awdl_active_roc_freq(void);\n'
+        '\t\tconst struct ieee80211_hdr *y_hdr = (const struct ieee80211_hdr *)frame->data;\n'
+        '\t\tbool y_offchan = !!(info->flags & IEEE80211_TX_CTL_TX_OFFCHAN);\n'
+        '\t\tbool y_ucast_data = y_offchan && frame->len >= 24 &&\n'
+        '\t\t\t\t    ieee80211_is_data(y_hdr->frame_control) &&\n'
+        '\t\t\t\t    !is_multicast_ether_addr(y_hdr->addr1) &&\n'
+        '\t\t\t\t    (test_bit(WMI_TLV_SERVICE_OFFCHAN_TX_WMI, ar->ab->wmi_ab.svc_map) ||\n'
+        '\t\t\t\t     test_bit(WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT, ar->ab->wmi_ab.svc_map));\n'
+        '\t\tu32 y_tlv_tag = y_ucast_data ? WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD : WMI_TAG_MGMT_TX_SEND_CMD;\n'
+        '\t\tu32 y_cmd_id = y_ucast_data ? WMI_OFFCHAN_DATA_TX_SEND_CMDID : WMI_MGMT_TX_SEND_CMDID;\n'
+        '\t\tu32 y_freq = ath11k_wmi_mgmt_get_freq(ar, info);\n'
+        '\t\tif (y_offchan && !y_freq) {\n'
+        '\t\t\ty_freq = ar->scan.roc_freq ? ar->scan.roc_freq : yudi_awdl_active_roc_freq();\n'
+        '\t\t}\n'
+        '\t\tcmd = (struct wmi_mgmt_send_cmd *)skb->data;\n'
+        '\t\tcmd->tlv_header = FIELD_PREP(WMI_TLV_TAG, y_tlv_tag) |\n'
+        '\t\t\t\t  FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);\n'
+        '\t\tcmd->vdev_id = vdev_id;\n'
+        '\t\tcmd->desc_id = buf_id;\n'
+        '\t\tcmd->chanfreq = y_freq;\n'
+        '\t\tcmd->paddr_lo = lower_32_bits(ATH11K_SKB_CB(frame)->paddr);\n'
+        '\t\tcmd->paddr_hi = upper_32_bits(ATH11K_SKB_CB(frame)->paddr);\n'
+        '\t\tcmd->frame_len = frame->len;\n'
+        '\t\tcmd->buf_len = buf_len;\n'
+        '\t\tcmd->tx_params_valid = !!tx_params_valid;\n'
+        '\n'
+        '\t\tframe_tlv = (struct wmi_tlv *)(skb->data + sizeof(*cmd));\n'
+        '\t\tframe_tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_BYTE) |\n'
+        '\t\t\t\t    FIELD_PREP(WMI_TLV_LEN, buf_len);\n'
+        '\n'
+        '\t\tmemcpy(frame_tlv->value, frame->data, buf_len);\n'
+        '\n'
+        '\t\tath11k_ce_byte_swap(frame_tlv->value, buf_len);\n'
+        '\n'
+        '\t\tif (tx_params_valid) {\n'
+        '\t\t\tparams =\n'
+        '\t\t\t(struct wmi_mgmt_send_params *)(skb->data + (len - sizeof(*params)));\n'
+        '\t\t\tparams->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_TX_SEND_PARAMS) |\n'
+        '\t\t\t\t\t     FIELD_PREP(WMI_TLV_LEN,\n'
+        '\t\t\t\t\t\t\tsizeof(*params) - TLV_HDR_SIZE);\n'
+        '\t\t\tparams->tx_params_dword1 |= WMI_TX_PARAMS_DWORD1_CFR_CAPTURE;\n'
+        '\t\t}\n'
+        '\n'
+        '\t\tret = ath11k_wmi_cmd_send(wmi, skb, y_cmd_id);\n'
+        '\t}',
+        'wmi.c ath11k_wmi_mgmt_send offchan data dispatch',
+    )
+
+    # 3. wmi_process_mgmt_tx_comp completion hook
+    wmi_source = _replace_once(
+        wmi_source,
+        '\tieee80211_tx_status_irqsafe(ar->hw, msdu);',
+        '\t{\n'
+        '\t\textern void yudi_awdl_wmi_tx_compl_hook(u32 status, int offchan);\n'
+        '\t\tyudi_awdl_wmi_tx_compl_hook(tx_compl_param->status, !!(info->flags & IEEE80211_TX_CTL_TX_OFFCHAN));\n'
+        '\t}\n'
+        '\tieee80211_tx_status_irqsafe(ar->hw, msdu);',
+        'wmi.c wmi_process_mgmt_tx_comp hook',
+    )
+
+    # 4. ath11k_wmi_event_scan_started: do NOT mark AWDL ROC ready on SCAN_EVENT_STARTED
+    wmi_source = _replace_once(
+        wmi_source,
+        '\tcase ATH11K_SCAN_STARTING:\n'
+        '\t\tar->scan.state = ATH11K_SCAN_RUNNING;\n'
+        '\t\tif (ar->scan.is_roc)\n'
+        '\t\t\tieee80211_ready_on_channel(ar->hw);\n'
+        '\t\tcomplete(&ar->scan.started);\n'
+        '\t\tbreak;',
+        '\tcase ATH11K_SCAN_STARTING:\n'
+        '\t\tar->scan.state = ATH11K_SCAN_RUNNING;\n'
+        '\t\tif (ar->scan.is_roc) {\n'
+        '\t\t\textern int yudi_awdl_is_p2p_vdev(u32 vdev_id);\n'
+        '\t\t\tif (!yudi_awdl_is_p2p_vdev(ar->scan.vdev_id))\n'
+        '\t\t\t\tieee80211_ready_on_channel(ar->hw);\n'
+        '\t\t}\n'
+        '\t\tcomplete(&ar->scan.started);\n'
+        '\t\tbreak;',
+        'wmi.c ath11k_wmi_event_scan_started AWDL guard',
+    )
+
+    # 5. ath11k_wmi_event_scan_foreign_chan: gate AWDL roc_ready strictly on FOREIGN_CHAN (lock-free latch only!)
+    wmi_source = _replace_once(
+        wmi_source,
+        '\tcase ATH11K_SCAN_RUNNING:\n'
+        '\tcase ATH11K_SCAN_ABORTING:\n'
+        '\t\tar->scan_channel = ieee80211_get_channel(ar->hw->wiphy, freq);\n'
+        '\t\tif (ar->scan.is_roc && ar->scan.roc_freq == freq)\n'
+        '\t\t\tcomplete(&ar->scan.on_channel);\n'
+        '\t\tbreak;',
+        '\tcase ATH11K_SCAN_RUNNING:\n'
+        '\tcase ATH11K_SCAN_ABORTING:\n'
+        '\t\tar->scan_channel = ieee80211_get_channel(ar->hw->wiphy, freq);\n'
+        '\t\tif (ar->scan.is_roc && ar->scan.roc_freq == freq) {\n'
+        '\t\t\textern int yudi_awdl_is_p2p_vdev(u32 vdev_id);\n'
+        '\t\t\textern void yudi_awdl_scan_event_hook(int event_kind, u32 freq_mhz);\n'
+        '\t\t\tcomplete(&ar->scan.on_channel);\n'
+        '\t\t\tif (yudi_awdl_is_p2p_vdev(ar->scan.vdev_id)) {\n'
+        '\t\t\t\tyudi_awdl_scan_event_hook(1, freq);\n'
+        '\t\t\t}\n'
+        '\t\t}\n'
+        '\t\tbreak;',
+        'wmi.c ath11k_wmi_event_scan_foreign_chan AWDL hook',
+    )
+
+    # 6. ath11k_mgmt_rx_event: route Apple AWDL Action frames directly into YudiAwdlRadio
+    wmi_source = _replace_once(
+        wmi_source,
+        '\tieee80211_rx_ni(ar->hw, skb);\n\nexit:\n\trcu_read_unlock();\n}\n\nstatic void ath11k_mgmt_tx_compl_event(',
+        '\t{\n'
+        '\t\textern int yudi_awdl_wmi_mgmt_rx_hook(const u8 *frame, size_t len, u32 freq_mhz, s8 rssi_dbm);\n'
+        '\t\tif (yudi_awdl_wmi_mgmt_rx_hook(skb->data, skb->len, status->freq, status->signal)) {\n'
+        '\t\t\tdev_kfree_skb(skb);\n'
+        '\t\t\tgoto exit;\n'
+        '\t\t}\n'
+        '\t}\n'
+        '\tieee80211_rx_ni(ar->hw, skb);\n\nexit:\n\trcu_read_unlock();\n}\n\n'
+        'static void ath11k_offchan_data_tx_compl_event(struct ath11k_base *ab, struct sk_buff *skb)\n'
+        '{\n'
+        '\tconst void **tb;\n'
+        '\tconst struct {\n'
+        '\t\tu32 desc_id;\n'
+        '\t\tu32 status;\n'
+        '\t\tu32 pdev_id;\n'
+        '\t} __packed *ev;\n'
+        '\tstruct wmi_mgmt_tx_compl_event tx_compl_param = {};\n'
+        '\tstruct ath11k *ar;\n'
+        '\n'
+        '\ttb = ath11k_wmi_tlv_parse_alloc(ab, skb, GFP_ATOMIC);\n'
+        '\tif (IS_ERR(tb)) {\n'
+        '\t\tath11k_warn(ab, "failed to parse offchan data tx compl tlv: %ld\\n", PTR_ERR(tb));\n'
+        '\t\treturn;\n'
+        '\t}\n'
+        '\tev = tb[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT];\n'
+        '\tif (!ev) {\n'
+        '\t\tkfree(tb);\n'
+        '\t\treturn;\n'
+        '\t}\n'
+        '\ttx_compl_param.pdev_id = ev->pdev_id;\n'
+        '\ttx_compl_param.desc_id = ev->desc_id;\n'
+        '\ttx_compl_param.status = ev->status;\n'
+        '\ttx_compl_param.ack_rssi = 0;\n'
+        '\tkfree(tb);\n'
+        '\n'
+        '\trcu_read_lock();\n'
+        '\tar = ath11k_mac_get_ar_by_pdev_id(ab, tx_compl_param.pdev_id);\n'
+        '\tif (ar)\n'
+        '\t\twmi_process_mgmt_tx_comp(ar, &tx_compl_param);\n'
+        '\trcu_read_unlock();\n'
+        '}\n\n'
+        'static void ath11k_mgmt_tx_compl_event(',
+        'wmi.c ath11k_mgmt_rx_event + ath11k_offchan_data_tx_compl_event',
+    )
+
+    # 7. WMI RX switch: handle WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID
+    wmi_source = _replace_once(
+        wmi_source,
+        '\tcase WMI_MGMT_TX_COMPLETION_EVENTID:\n'
+        '\t\tath11k_mgmt_tx_compl_event(ab, skb);\n'
+        '\t\tbreak;',
+        '\tcase WMI_MGMT_TX_COMPLETION_EVENTID:\n'
+        '\t\tath11k_mgmt_tx_compl_event(ab, skb);\n'
+        '\t\tbreak;\n'
+        '\tcase WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID:\n'
+        '\t\tath11k_offchan_data_tx_compl_event(ab, skb);\n'
+        '\t\tbreak;',
+        'wmi.c WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID case',
+    )
+    return wmi_source
+
+
+def patch_ath11k_mac(mac_source: str) -> str:
+    """Apply fail-fast Track A AWDL P2P_DEVICE ROC, TX, 11d guard, and accessor patches to ath11k mac.c."""
+    # 1. __ath11k_mac_scan_finish: skip ieee80211_remain_on_channel_expired under ar->data_lock for P2P_DEVICE
+    #    and notify AWDL scan completion/error strictly via lock-free latch
+    mac_source = _replace_once(
+        mac_source,
+        '\tcase ATH11K_SCAN_RUNNING:\n'
+        '\tcase ATH11K_SCAN_ABORTING:\n'
+        '\t\tif (ar->scan.is_roc && ar->scan.roc_notify)\n'
+        '\t\t\tieee80211_remain_on_channel_expired(ar->hw);\n'
+        '\t\tfallthrough;\n'
+        '\tcase ATH11K_SCAN_STARTING:\n'
+        '\t\tif (!ar->scan.is_roc) {',
+        '\tcase ATH11K_SCAN_RUNNING:\n'
+        '\tcase ATH11K_SCAN_ABORTING:\n'
+        '\t\tif (ar->scan.is_roc && ar->scan.roc_notify) {\n'
+        '\t\t\textern int yudi_awdl_is_p2p_vdev(u32 vdev_id);\n'
+        '\t\t\tif (!yudi_awdl_is_p2p_vdev(ar->scan.vdev_id))\n'
+        '\t\t\t\tieee80211_remain_on_channel_expired(ar->hw);\n'
+        '\t\t}\n'
+        '\t\tfallthrough;\n'
+        '\tcase ATH11K_SCAN_STARTING:\n'
+        '\t\tif (ar->scan.is_roc) {\n'
+        '\t\t\textern int yudi_awdl_is_p2p_vdev(u32 vdev_id);\n'
+        '\t\t\textern void yudi_awdl_scan_event_hook(int event_kind, u32 freq_mhz);\n'
+        '\t\t\tif (yudi_awdl_is_p2p_vdev(ar->scan.vdev_id))\n'
+        '\t\t\t\tyudi_awdl_scan_event_hook(ar->scan.state == ATH11K_SCAN_STARTING ? 3 : 2, ar->scan.roc_freq);\n'
+        '\t\t}\n'
+        '\t\tif (!ar->scan.is_roc) {',
+        'mac.c __ath11k_mac_scan_finish AWDL hook',
+    )
+
+    # 2. 150 ms ROC bounds in ath11k_scan_stop & ath11k_start_scan
+    mac_source = _replace_once(
+        mac_source,
+        '\tret = wait_for_completion_timeout(&ar->scan.completed, 3 * HZ);',
+        '\tret = wait_for_completion_timeout(&ar->scan.completed,\n'
+        '\t\t\t\t\t  ar->scan.is_roc ? msecs_to_jiffies(150) : 3 * HZ);',
+        'mac.c ath11k_scan_stop 150ms ROC timeout',
+    )
+    mac_source = _replace_once(
+        mac_source,
+        '\tif (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ar->ab->wmi_ab.svc_map)) {\n'
+        '\t\ttimeout = 5 * HZ;\n'
+        '\n'
+        '\t\tif (ar->supports_6ghz)\n'
+        '\t\t\ttimeout += 5 * HZ;\n'
+        '\t}\n'
+        '\n'
+        '\tret = wait_for_completion_timeout(&ar->scan.started, timeout);',
+        '\tif (ar->scan.is_roc) {\n'
+        '\t\ttimeout = msecs_to_jiffies(150);\n'
+        '\t} else if (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ar->ab->wmi_ab.svc_map)) {\n'
+        '\t\ttimeout = 5 * HZ;\n'
+        '\n'
+        '\t\tif (ar->supports_6ghz)\n'
+        '\t\t\ttimeout += 5 * HZ;\n'
+        '\t}\n'
+        '\n'
+        '\tret = wait_for_completion_timeout(&ar->scan.started, timeout);',
+        'mac.c ath11k_start_scan 150ms ROC timeout',
+    )
+
+    # 3. ath11k_mac_op_tx: route P2P_DEVICE Action + AWDL Data frames via ath11k_mac_mgmt_tx()
+    mac_source = _replace_once(
+        mac_source,
+        '\tif (info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {\n'
+        '\t\tskb_cb->flags |= ATH11K_SKB_HW_80211_ENCAP;\n'
+        '\t} else if (ieee80211_is_mgmt(hdr->frame_control)) {\n'
+        '\t\tis_prb_rsp = ieee80211_is_probe_resp(hdr->frame_control);\n'
+        '\t\tret = ath11k_mac_mgmt_tx(ar, skb, is_prb_rsp);\n'
+        '\t\tif (ret) {\n'
+        '\t\t\tath11k_warn(ar->ab, "failed to queue management frame %d\\n",\n'
+        '\t\t\t\t    ret);\n'
+        '\t\t\tieee80211_free_txskb(ar->hw, skb);\n'
+        '\t\t}\n'
+        '\t\treturn;\n'
+        '\t}',
+        '\tif (info_flags & IEEE80211_TX_CTL_HW_80211_ENCAP) {\n'
+        '\t\tskb_cb->flags |= ATH11K_SKB_HW_80211_ENCAP;\n'
+        '\t} else if (ieee80211_is_mgmt(hdr->frame_control) ||\n'
+        '\t\t   (vif && vif->type == NL80211_IFTYPE_P2P_DEVICE)) {\n'
+        '\t\tis_prb_rsp = ieee80211_is_mgmt(hdr->frame_control) &&\n'
+        '\t\t\t     ieee80211_is_probe_resp(hdr->frame_control);\n'
+        '\t\tret = ath11k_mac_mgmt_tx(ar, skb, is_prb_rsp);\n'
+        '\t\tif (ret) {\n'
+        '\t\t\tath11k_warn(ar->ab, "failed to queue management/p2p frame %d\\n",\n'
+        '\t\t\t\t    ret);\n'
+        '\t\t\tieee80211_free_txskb(ar->hw, skb);\n'
+        '\t\t}\n'
+        '\t\treturn;\n'
+        '\t}',
+        'mac.c ath11k_mac_op_tx P2P_DEVICE WMI routing',
+    )
+
+    # 4. Guard 11d STA state on add_interface and remove_interface so P2P_DEVICE never corrupts en0 11d state
+    mac_source = _replace_once(
+        mac_source,
+        '\t\tif (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map)) {\n'
+        '\t\t\treinit_completion(&ar->completed_11d_scan);\n'
+        '\t\t\tar->state_11d = ATH11K_11D_PREPARING;\n'
+        '\t\t}',
+        '\t\tif (arvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE &&\n'
+        '\t\t    test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map)) {\n'
+        '\t\t\treinit_completion(&ar->completed_11d_scan);\n'
+        '\t\t\tar->state_11d = ATH11K_11D_PREPARING;\n'
+        '\t\t}',
+        'mac.c add_interface 11d vdev_subtype guard',
+    )
+    mac_source = _replace_once(
+        mac_source,
+        '\tif (arvif->vdev_type == WMI_VDEV_TYPE_STA)\n'
+        '\t\tath11k_mac_11d_scan_stop(ar);',
+        '\tif (arvif->vdev_type == WMI_VDEV_TYPE_STA &&\n'
+        '\t    arvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE)\n'
+        '\t\tath11k_mac_11d_scan_stop(ar);',
+        'mac.c remove_interface 11d vdev_subtype guard',
+    )
+
+    # 5. Non-blocking P2P_DEVICE remain_on_channel with promisc + offchan mgmt/data flags
+    mac_source = _replace_once(
+        mac_source,
+        '\targ->vdev_id = arvif->vdev_id;\n'
+        '\targ->scan_id = ATH11K_SCAN_ID;\n'
+        '\targ->chan_list[0] = chan->center_freq;\n'
+        '\targ->dwell_time_active = scan_time_msec;\n'
+        '\targ->dwell_time_passive = scan_time_msec;\n'
+        '\targ->max_scan_time = scan_time_msec;\n'
+        '\targ->scan_f_passive = 1;\n'
+        '\targ->burst_duration = duration;\n'
+        '\n'
+        '\tif (!ar->ab->hw_params.single_pdev_only)\n'
+        '\t\targ->scan_f_filter_prb_req = 1;\n'
+        '\n'
+        '\tret = ath11k_start_scan(ar, arg);\n'
+        '\tif (ret) {\n'
+        '\t\tath11k_warn(ar->ab, "failed to start roc scan: %d\\n", ret);\n'
+        '\n'
+        '\t\tspin_lock_bh(&ar->data_lock);\n'
+        '\t\tar->scan.state = ATH11K_SCAN_IDLE;\n'
+        '\t\tspin_unlock_bh(&ar->data_lock);\n'
+        '\t\tgoto free_chan_list;\n'
+        '\t}\n'
+        '\n'
+        '\tret = wait_for_completion_timeout(&ar->scan.on_channel, 3 * HZ);\n'
+        '\tif (ret == 0) {\n'
+        '\t\tath11k_warn(ar->ab, "failed to switch to channel for roc scan\\n");\n'
+        '\t\tret = ath11k_scan_stop(ar);\n'
+        '\t\tif (ret)\n'
+        '\t\t\tath11k_warn(ar->ab, "failed to stop scan: %d\\n", ret);\n'
+        '\t\tret = -ETIMEDOUT;\n'
+        '\t\tgoto free_chan_list;\n'
+        '\t}\n'
+        '\n'
+        '\tieee80211_queue_delayed_work(ar->hw, &ar->scan.timeout,\n'
+        '\t\t\t\t     msecs_to_jiffies(duration));\n'
+        '\n'
+        '\tret = 0;',
+        '\tif (vif->type == NL80211_IFTYPE_P2P_DEVICE) {\n'
+        '\t\tu32 fw_dwell = (duration > 0) ? (u32)duration : 50u;\n'
+        '\t\targ->vdev_id = arvif->vdev_id;\n'
+        '\t\targ->scan_id = ATH11K_SCAN_ID;\n'
+        '\t\targ->chan_list[0] = chan->center_freq;\n'
+        '\t\targ->dwell_time_active = fw_dwell;\n'
+        '\t\targ->dwell_time_passive = fw_dwell;\n'
+        '\t\targ->max_scan_time = fw_dwell + 40u;\n'
+        '\t\targ->scan_f_passive = 1;\n'
+        '\t\targ->scan_f_promisc_mode = 1;\n'
+        '\t\targ->scan_f_offchan_mgmt_tx = 1;\n'
+        '\t\targ->scan_f_offchan_data_tx = 1;\n'
+        '\t\targ->burst_duration = 0;\n'
+        '\t\tret = ath11k_wmi_send_scan_start_cmd(ar, arg);\n'
+        '\t\tif (ret) {\n'
+        '\t\t\tspin_lock_bh(&ar->data_lock);\n'
+        '\t\t\tar->scan.state = ATH11K_SCAN_IDLE;\n'
+        '\t\t\tar->scan.roc_freq = 0;\n'
+        '\t\t\tspin_unlock_bh(&ar->data_lock);\n'
+        '\t\t\tgoto free_chan_list;\n'
+        '\t\t}\n'
+        '\t\tieee80211_queue_delayed_work(ar->hw, &ar->scan.timeout,\n'
+        '\t\t\t\t\t     msecs_to_jiffies(fw_dwell + 50u));\n'
+        '\t\tret = 0;\n'
+        '\t\tgoto free_chan_list;\n'
+        '\t}\n'
+        '\n'
+        '\targ->vdev_id = arvif->vdev_id;\n'
+        '\targ->scan_id = ATH11K_SCAN_ID;\n'
+        '\targ->chan_list[0] = chan->center_freq;\n'
+        '\targ->dwell_time_active = scan_time_msec;\n'
+        '\targ->dwell_time_passive = scan_time_msec;\n'
+        '\targ->max_scan_time = scan_time_msec;\n'
+        '\targ->scan_f_passive = 1;\n'
+        '\targ->burst_duration = duration;\n'
+        '\n'
+        '\tif (!ar->ab->hw_params.single_pdev_only)\n'
+        '\t\targ->scan_f_filter_prb_req = 1;\n'
+        '\n'
+        '\tret = ath11k_start_scan(ar, arg);\n'
+        '\tif (ret) {\n'
+        '\t\tath11k_warn(ar->ab, "failed to start roc scan: %d\\n", ret);\n'
+        '\n'
+        '\t\tspin_lock_bh(&ar->data_lock);\n'
+        '\t\tar->scan.state = ATH11K_SCAN_IDLE;\n'
+        '\t\tspin_unlock_bh(&ar->data_lock);\n'
+        '\t\tgoto free_chan_list;\n'
+        '\t}\n'
+        '\n'
+        '\tret = wait_for_completion_timeout(&ar->scan.on_channel, 3 * HZ);\n'
+        '\tif (ret == 0) {\n'
+        '\t\tath11k_warn(ar->ab, "failed to switch to channel for roc scan\\n");\n'
+        '\t\tret = ath11k_scan_stop(ar);\n'
+        '\t\tif (ret)\n'
+        '\t\t\tath11k_warn(ar->ab, "failed to stop scan: %d\\n", ret);\n'
+        '\t\tret = -ETIMEDOUT;\n'
+        '\t\tgoto free_chan_list;\n'
+        '\t}\n'
+        '\n'
+        '\tieee80211_queue_delayed_work(ar->hw, &ar->scan.timeout,\n'
+        '\t\t\t\t     msecs_to_jiffies(duration));\n'
+        '\n'
+        '\tret = 0;',
+        'mac.c ath11k_mac_op_remain_on_channel non-blocking P2P_DEVICE',
+    )
+
+    # 6. Helper accessors for YudiAwdlRadio.c
+    mac_source += r"""
+extern struct ieee80211_hw *nw_wifi_hw(void);
+
+struct ath11k *yudi_ath11k_primary_ar(void)
+{
+	struct ieee80211_hw *hw = nw_wifi_hw();
+	return hw ? (struct ath11k *)hw->priv : NULL;
+}
+
+int yudi_ath11k_vdev_id_for_vif(struct ieee80211_vif *vif)
+{
+	if (!vif)
+		return -1;
+	return (int)ath11k_vif_to_arvif(vif)->vdev_id;
+}
+
+static bool yudi_alpha2_valid(const u8 *a)
+{
+	return a && a[0] >= 'A' && a[0] <= 'Z' && a[1] >= 'A' && a[1] <= 'Z' &&
+	       !(a[0] == 'X' && a[1] == 'X');
+}
+
+int yudi_ath11k_reg_alpha2(char out[3])
+{
+	struct ath11k *ar = yudi_ath11k_primary_ar();
+	struct ath11k_base *ab;
+	const u8 *cc = NULL;
+
+	if (!out)
+		return -EINVAL;
+	out[0] = 'X';
+	out[1] = 'X';
+	out[2] = '\0';
+	if (!ar || !ar->ab)
+		return -ENODEV;
+	ab = ar->ab;
+	if (yudi_alpha2_valid(ar->alpha2))
+		cc = ar->alpha2;
+	else if (yudi_alpha2_valid(ab->new_alpha2))
+		cc = ab->new_alpha2;
+	else if (ar->pdev_idx < MAX_RADIOS && ab->new_regd[ar->pdev_idx] &&
+		 yudi_alpha2_valid((const u8 *)ab->new_regd[ar->pdev_idx]->alpha2))
+		cc = (const u8 *)ab->new_regd[ar->pdev_idx]->alpha2;
+	else if (ar->pdev_idx < MAX_RADIOS && ab->default_regd[ar->pdev_idx] &&
+		 yudi_alpha2_valid((const u8 *)ab->default_regd[ar->pdev_idx]->alpha2))
+		cc = (const u8 *)ab->default_regd[ar->pdev_idx]->alpha2;
+	else if (ab->reg_info_store && ar->pdev_idx < MAX_RADIOS &&
+		 yudi_alpha2_valid(ab->reg_info_store[ar->pdev_idx].alpha2))
+		cc = ab->reg_info_store[ar->pdev_idx].alpha2;
+	if (!cc)
+		return -ENOENT;
+	out[0] = (char)cc[0];
+	out[1] = (char)cc[1];
+	out[2] = '\0';
+	return 0;
+}
+
+int yudi_ath11k_offchan_data_supported(void)
+{
+	struct ath11k *ar = yudi_ath11k_primary_ar();
+	if (!ar || !ar->ab)
+		return 0;
+	return test_bit(WMI_TLV_SERVICE_OFFCHAN_TX_WMI, ar->ab->wmi_ab.svc_map) ||
+	       test_bit(WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT, ar->ab->wmi_ab.svc_map);
+}
+"""
+    return mac_source
+
+
+def patch_ath11k_dp_rx(dp_rx_source: str) -> str:
+    """Apply fail-fast Track A AWDL 3-mode HTT RX filter and lock-safe DP RX hooks to ath11k dp_rx.c."""
+    # 1. Insert yudi_ath11k_set_awdl_rx_filter & yudi_ath11k_try_rx_desc_awdl right before ath11k_dp_rx_deliver_msdu
+    helpers = r"""
+extern struct ath11k *yudi_ath11k_primary_ar(void);
+extern const struct htt_rx_ring_tlv_filter ath11k_mac_mon_status_filter_default;
+extern int yudi_awdl_is_active(void);
+extern int yudi_awdl_dp_rx_dot11_hook(const u8 *dot11, size_t len, s8 rssi, u32 freq_mhz, int path_tag);
+extern int yudi_awdl_dp_rx_eth_hook(const u8 *eth, size_t len, s8 rssi, u32 freq_mhz, int path_tag);
+extern void yudi_awdl_mon_status_hook(u8 rssi_comb, u32 num_mpdu_fcs_ok);
+
+/* 3-mode HTT RXDMA filter on rx_mac_buf_ring[0..1] + rx_mon_status_refill_ring[0..1].
+ * NEVER sets ATH11K_FLAG_MONITOR_STARTED, NEVER creates WMI_VDEV_TYPE_MONITOR,
+ * NEVER starts ab->mon_reap_timer, and MUST be called outside srng->lock / data_lock. */
+int yudi_ath11k_set_awdl_rx_filter(int mode, int rxcfg)
+{
+	struct ath11k *ar = yudi_ath11k_primary_ar();
+	struct ath11k_base *ab;
+	struct ath11k_pdev_dp *dp;
+	struct htt_rx_ring_tlv_filter rx_filter = {};
+	struct htt_rx_ring_tlv_filter mon_filter = {};
+	int i, ret = 0, eff_mode = mode;
+
+	if (!ar || !ar->ab)
+		return -ENODEV;
+	ab = ar->ab;
+	dp = &ar->dp;
+
+	if (eff_mode > 0 && (rxcfg & 1))
+		eff_mode = 2;
+
+	/* Preserve full FP (Filter-Pass) mgmt/ctrl/data baseline in ALL modes (0/1/2)
+	 * so en0 STA RX is never black-holed on mode=0 or home-channel mode=1! */
+	rx_filter.rx_filter = HTT_RX_MON_FILTER_TLV_FLAGS_MON_BUF_RING;
+	rx_filter.pkt_filter_flags0 = HTT_RX_FP_MGMT_FILTER_FLAGS0;
+	rx_filter.pkt_filter_flags1 = HTT_RX_FP_MGMT_FILTER_FLAGS1;
+	rx_filter.pkt_filter_flags2 = HTT_RX_FP_CTRL_FILTER_FLASG2;
+	rx_filter.pkt_filter_flags3 = HTT_RX_FP_CTRL_FILTER_FLASG3 |
+				      HTT_RX_FP_DATA_FILTER_FLASG3;
+	mon_filter = ath11k_mac_mon_status_filter_default;
+
+	if (eff_mode >= 1) {
+		u32 awdl_mgmt_flags1 =
+			HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
+			HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
+			HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
+			HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK;
+		u32 awdl_data_flags3 = 0;
+
+		if (eff_mode >= 2 || (rxcfg & 2)) {
+			awdl_data_flags3 =
+				HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+				HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+				HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
+				HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
+		}
+		rx_filter.pkt_filter_flags1 |= awdl_mgmt_flags1;
+		rx_filter.pkt_filter_flags3 |= awdl_data_flags3;
+		mon_filter.rx_filter |= HTT_RX_MON_FILTER_TLV_FLAGS_MON_STATUS_RING;
+		mon_filter.pkt_filter_flags1 |= awdl_mgmt_flags1;
+		mon_filter.pkt_filter_flags3 |= awdl_data_flags3;
+	}
+
+	for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++) {
+		u32 ring_id = dp->rx_mac_buf_ring[i].ring_id;
+		int r = ath11k_dp_tx_htt_rx_filter_setup(ab, ring_id,
+							 dp->mac_id + i,
+							 HAL_RXDMA_BUF,
+							 DP_RX_BUFFER_SIZE,
+							 &rx_filter);
+		if (r && !ret)
+			ret = r;
+	}
+
+	for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++) {
+		u32 ring_id = dp->rx_mon_status_refill_ring[i].refill_buf_ring.ring_id;
+		int r = ath11k_dp_tx_htt_rx_filter_setup(ab, ring_id,
+							 dp->mac_id + i,
+							 HAL_RXDMA_MONITOR_STATUS,
+							 DP_RX_BUFFER_SIZE,
+							 &mon_filter);
+		if (r && !ret)
+			ret = r;
+	}
+
+	return ret;
+}
+
+static u32 yudi_ath11k_rx_desc_freq_mhz(struct ath11k_base *ab, struct hal_rx_desc *rx_desc)
+{
+	u32 meta = ath11k_dp_rx_h_msdu_start_freq(ab, rx_desc);
+	u8 ch = (u8)(meta & 0xffu);
+	u32 cf = meta >> 16;
+
+	if (cf >= 2412u && cf <= 7115u)
+		return cf;
+	if (ch >= 1u && ch <= 13u)
+		return 2407u + (u32)ch * 5u;
+	if (ch == 14u)
+		return 2484u;
+	if (ch >= 36u && ch <= 177u)
+		return 5000u + (u32)ch * 5u;
+	return 0u;
+}
+
+static int yudi_ath11k_try_rx_desc_awdl(struct ath11k *ar, struct sk_buff *msdu, int path_tag)
+{
+	static const u8 awdl_bssid[6] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
+	struct ath11k_base *ab;
+	struct hal_rx_desc *rx_desc;
+	struct rx_attention *attn;
+	u32 hal_sz, total_avail, freq_mhz, errmap;
+	u16 msdu_len;
+	u8 l3_pad, decap;
+	const u8 *pay;
+
+	if (!ar || !ar->ab || !msdu || !msdu->data || !yudi_awdl_is_active())
+		return 0;
+
+	ab = ar->ab;
+	hal_sz = ab->hw_params.hal_desc_sz;
+	total_avail = msdu->len + skb_tailroom(msdu);
+	if (hal_sz == 0 || hal_sz >= DP_RX_BUFFER_SIZE || hal_sz > total_avail)
+		return 0;
+
+	rx_desc = (struct hal_rx_desc *)msdu->data;
+	attn = ath11k_dp_rx_get_attention(ab, rx_desc);
+	if (!attn)
+		return 0;
+	errmap = ath11k_dp_rx_h_attn_mpdu_err(attn);
+	if (errmap & (DP_RX_MPDU_ERR_FCS | DP_RX_MPDU_ERR_MSDU_LEN |
+		      DP_RX_MPDU_ERR_MPDU_LEN | DP_RX_MPDU_ERR_OVERFLOW))
+		return 0;
+	if (!ath11k_dp_rx_h_msdu_end_first_msdu(ab, rx_desc) ||
+	    !ath11k_dp_rx_h_msdu_end_last_msdu(ab, rx_desc))
+		return 0;
+
+	msdu_len = ath11k_dp_rx_h_msdu_start_msdu_len(ab, rx_desc);
+	l3_pad = ath11k_dp_rx_h_msdu_end_l3pad(ab, rx_desc);
+	decap = ath11k_dp_rx_h_msdu_start_decap_type(ab, rx_desc);
+
+	if (msdu_len == 0 || l3_pad > 64u ||
+	    (u32)hal_sz + (u32)l3_pad + (u32)msdu_len > DP_RX_BUFFER_SIZE ||
+	    (u32)hal_sz + (u32)l3_pad + (u32)msdu_len > total_avail)
+		return 0;
+
+	pay = (const u8 *)msdu->data + hal_sz + l3_pad;
+	freq_mhz = yudi_ath11k_rx_desc_freq_mhz(ab, rx_desc);
+	if (!freq_mhz)
+		freq_mhz = ar->scan.roc_freq;
+
+	if (decap == DP_RX_DECAP_TYPE_RAW) {
+		if (msdu_len <= 24u + FCS_LEN)
+			return 0;
+		msdu_len -= FCS_LEN;
+		return yudi_awdl_dp_rx_dot11_hook(pay, msdu_len, 0, freq_mhz, path_tag);
+	}
+
+	if (decap == DP_RX_DECAP_TYPE_NATIVE_WIFI) {
+		if (msdu_len < 24u)
+			return 0;
+		return yudi_awdl_dp_rx_dot11_hook(pay, msdu_len, 0, freq_mhz, path_tag);
+	}
+
+	if (decap == DP_RX_DECAP_TYPE_ETHERNET2_DIX) {
+		const u8 *first_hdr = ath11k_dp_rx_h_80211_hdr(ab, rx_desc);
+		if (first_hdr && msdu_len >= 14u && msdu_len <= 1514u &&
+		    memcmp(first_hdr + 16, awdl_bssid, 6) == 0) {
+			return yudi_awdl_dp_rx_eth_hook(pay, msdu_len, 0, freq_mhz, path_tag);
+		}
+	}
+
+	return 0;
+}
+"""
+    dp_rx_source = _replace_once(
+        dp_rx_source,
+        'static void ath11k_dp_rx_deliver_msdu(struct ath11k *ar, struct napi_struct *napi,',
+        helpers + '\nstatic void ath11k_dp_rx_deliver_msdu(struct ath11k *ar, struct napi_struct *napi,',
+        'dp_rx.c helper insertion before ath11k_dp_rx_deliver_msdu',
+    )
+
+    # 2. ath11k_dp_rx_deliver_msdu: save rxcb->rx_desc BEFORE *rx_status = *status overwrites msdu->cb,
+    #    then intercept AWDL frames before mac80211
+    dp_rx_source = _replace_once(
+        dp_rx_source,
+        '\trx_status = IEEE80211_SKB_RXCB(msdu);\n'
+        '\t*rx_status = *status;\n'
+        '\n'
+        '\t/* TODO: trace rx packet */\n'
+        '\n'
+        '\t/* PN for multicast packets are not validate in HW,\n'
+        '\t * so skip 802.3 rx path\n'
+        '\t * Also, fast_rx expects the STA to be authorized, hence\n'
+        '\t * eapol packets are sent in slow path.\n'
+        '\t */\n'
+        '\tif (decap == DP_RX_DECAP_TYPE_ETHERNET2_DIX && !is_eapol &&\n'
+        '\t    !(is_mcbc && rx_status->flag & RX_FLAG_DECRYPTED))\n'
+        '\t\trx_status->flag |= RX_FLAG_8023;\n'
+        '\n'
+        '\tieee80211_rx_napi(ar->hw, pubsta, msdu, napi);',
+        '\tstruct hal_rx_desc *y_rx_desc = (!(status->flag & RX_FLAG_ONLY_MONITOR)) ? rxcb->rx_desc : NULL;\n'
+        '\trx_status = IEEE80211_SKB_RXCB(msdu);\n'
+        '\t*rx_status = *status;\n'
+        '\n'
+        '\t/* TODO: trace rx packet */\n'
+        '\n'
+        '\t/* PN for multicast packets are not validate in HW,\n'
+        '\t * so skip 802.3 rx path\n'
+        '\t * Also, fast_rx expects the STA to be authorized, hence\n'
+        '\t * eapol packets are sent in slow path.\n'
+        '\t */\n'
+        '\tif (decap == DP_RX_DECAP_TYPE_ETHERNET2_DIX && !is_eapol &&\n'
+        '\t    !(is_mcbc && rx_status->flag & RX_FLAG_DECRYPTED))\n'
+        '\t\trx_status->flag |= RX_FLAG_8023;\n'
+        '\n'
+        '\tif (yudi_awdl_is_active() && !(rx_status->flag & RX_FLAG_FAILED_FCS_CRC)) {\n'
+        '\t\tstatic const u8 y_awdl_bssid[6] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };\n'
+        '\t\tif ((rx_status->flag & RX_FLAG_8023) && y_rx_desc) {\n'
+        '\t\t\tconst u8 *fh = ath11k_dp_rx_h_80211_hdr(ar->ab, y_rx_desc);\n'
+        '\t\t\tif (fh && msdu->len >= 14u && msdu->len <= 1514u &&\n'
+        '\t\t\t    memcmp(fh + 16, y_awdl_bssid, 6) == 0 &&\n'
+        '\t\t\t    yudi_awdl_dp_rx_eth_hook(msdu->data, msdu->len, (s8)rx_status->signal, rx_status->freq, 3)) {\n'
+        '\t\t\t\tdev_kfree_skb_any(msdu);\n'
+        '\t\t\t\treturn;\n'
+        '\t\t\t}\n'
+        '\t\t} else if (!(rx_status->flag & RX_FLAG_8023) && msdu->len >= 24u &&\n'
+        '\t\t\t   yudi_awdl_dp_rx_dot11_hook(msdu->data, msdu->len, (s8)rx_status->signal, rx_status->freq, 3)) {\n'
+        '\t\t\tdev_kfree_skb_any(msdu);\n'
+        '\t\t\treturn;\n'
+        '\t\t}\n'
+        '\t}\n'
+        '\n'
+        '\tieee80211_rx_napi(ar->hw, pubsta, msdu, napi);',
+        'dp_rx.c ath11k_dp_rx_deliver_msdu AWDL hook',
+    )
+
+    # 3. ath11k_dp_rx_wbm_err: inspect dropped frames before freeing (outside srng->lock)
+    dp_rx_source = _replace_once(
+        dp_rx_source,
+        '\tif (drop) {\n'
+        '\t\tdev_kfree_skb_any(msdu);\n'
+        '\t\treturn;\n'
+        '\t}\n'
+        '\n'
+        '\tath11k_dp_rx_deliver_msdu(ar, napi, msdu, &rxs);',
+        '\tif (drop) {\n'
+        '\t\t(void)yudi_ath11k_try_rx_desc_awdl(ar, msdu, 2);\n'
+        '\t\tdev_kfree_skb_any(msdu);\n'
+        '\t\treturn;\n'
+        '\t}\n'
+        '\n'
+        '\tath11k_dp_rx_deliver_msdu(ar, napi, msdu, &rxs);',
+        'dp_rx.c ath11k_dp_rx_wbm_err AWDL hook',
+    )
+
+    # 4. ath11k_dp_process_rxdma_err: collect skbs under srng->lock, inspect+free strictly OUTSIDE srng->lock!
+    dp_rx_source = _replace_once(
+        dp_rx_source,
+        '\tstruct ath11k_skb_rxcb *rxcb;\n'
+        '\tstruct sk_buff *skb;\n'
+        '\tstruct hal_reo_entrance_ring *entr_ring;',
+        '\tstruct ath11k_skb_rxcb *rxcb;\n'
+        '\tstruct sk_buff *skb;\n'
+        '\tstruct sk_buff_head awdl_skbs;\n'
+        '\tstruct hal_reo_entrance_ring *entr_ring;',
+        'dp_rx.c ath11k_dp_process_rxdma_err awdl_skbs decl',
+    )
+    dp_rx_source = _replace_once(
+        dp_rx_source,
+        '\tsrng = &ab->hal.srng_list[err_ring->ring_id];\n'
+        '\n'
+        '\tspin_lock_bh(&srng->lock);',
+        '\t__skb_queue_head_init(&awdl_skbs);\n'
+        '\tsrng = &ab->hal.srng_list[err_ring->ring_id];\n'
+        '\n'
+        '\tspin_lock_bh(&srng->lock);',
+        'dp_rx.c ath11k_dp_process_rxdma_err awdl_skbs init',
+    )
+    dp_rx_source = _replace_once(
+        dp_rx_source,
+        '\t\t\tdma_unmap_single(ab->dev, rxcb->paddr,\n'
+        '\t\t\t\t\t skb->len + skb_tailroom(skb),\n'
+        '\t\t\t\t\t DMA_FROM_DEVICE);\n'
+        '\t\t\tdev_kfree_skb_any(skb);\n'
+        '\n'
+        '\t\t\tnum_buf_freed++;',
+        '\t\t\tdma_unmap_single(ab->dev, rxcb->paddr,\n'
+        '\t\t\t\t\t skb->len + skb_tailroom(skb),\n'
+        '\t\t\t\t\t DMA_FROM_DEVICE);\n'
+        '\t\t\tif (yudi_awdl_is_active())\n'
+        '\t\t\t\t__skb_queue_tail(&awdl_skbs, skb);\n'
+        '\t\t\telse\n'
+        '\t\t\t\tdev_kfree_skb_any(skb);\n'
+        '\n'
+        '\t\t\tnum_buf_freed++;',
+        'dp_rx.c ath11k_dp_process_rxdma_err collect under lock',
+    )
+    dp_rx_source = _replace_once(
+        dp_rx_source,
+        '\tif (num_buf_freed)\n'
+        '\t\tath11k_dp_rxbufs_replenish(ab, mac_id, rx_ring, num_buf_freed,\n'
+        '\t\t\t\t\t   ab->hw_params.hal_params->rx_buf_rbm);\n'
+        '\n'
+        '\treturn budget - quota;',
+        '\tif (num_buf_freed)\n'
+        '\t\tath11k_dp_rxbufs_replenish(ab, mac_id, rx_ring, num_buf_freed,\n'
+        '\t\t\t\t\t   ab->hw_params.hal_params->rx_buf_rbm);\n'
+        '\n'
+        '\twhile ((skb = __skb_dequeue(&awdl_skbs)) != NULL) {\n'
+        '\t\t(void)yudi_ath11k_try_rx_desc_awdl(ar, skb, 1);\n'
+        '\t\tdev_kfree_skb_any(skb);\n'
+        '\t}\n'
+        '\n'
+        '\treturn budget - quota;',
+        'dp_rx.c ath11k_dp_process_rxdma_err drain outside lock',
+    )
+
+    # 5. ath11k_dp_rx_process_mon_status: record PPDU telemetry when AWDL active
+    dp_rx_source = _replace_once(
+        dp_rx_source,
+        '\t\thal_status = ath11k_hal_rx_parse_mon_status(ab, ppdu_info, skb);',
+        '\t\thal_status = ath11k_hal_rx_parse_mon_status(ab, ppdu_info, skb);\n'
+        '\t\tif (hal_status == HAL_RX_MON_STATUS_PPDU_DONE && yudi_awdl_is_active())\n'
+        '\t\t\tyudi_awdl_mon_status_hook(ppdu_info->rssi_comb, ppdu_info->num_mpdu_fcs_ok);',
+        'dp_rx.c ath11k_dp_rx_process_mon_status AWDL telemetry hook',
+    )
+    return dp_rx_source
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--linux', type=Path, required=True, help='Path to public Linux v7.0.x checkout')
@@ -83,8 +930,14 @@ def main() -> None:
         content = (source / name).read_text().replace(
             'unsigned long jiffies;', 'unsigned long bp_jiffies;'
         ).replace('bp_stats->jiffies', 'bp_stats->bp_jiffies')
+        if name == 'dp_rx.c':
+            content = patch_ath11k_dp_rx(content)
         (gen / name).unlink()
         (gen / name).write_text(content)
+
+    mac_ath = patch_ath11k_mac((source / 'mac.c').read_text())
+    (gen / 'mac.c').unlink()
+    (gen / 'mac.c').write_text(mac_ath)
 
     pc = (source / 'pci.c').read_text()
     for old, new in (
@@ -168,6 +1021,7 @@ def main() -> None:
     )
     assert wmi_dwell_old in wmi_source, 'ath11k wmi.c missing scan dwell anchor'
     wmi_source = wmi_source.replace(wmi_dwell_old, wmi_dwell_new, 1)
+    wmi_source = patch_ath11k_wmi(wmi_source)
     (gen / 'wmi.c').unlink()
     (gen / 'wmi.c').write_text(wmi_source)
 
@@ -936,6 +1790,10 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     jobs += [(linux / 'lib/rbtree.c', out / 'rbtree.o', [])]
     jobs += [(ROOT / 'drivers/YudiAth11k/PongAth11k.c', out / 'PongAth11k.o', ['-I', str(ROOT / 'package'), '-I', str(ROOT / 'drivers/YudiAth11k')])]
     jobs += [(ROOT / 'drivers/YudiAth11k/YudiWifiAbi.c', out / 'YudiWifiAbi.o', [])]
+    jobs += [(ROOT / 'drivers/YudiAth11k/nw_p2p_awdl.c', out / 'nw_p2p_awdl.o',
+              ['-I', str(ROOT / 'drivers/YudiAth11k')])]
+    jobs += [(ROOT / 'drivers/YudiAth11k/nw_awdl_proto.c', out / 'nw_awdl_proto.o',
+              ['-I', str(ROOT / 'drivers/YudiAth11k')])]
     jobs += [(ROOT / 'drivers/YudiAth11k/YudiAwdlRadio.c', out / 'YudiAwdlRadio.o',
               ['-I', str(ROOT / 'package'), '-I', str(ROOT / 'drivers/YudiAth11k')])]
 

@@ -87,4 +87,17 @@ int nw_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len);
 #endif
 #endif /* NW_WIFI_AWDL_MAX_PEERS */
 
+#ifndef YUDI_NW_WIFI_AWDL_EXT_ABI
+#define YUDI_NW_WIFI_AWDL_EXT_ABI
+#ifdef __cplusplus
+extern "C" {
+#endif
+uint32_t nw_wifi_awdl_next_wait_us(uint32_t default_us);
+int nw_wifi_awdl_diag_text(char *out, size_t cap);
+int nw_wifi_awdl_rxcfg(int set, int val);
+#ifdef __cplusplus
+}
+#endif
+#endif /* YUDI_NW_WIFI_AWDL_EXT_ABI */
+
 #endif

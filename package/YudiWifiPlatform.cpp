@@ -64,6 +64,7 @@ void sheng_fp_wifi_mac(uint64_t chip, uint8_t out[6]);
 #if defined(YUDI_WIFI_ATH11K_LINKED) && YUDI_WIFI_ATH11K_LINKED
 int nw_wifi_firmware_error(void);
 void nw_wifi_set_ps(int enable) __attribute__((weak_import));
+uint32_t nw_wifi_awdl_next_wait_us(uint32_t default_us) __attribute__((weak_import));
 void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 void sheng_wifi_net_start(const uint8_t mac[6]);
 void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_import));
@@ -1272,6 +1273,9 @@ void wifiWorker(void *arg, wait_result_t) {
                 waitUs = 1000u;
             } else {
                 waitUs = 4000u;
+            }
+            if (!panelOff && &nw_wifi_awdl_next_wait_us) {
+                waitUs = nw_wifi_awdl_next_wait_us(waitUs);
             }
             waitWorker(waitUs);
         }
