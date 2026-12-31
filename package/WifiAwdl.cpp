@@ -535,8 +535,11 @@ extern "C" void sheng_wifi_awdl_panel_power(int on) {
   }
   if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
   IOLockLock(gAwdlLock);
-  if (gAwdlState->sleeping) {
+  if (gAwdlState->sleeping || gAwdlState->power_on || gAwdlState->power_before_sleep) {
     sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);
+    if (gAwdlState->power_on) {
+      postAwdlEvent(nullptr, SHENG_A80211_EV_POWER_CHANGED, nullptr, 0u);
+    }
   }
   IOLockUnlock(gAwdlLock);
 }

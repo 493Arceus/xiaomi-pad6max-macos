@@ -27,6 +27,7 @@
 
 struct ieee80211_vif *nw_wifi_sta_vif(void);
 int nw_sta_coex_busy(void);
+int nw_sta_tx_pending(void);
 void yudi_awdl_roc_ready(void);
 void yudi_awdl_roc_expired(void);
 void yudi_awdl_step(void);
@@ -55,11 +56,27 @@ enum {
     YUDI_AWDL_WMI_STALE_MS = 200,
     YUDI_AWDL_ROC_WATCHDOG_MS = 250,
     YUDI_AWDL_DISC_DWELL_MS = 48,
+    YUDI_AWDL_STA_BUSY_DWELL_MS = 36,
     YUDI_AWDL_MAX_BURST_DWELL_MS = 96,
     YUDI_AWDL_GAP_SINGLE_MS = 32,
     YUDI_AWDL_GAP_BURST_MS = 48,
-    YUDI_AWDL_GAP_IDLE_ASSOC_MS = 128,
+    YUDI_AWDL_GAP_PEER_IDLE_MS = 56,
+    YUDI_AWDL_GAP_STA_BUSY_XFER_MS = 80,
+    YUDI_AWDL_GAP_IDLE_ASSOC_MS = 640,
+    YUDI_AWDL_GAP_STA_BUSY_IDLE_MS = 960,
+    YUDI_AWDL_DISC_BOOST_MS = 3000,
+    YUDI_AWDL_DISC_COOLDOWN_MS = 1500,
+    YUDI_AWDL_STA_BUSY_HOLD_MS = 1100,
+    YUDI_AWDL_DWELL_TAIL_GUARD_MS = 6,
+    YUDI_AWDL_STA_SEEN_SLOTS = 64,
     YUDI_AWDL_SELF_METRIC = 50,
+};
+
+struct yudi_awdl_sta_seen {
+    uint64_t when_ns;
+    uint16_t peer_id;
+    uint16_t seq;
+    uint8_t tid;
 };
 
 struct yudi_awdl_act_slot {
@@ -137,6 +154,18 @@ struct yudi_awdl_runtime {
     uint32_t rx_mon_ppdu;
     uint32_t rx_mon_mpdu;
     uint32_t data_dedup_drops;
+    uint32_t sta_reinj_cnt;
+
+    /* STA-priority adaptive off-channel pacing & discovery boost */
+    uint32_t sta_last_frames;
+    int sta_frames_init;
+    uint64_t sta_busy_until_ms;
+    uint64_t discovery_boost_until_ms;
+    uint64_t discovery_boost_cooldown_until_ms;
+
+    /* Heap-backed 64-entry STA reinject dedup table (zero static .bss!) */
+    struct yudi_awdl_sta_seen sta_seen[YUDI_AWDL_STA_SEEN_SLOTS];
+    uint32_t sta_seen_next;
 
     /* Queues & scratch buffers */
     struct yudi_awdl_act_slot act_q[YUDI_AWDL_ACT_QUEUE_CAP];
@@ -498,6 +527,57 @@ int yudi_awdl_is_active(void)
     return __atomic_load_n(&g_awdl_active, __ATOMIC_ACQUIRE);
 }
 
+int yudi_awdl_reinject_allowed(void)
+{
+    return (__atomic_load_n(&g_awdl_rxcfg, __ATOMIC_RELAXED) & 0x4000) == 0 ? 1 : 0;
+}
+
+int yudi_awdl_sta_reinject_seen(uint16_t peer_id, uint8_t tid, uint16_t seq, uint64_t now_ns)
+{
+    struct yudi_awdl_runtime *rt = __atomic_load_n(&g_awdl, __ATOMIC_ACQUIRE);
+    if (!rt) {
+        return 0;
+    }
+    awdl_lock();
+    for (unsigned i = 0; i < YUDI_AWDL_STA_SEEN_SLOTS; i++) {
+        struct yudi_awdl_sta_seen *e = &rt->sta_seen[i];
+        if (e->when_ns && e->peer_id == peer_id && e->tid == tid && e->seq == seq &&
+            now_ns >= e->when_ns && (now_ns - e->when_ns) < 250000000ULL) {
+            awdl_unlock();
+            return 1;
+        }
+    }
+    struct yudi_awdl_sta_seen *slot = &rt->sta_seen[rt->sta_seen_next++ % YUDI_AWDL_STA_SEEN_SLOTS];
+    slot->when_ns = now_ns ? now_ns : 1ULL;
+    slot->peer_id = peer_id;
+    slot->tid = tid;
+    slot->seq = seq;
+    awdl_unlock();
+    return 0;
+}
+
+void yudi_awdl_note_sta_reinject(void)
+{
+    struct yudi_awdl_runtime *rt = __atomic_load_n(&g_awdl, __ATOMIC_ACQUIRE);
+    if (rt) {
+        __atomic_fetch_add(&rt->sta_reinj_cnt, 1u, __ATOMIC_RELAXED);
+    }
+}
+
+int yudi_awdl_roc_flags(void)
+{
+    return (__atomic_load_n(&g_awdl_rxcfg, __ATOMIC_RELAXED) >> 4) & 3;
+}
+
+int yudi_awdl_is_dot11_data(const uint8_t *frame, size_t len)
+{
+    if (!frame || len < 24u) {
+        return 0;
+    }
+    uint16_t fc = (uint16_t)(frame[0] | ((uint16_t)frame[1] << 8));
+    return ((fc & 0x000cu) == 0x0008u && memcmp(frame + 16, yudi_awdl_bssid, 6) == 0) ? 1 : 0;
+}
+
 int yudi_awdl_is_p2p_vdev(uint32_t vdev_id)
 {
     int p2p = __atomic_load_n(&g_awdl_p2p_vdev_id, __ATOMIC_ACQUIRE);
@@ -727,6 +807,10 @@ int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_ov
         nw_awdl_proto_set_enabled(&rt->proto, true, oper_mode ? oper_mode : NW_AWDL_OPER_MODE_AUTO, now_ms);
         nw_awdl_rx_ring_set_enabled(&rt->mgmt_rx, true);
         rt->cancel_req = 0;
+        if (now_ms >= rt->discovery_boost_cooldown_until_ms) {
+            rt->discovery_boost_until_ms = now_ms + YUDI_AWDL_DISC_BOOST_MS;
+            rt->discovery_boost_cooldown_until_ms = rt->discovery_boost_until_ms + YUDI_AWDL_DISC_COOLDOWN_MS;
+        }
         __atomic_store_n(&g_awdl_active, 1, __ATOMIC_RELEASE);
     } else {
         nw_awdl_proto_set_enabled(&rt->proto, false, oper_mode, now_ms);
@@ -812,6 +896,13 @@ int nw_wifi_awdl_set_service_tlvs(const uint8_t *tlvs, size_t len)
     }
     awdl_lock();
     int rc = nw_awdl_proto_set_service_tlvs(&rt->proto, tlvs, len);
+    if (rc == 0) {
+        uint64_t now_ms = awdl_now_ms();
+        if (now_ms >= rt->discovery_boost_cooldown_until_ms) {
+            rt->discovery_boost_until_ms = now_ms + YUDI_AWDL_DISC_BOOST_MS;
+            rt->discovery_boost_cooldown_until_ms = rt->discovery_boost_until_ms + YUDI_AWDL_DISC_COOLDOWN_MS;
+        }
+    }
     awdl_unlock();
     return rc == 0 ? 0 : -EINVAL;
 }
@@ -1020,11 +1111,12 @@ int nw_wifi_awdl_diag_text(char *out, size_t cap)
         return 0;
     }
     awdl_lock();
+    uint64_t diag_now_ms = awdl_now_ms();
     snprintf(out, cap,
              "en=%u master=%u cc=%c%c freq=%u vdev=%d rxf=%d rxcfg=%d peers=%u "
              "roc=(s=%u r=%u e=%u) psf=(t=%u r=%u) mif=(t=%u r=%u) "
              "data=(t=%u r=%u d=%u dedup=%u) wmi=(inf=%u ok=%u err=%u st=%u) "
-             "rxpath=(wmi=%u rxdma=%u wbm=%u dp=%u mon=%u/%u)",
+             "rxpath=(wmi=%u rxdma=%u wbm=%u dp=%u mon=%u/%u) reinj=%u sta_busy=%u",
              rt->proto.enabled ? 1u : 0u,
              nw_awdl_proto_is_master(&rt->proto) ? 1u : 0u,
              rt->proto.country_code[0] ? rt->proto.country_code[0] : cc[0],
@@ -1044,7 +1136,9 @@ int nw_wifi_awdl_diag_text(char *out, size_t cap)
              __atomic_load_n(&rt->wmi_tx_compl_err, __ATOMIC_RELAXED),
              __atomic_load_n(&rt->wmi_tx_compl_last_status, __ATOMIC_RELAXED),
              rt->rx_wmi_cnt, rt->rx_rxdma_cnt, rt->rx_wbm_cnt, rt->rx_dp_cnt,
-             rt->rx_mon_ppdu, rt->rx_mon_mpdu);
+             rt->rx_mon_ppdu, rt->rx_mon_mpdu,
+             __atomic_load_n(&rt->sta_reinj_cnt, __ATOMIC_RELAXED),
+             (diag_now_ms < rt->sta_busy_until_ms) ? 1u : 0u);
     awdl_unlock();
     return 0;
 }
@@ -1063,6 +1157,15 @@ void yudi_awdl_step(void)
     memset(&sta_st, 0, sizeof sta_st);
     nw_wifi_status_get(&sta_st);
     int sta_up = (sta_st.state == NW_STA_UP);
+    uint32_t sta_home_freq = sta_up ? sta_st.freq_mhz : 0u;
+    uint32_t sta_data_frames = nw_wifi_stats.frames - nw_wifi_stats.beacons;
+    if (!sta_up || !rt->sta_frames_init) {
+        rt->sta_last_frames = sta_data_frames;
+        rt->sta_frames_init = 1;
+    } else if (sta_data_frames != rt->sta_last_frames || nw_sta_tx_pending()) {
+        rt->sta_last_frames = sta_data_frames;
+        rt->sta_busy_until_ms = now_ms + YUDI_AWDL_STA_BUSY_HOLD_MS;
+    }
 
     /* 0. Consume lock-free WMI scan event latches from ar->data_lock context. */
     if (__atomic_exchange_n(&rt->scan_ev_foreign, 0, __ATOMIC_ACQ_REL)) {
@@ -1072,7 +1175,10 @@ void yudi_awdl_step(void)
             if (!rt->roc_ready) {
                 rt->roc_ready = 1;
                 rt->roc_ready_cnt++;
+                rt->roc_start_ms = awdl_now_ms();
             }
+            /* Force HTT filter re-apply on every FOREIGN_CHAN (FW resets scan filter). */
+            rt->rx_filter_mode = -1;
         }
         awdl_unlock();
     }
@@ -1257,6 +1363,13 @@ void yudi_awdl_step(void)
         awdl_unlock();
         set_rx_filter_worker(rt, want_filter);
 
+        /* 6 ms dwell-tail TX guard: avoid firmware TX drops at the end of a ROC dwell. */
+        if (rt->roc_dwell_ms > YUDI_AWDL_DWELL_TAIL_GUARD_MS &&
+            now_ms >= rt->roc_start_ms &&
+            (now_ms - rt->roc_start_ms) + YUDI_AWDL_DWELL_TAIL_GUARD_MS >= rt->roc_dwell_ms) {
+            return;
+        }
+
         /* 5a. Periodic Sync Frame (PSF) every NW_AWDL_PSF_PERIOD_MS (110 ms) */
         size_t psf_len = 0u;
         awdl_lock();
@@ -1334,7 +1447,7 @@ void yudi_awdl_step(void)
             if (rt->tx_count > 0u) {
                 struct yudi_awdl_eth_slot *s = &rt->tx_q[rt->tx_head];
                 no_ack = (s->eth[0] & 1u) ? 1 : 0;
-                if (!no_ack && !nw_awdl_proto_peer_ready_on_chan(&rt->proto, s->eth, rt->roc_freq, now_us)) {
+                if (!no_ack && !nw_awdl_proto_peer_ready_on_chan_ex(&rt->proto, s->eth, rt->roc_freq, now_us, true)) {
                     hold_for_peer_chan = 1;
                 } else if (nw_awdl_data_encap(&rt->proto, s->eth, s->len,
                                               rt->tx_dot11, sizeof rt->tx_dot11, &dlen) == 0) {
@@ -1357,7 +1470,7 @@ void yudi_awdl_step(void)
         return;
     }
 
-    /* 6. Idle between ROCs: keep HTT RX filter at mode 0 and enforce mandatory home-channel gap on en0. */
+    /* 6. Idle between ROCs: keep HTT RX filter at mode 0 and enforce STA-priority adaptive home-channel gap. */
     if (!roc_active) {
         if (rt->rx_filter_mode != 0) {
             set_rx_filter_worker(rt, 0);
@@ -1371,34 +1484,52 @@ void yudi_awdl_step(void)
         awdl_lock();
         int tx_queued = (rt->act_count > 0u || rt->tx_count > 0u);
         int escalated = nw_awdl_proto_is_escalated(&rt->proto, now_ms) ? 1 : 0;
-        uint64_t min_gap = 0ULL;
-        if (sta_up) {
-            if (rt->last_roc_dwell_ms >= 64u) {
-                min_gap = YUDI_AWDL_GAP_BURST_MS; /* >= 48 ms after <= 96 ms burst */
-            } else if (tx_queued || escalated || rt->proto.peer_count > 0u) {
-                min_gap = YUDI_AWDL_GAP_SINGLE_MS; /* >= 32 ms after single discovery dwell */
-            } else {
-                min_gap = YUDI_AWDL_GAP_IDLE_ASSOC_MS;
+        int sta_busy = (sta_up && now_ms < rt->sta_busy_until_ms) ? 1 : 0;
+        int in_boost = (now_ms < rt->discovery_boost_until_ms) ? 1 : 0;
+
+        if (rt->act_count > 0u && rt->act_q[rt->act_head].freq_mhz != 0u) {
+            next_freq = rt->act_q[rt->act_head].freq_mhz;
+            from_act_freq = 1;
+        } else {
+            next_freq = nw_awdl_proto_current_freq_mhz(&rt->proto, now_ms);
+            if (next_freq == 0u &&
+                (tx_queued || !rt->proto.has_master_sync || rt->proto.peer_count == 0u)) {
+                next_freq = nw_awdl_chan_to_freq(nw_awdl_proto_master_channel(&rt->proto));
             }
         }
-        if (!rt->have_roc_end ||
-            (now_ms >= rt->last_roc_end_ms && (now_ms - rt->last_roc_end_ms) >= min_gap)) {
-            can_start = 1;
-            if (rt->act_count > 0u && rt->act_q[rt->act_head].freq_mhz != 0u) {
-                next_freq = rt->act_q[rt->act_head].freq_mhz;
-                from_act_freq = 1;
-            } else {
-                next_freq = nw_awdl_proto_current_freq_mhz(&rt->proto, now_ms);
-                if (next_freq == 0u) {
-                    next_freq = nw_awdl_chan_to_freq(nw_awdl_proto_master_channel(&rt->proto));
+
+        uint64_t min_gap = 0ULL;
+        int offchan_sta = (sta_up && !(sta_home_freq != 0u && next_freq == sta_home_freq)) ? 1 : 0;
+        if (offchan_sta) {
+            if (sta_busy) {
+                if (tx_queued || escalated) {
+                    min_gap = YUDI_AWDL_GAP_STA_BUSY_XFER_MS; /* 80 ms balanced gap under active STA */
+                } else if (in_boost) {
+                    min_gap = 192ULL;
+                } else {
+                    min_gap = YUDI_AWDL_GAP_STA_BUSY_IDLE_MS; /* 960 ms (>95% STA airtime) */
                 }
+            } else if (rt->last_roc_dwell_ms >= 64u) {
+                min_gap = YUDI_AWDL_GAP_BURST_MS; /* >= 48 ms after <= 96 ms burst */
+            } else if (tx_queued || escalated || in_boost) {
+                min_gap = YUDI_AWDL_GAP_SINGLE_MS; /* >= 32 ms after single discovery dwell */
+            } else if (rt->proto.peer_count > 0u) {
+                min_gap = YUDI_AWDL_GAP_PEER_IDLE_MS; /* 56 ms settled peer idle */
+            } else {
+                min_gap = YUDI_AWDL_GAP_IDLE_ASSOC_MS; /* 640 ms quiet idle en0 */
             }
+        }
+        if (next_freq != 0u && (!rt->have_roc_end ||
+            (now_ms >= rt->last_roc_end_ms && (now_ms - rt->last_roc_end_ms) >= min_gap))) {
+            can_start = 1;
             if (tx_queued || escalated) {
                 uint32_t multi = nw_awdl_proto_multi_slot_dwell_ms(&rt->proto, now_ms, 2u);
                 if (multi > YUDI_AWDL_MAX_BURST_DWELL_MS) {
                     multi = YUDI_AWDL_MAX_BURST_DWELL_MS;
                 }
                 next_dwell = (multi >= YUDI_AWDL_DISC_DWELL_MS) ? multi : YUDI_AWDL_DISC_DWELL_MS;
+            } else if (sta_busy && offchan_sta) {
+                next_dwell = YUDI_AWDL_STA_BUSY_DWELL_MS; /* 36 ms brief probe under active STA */
             }
         }
         awdl_unlock();
@@ -1415,11 +1546,12 @@ void yudi_awdl_step(void)
             bt_cb = 0;
             awdl_lock();
             if (rc == 0) {
+                uint64_t started_ms = awdl_now_ms();
                 rt->roc_active = 1;
                 rt->roc_ready = 0;
                 rt->roc_freq = next_freq;
                 rt->roc_dwell_ms = next_dwell;
-                rt->roc_start_ms = now_ms;
+                rt->roc_start_ms = started_ms;
                 rt->roc_starts++;
                 rt->proto.current_slot_freq_mhz = next_freq;
                 __atomic_store_n(&g_awdl_active_roc_freq, next_freq, __ATOMIC_RELEASE);

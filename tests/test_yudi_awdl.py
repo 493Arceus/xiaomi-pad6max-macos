@@ -67,7 +67,9 @@ struct nw_bss_info {
     uint32_t freq_mhz; int8_t signal_dbm; uint16_t caps, beacon_int; uint32_t age_ms;
     uint16_t ie_len; uint8_t ie[384];
 };
-struct nw_wifi_status { uint32_t state; };
+struct nw_wifi_status { uint32_t state; uint32_t freq_mhz; };
+struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
+extern struct nw_wifi_stats nw_wifi_stats;
 void nw_wifi_status_get(struct nw_wifi_status *st);
 int nw_wifi_bss_count(void);
 int nw_wifi_bss_get(int i, struct nw_bss_info *out);
@@ -151,10 +153,18 @@ extern void yudi_awdl_wmi_tx_compl_hook(uint32_t status, int offchan);
 extern int yudi_awdl_wmi_mgmt_rx_hook(const uint8_t *frame, size_t len, uint32_t freq_mhz, int8_t rssi_dbm);
 extern int yudi_awdl_dp_rx_dot11_hook(const uint8_t *dot11, size_t len, int8_t rssi, uint32_t freq_mhz, int path_tag);
 extern int yudi_awdl_is_p2p_vdev(uint32_t vdev_id);
+extern int yudi_awdl_reinject_allowed(void);
+extern int yudi_awdl_sta_reinject_seen(uint16_t peer_id, uint8_t tid, uint16_t seq, uint64_t now_ns);
+extern void yudi_awdl_note_sta_reinject(void);
+extern int yudi_awdl_roc_flags(void);
+extern int yudi_awdl_is_dot11_data(const uint8_t *frame, size_t len);
 
+struct nw_wifi_stats nw_wifi_stats;
 static uint64_t g_now_ms = 10000;
 static int g_coex_busy = 0;
+static int g_sta_tx_pend = 0;
 static uint32_t g_sta_state = NW_STA_UP;
+static uint32_t g_sta_home_freq = 5180u;
 static char g_mock_cc[3] = "CN";
 static int g_add_if_calls = 0;
 static int g_remove_if_calls = 0;
@@ -245,7 +255,8 @@ struct ieee80211_vif *nw_wifi_sta_vif(void) { return &g_sta_vif; }
 void nw_wifi_vif_add(struct ieee80211_vif *v) { (void)v; g_vif_add_calls++; }
 void nw_wifi_vif_del(struct ieee80211_vif *v) { (void)v; }
 int nw_sta_coex_busy(void) { return g_coex_busy; }
-void nw_wifi_status_get(struct nw_wifi_status *st) { st->state = g_sta_state; }
+int nw_sta_tx_pending(void) { return g_sta_tx_pend; }
+void nw_wifi_status_get(struct nw_wifi_status *st) { st->state = g_sta_state; st->freq_mhz = g_sta_home_freq; }
 int nw_wifi_bss_count(void) { return g_mock_bss_n; }
 int nw_wifi_bss_get(int i, struct nw_bss_info *out) {
     if (i < 0 || i >= g_mock_bss_n || !out) return -1;
@@ -825,44 +836,358 @@ int main(void) {
         self.assertIn("if (!yudi_awdl_is_p2p_vdev(ar->scan.vdev_id))", wmi_patched)
 
         mac_patched = mod.patch_ath11k_mac((ref_dir / "mac.c").read_text(encoding="utf-8"))
-        self.assertIn("arg->scan_f_promisc_mode = 1;", mac_patched)
+        self.assertIn("arg->scan_f_promisc_mode = !(y_rf & 1);", mac_patched)
         self.assertIn("arg->scan_f_offchan_mgmt_tx = 1;", mac_patched)
         self.assertIn("arg->scan_f_offchan_data_tx = 1;", mac_patched)
+        self.assertIn("arg->adaptive_dwell_time_mode = SCAN_DWELL_MODE_STATIC;", mac_patched)
+        self.assertIn("arg->dwell_time_active_2g = stay;", mac_patched)
         self.assertIn("arg->burst_duration = 0;", mac_patched)
         self.assertIn("msecs_to_jiffies(150)", mac_patched)
         self.assertIn("vif->type == NL80211_IFTYPE_P2P_DEVICE", mac_patched)
+        self.assertIn("yudi_awdl_is_dot11_data(skb->data, skb->len)", mac_patched)
         self.assertGreaterEqual(mac_patched.count("arvif->vdev_subtype == WMI_VDEV_SUBTYPE_NONE"), 3)
         self.assertIn("yudi_ath11k_reg_alpha2(", mac_patched)
         scan_fin_fn = mac_patched.split("void __ath11k_mac_scan_finish(")[1].split("void ath11k_mac_scan_finish(")[0]
         self.assertIn("if (!yudi_awdl_is_p2p_vdev(ar->scan.vdev_id))\n\t\t\t\tieee80211_remain_on_channel_expired(ar->hw);", scan_fin_fn)
 
         dp_rx_patched = mod.patch_ath11k_dp_rx((ref_dir / "dp_rx.c").read_text(encoding="utf-8"))
-        rxf_fn = dp_rx_patched.split("int yudi_ath11k_set_awdl_rx_filter(")[1].split("static u32 yudi_ath11k_rx_desc_freq_mhz")[0]
+        rxf_fn = dp_rx_patched.split("int yudi_ath11k_set_awdl_rx_filter(")[1].split("static u32 yudi_ath11k_rx_freq")[0]
         self.assertNotIn("ATH11K_FLAG_MONITOR_STARTED", rxf_fn)
         self.assertNotIn("mon_reap_timer", rxf_fn)
         self.assertNotIn("WMI_VDEV_TYPE_MONITOR", rxf_fn)
+        self.assertIn("yudi_rxf_changed", rxf_fn)
         self.assertIn("DP_RX_BUFFER_SIZE", rxf_fn)
         self.assertIn("HAL_RXDMA_BUF", rxf_fn)
         self.assertIn("HAL_RXDMA_MONITOR_STATUS", rxf_fn)
-        # S5-1: FP baseline preserved in all modes + MD/MO unicast AirDrop filters
-        self.assertIn("HTT_RX_FP_DATA_FILTER_FLASG3", rxf_fn)
+        # WCN6855 dp_rxdma_ring_sel_cfg_li FP baseline + MD/MO unicast AirDrop filters
+        self.assertIn("HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST", rxf_fn)
         self.assertIn("HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION", rxf_fn)
         self.assertIn("HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST", rxf_fn)
 
-        # S5-2: FCS/len/overflow & multi-buffer rejection + RAW FCS strip + deliver_msdu FCS gate
-        try_rx_fn = dp_rx_patched.split("static int yudi_ath11k_try_rx_desc_awdl(")[1].split("static void ath11k_dp_rx_deliver_msdu(")[0]
-        self.assertIn("DP_RX_MPDU_ERR_FCS", try_rx_fn)
-        self.assertIn("ath11k_dp_rx_h_msdu_end_first_msdu", try_rx_fn)
-        self.assertIn("msdu_len -= FCS_LEN;", try_rx_fn)
+        # WCN6855 RSSI, FCS/len/overflow rejection, RAW FCS strip, safe ETHERNET2_DIX reconstruction
+        rx_msdu_fn = dp_rx_patched.split("static enum yudi_awdl_verdict yudi_ath11k_rx_msdu(")[1].split("static void yudi_ath11k_reinject_sta(")[0]
+        self.assertIn("DP_RX_MPDU_ERR_FCS", rx_msdu_fn)
+        self.assertIn("len -= FCS_LEN;", rx_msdu_fn)
+        self.assertLess(rx_msdu_fn.index("mpdu_copy = mpdu->u.wcn6855.mpdu_start;"), rx_msdu_fn.index("yudi_ath11k_from_ethernet("))
 
-        deliver_fn = dp_rx_patched.split("static void ath11k_dp_rx_deliver_msdu(")[1].split("static int ath11k_dp_rx_process_msdu(")[0]
+        deliver_fn = dp_rx_patched.split("static void ath11k_dp_rx_deliver_msdu(")[-1].split("static int ath11k_dp_rx_process_msdu(")[0]
         self.assertLess(deliver_fn.index("struct hal_rx_desc *y_rx_desc ="), deliver_fn.index("*rx_status = *status;"))
         self.assertIn("RX_FLAG_FAILED_FCS_CRC", deliver_fn)
         self.assertIn("(rx_status->flag & RX_FLAG_8023) && y_rx_desc", deliver_fn)
+        self.assertIn("u8 awdl_buf[1552];", deliver_fn)
+        self.assertIn("msdu->len <= 1536u", deliver_fn)
         self.assertNotIn("rxcb->rx_desc", deliver_fn.split("*rx_status = *status;")[1])
 
-        rxdma_fn = dp_rx_patched.split("int ath11k_dp_process_rxdma_err(")[1].split("void ath11k_dp_process_reo_status(")[0]
-        self.assertLess(rxdma_fn.index("spin_unlock_bh(&srng->lock);"), rxdma_fn.index("yudi_ath11k_try_rx_desc_awdl("))
+    def test_t_bug1_single_pdev_replenish_anchor(self) -> None:
+        bld_path = ROOT / "scripts/build-yudi-ath11k.py"
+        spec = importlib.util.spec_from_file_location("build_yudi_ath11k_b1", bld_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        ref_dir, err = resolve_linux_ath11k_ref()
+        if err is not None:
+            self.fail(err)
+        if ref_dir is None:
+            self.skipTest("No Linux v7.0 ath11k checkout found")
+
+        dp_patched = mod.patch_ath11k_dp((ref_dir / "dp.c").read_text(encoding="utf-8"))
+        self.assertIn("yudi_ath11k_process_rxdma(ab, id, napi, budget)", dp_patched)
+        self.assertIn("ath11k_dp_rxbufs_replenish(ab, dp->mac_id, rx_ring, 0,", dp_patched)
+        self.assertNotIn("ath11k_dp_rxbufs_replenish(ab, id, rx_ring, 0,", dp_patched)
+
+        dp_rx_patched = mod.patch_ath11k_dp_rx((ref_dir / "dp_rx.c").read_text(encoding="utf-8"))
+        rxdma_err_fn = dp_rx_patched.split("int ath11k_dp_process_rxdma_err(")[1].split("void ath11k_dp_process_reo_status(")[0]
+        self.assertIn("ath11k_dp_rxbufs_replenish(ab, ar->dp.mac_id, rx_ring, num_buf_freed,", rxdma_err_fn)
+        self.assertNotIn("ath11k_dp_rxbufs_replenish(ab, mac_id, rx_ring, num_buf_freed,", rxdma_err_fn)
+
+        proc_rxdma_fn = dp_rx_patched.split("int yudi_ath11k_process_rxdma(")[1].split("static void ath11k_dp_rx_deliver_msdu(")[0]
+        self.assertIn("ath11k_dp_rxbufs_replenish(ab, ar->dp.mac_id, rx_ring, taken,", proc_rxdma_fn)
+        self.assertLess(proc_rxdma_fn.index("spin_unlock_bh(&srng->lock);"), proc_rxdma_fn.index("yudi_ath11k_rx_mpdu("))
+
+        from_eth_fn = dp_rx_patched.split("static u8 *yudi_ath11k_from_ethernet(")[1].split("static enum yudi_awdl_verdict yudi_ath11k_rx_msdu(")[0]
+        self.assertIn("headroom < grow", from_eth_fn)
+
+    def test_t_bug2_boot_panel_radio_power(self) -> None:
+        plat = (ROOT / "package/YudiWifiPlatform.cpp").read_text(encoding="utf-8")
+        self.assertLess(plat.index("sheng_wifi_awdl_start(st.mac);"), plat.index("sheng_wifi_net_start(st.mac);"))
+
+        awdl_cpp = (ROOT / "package/WifiAwdl.cpp").read_text(encoding="utf-8")
+        m_panel = re.search(r'extern "C" void sheng_wifi_awdl_panel_power\(int on\)\s*\{.*?\n\}', awdl_cpp, re.S)
+        self.assertIsNotNone(m_panel)
+        assert m_panel is not None
+        self.assertIn("gAwdlState->power_on || gAwdlState->power_before_sleep", m_panel.group(0))
+        self.assertIn("sheng_awdl_handle_wake(gAwdlState, &kAwdlOps);", m_panel.group(0))
+        self.assertIn("SHENG_A80211_EV_POWER_CHANGED", m_panel.group(0))
+
+        # Host ASan/UBSan check of boot panel_power(1) vs explicit Wi-Fi-off preservation
+        src = r"""
+#include "YudiAwdlAbi.h"
+#include "WifiAwdlCore.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int g_cfg_en = -1, g_cfg_calls = 0;
+static int mock_cfg(void *c, int en, uint32_t m, const uint8_t *mac) { (void)c;(void)m;(void)mac; g_cfg_en = en; g_cfg_calls++; return 0; }
+static int mock_cs(void *c, const uint16_t *f, size_t n) { (void)c;(void)f;(void)n; return 0; }
+static void mock_st(void *c, struct nw_wifi_awdl_status *s) { (void)c; memset(s, 0, sizeof *s); }
+static void mock_cc(void *c, char cc[3]) { (void)c; cc[0]='C'; cc[1]='N'; cc[2]=0; }
+static void mock_q(void *c) { (void)c; g_cfg_en = 0; }
+
+int main(void) {
+    struct sheng_awdl_ioctl_state *st = (struct sheng_awdl_ioctl_state *)calloc(1, sizeof *st);
+    uint8_t mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    sheng_awdl_state_init(st, mac);
+    struct sheng_awdl_ops ops;
+    memset(&ops, 0, sizeof ops);
+    ops.configure = mock_cfg; ops.set_chanseq = mock_cs; ops.status_get = mock_st;
+    ops.country_get = mock_cc; ops.sleep_quiesce = mock_q;
+
+    /* 1. Boot state: power_on=1, sleeping=0, sync_requested=1 -> panel_power(1) triggers wake + configure(1) */
+    st->sync_requested = 1u;
+    assert(st->power_on == 1u && st->sleeping == 0u && st->sync_enabled == 0u);
+    if (st->sleeping || st->power_on || st->power_before_sleep) {
+        sheng_awdl_handle_wake(st, &ops);
+    }
+    assert(g_cfg_calls >= 1 && g_cfg_en == 1);
+
+    /* 2. Explicit Wi-Fi off -> panel_power(0) -> panel_power(1) must NOT re-enable AWDL */
+    sheng_awdl_handle_radio_power(st, &ops, 0);
+    assert(st->power_on == 0u && st->power_before_sleep == 0u);
+    sheng_awdl_handle_sleep(st, &ops);
+    assert(st->sleeping == 1u);
+    if (st->sleeping || st->power_on || st->power_before_sleep) {
+        sheng_awdl_handle_wake(st, &ops);
+    }
+    assert(st->sleeping == 0u && st->power_on == 0u);
+
+    free(st);
+    puts("T_BUG2_PASS");
+    return 0;
+}
+"""
+        mock_ws = """
+#ifndef SHENG_WIFI_SCAN_H
+#define SHENG_WIFI_SCAN_H
+#include <stdint.h>
+#include <string.h>
+enum { SHENG_APPLE80211_C_FLAG_ACTIVE = 0x0040u };
+struct sheng_wifi_channel { uint32_t version, channel, flags; };
+static inline uint32_t sheng_wifi_channel_mhz(uint32_t ch, uint32_t fl) { return (fl & 0x10u) ? 5000u + ch*5u : 2407u + ch*5u; }
+static inline void sheng_wifi_caps_fill(uint8_t *o) { memset(o, 0, 12); }
+#endif
+"""
+        with tempfile.TemporaryDirectory() as td:
+            inc = Path(td) / "inc"
+            inc.mkdir()
+            (inc / "nw_abi.h").write_text("#ifndef NW_ABI_H\n#define NW_ABI_H\n#endif\n", encoding="utf-8")
+            (inc / "WifiScan.h").write_text(mock_ws, encoding="utf-8")
+            (inc / "WifiScanResult.h").write_text("#ifndef SHENG_WIFI_SCAN_RESULT_H\n#define SHENG_WIFI_SCAN_RESULT_H\n#endif\n", encoding="utf-8")
+            c = Path(td) / "b2.c"
+            exe = Path(td) / "b2"
+            c.write_text(src, encoding="utf-8")
+            subprocess.run(
+                ["clang", "-fsanitize=address,undefined", "-Wall", "-Wextra",
+                 "-I", str(inc), "-I", str(ROOT / "package"), str(c), "-o", str(exe)],
+                check=True,
+            )
+            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+            self.assertIn("T_BUG2_PASS", res.stdout)
+
+    def test_t_bug3_filter_refresh_sta_reinject_and_adaptive_gap(self) -> None:
+        body = r"""
+int main(void) {
+    struct nw_wifi_awdl_events ev = { on_rx, on_state, on_bt, on_act };
+    nw_wifi_awdl_set_events(&ev);
+    uint8_t self_mac[6] = { 0x06, 0x11, 0x22, 0x33, 0x44, 0x55 };
+
+    /* 1. Filter refresh on every FOREIGN_CHAN */
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, self_mac) == 0);
+    yudi_awdl_step();
+    int rxf_before = g_rxf_calls;
+    yudi_awdl_scan_event_hook(1, g_last_roc_freq);
+    yudi_awdl_step();
+    assert(g_rxf_calls == rxf_before + 1 && g_last_rxf_mode == 1);
+    /* Second FOREIGN_CHAN on same mode=1 MUST re-invoke yudi_ath11k_set_awdl_rx_filter! */
+    rxf_before = g_rxf_calls;
+    yudi_awdl_scan_event_hook(1, g_last_roc_freq);
+    yudi_awdl_step();
+    assert(g_rxf_calls == rxf_before + 1 && g_last_rxf_mode == 1);
+
+    /* 2. Heap-backed 64-entry STA reinject dedup + rxcfg bit 14 gate + diag counters */
+    assert(yudi_awdl_reinject_allowed() == 1);
+    assert(yudi_awdl_sta_reinject_seen(7u, 0u, 42u, 1000000000ULL) == 0);
+    assert(yudi_awdl_sta_reinject_seen(7u, 0u, 42u, 1100000000ULL) == 1); /* dup within 250 ms */
+    assert(yudi_awdl_sta_reinject_seen(7u, 0u, 42u, 1300000000ULL) == 0); /* allowed after 250 ms */
+    yudi_awdl_note_sta_reinject();
+    nw_wifi_awdl_rxcfg(1, 0x4000);
+    assert(yudi_awdl_reinject_allowed() == 0);
+    nw_wifi_awdl_rxcfg(1, 0);
+
+    /* 3. 6 ms dwell-tail TX guard: hold TX when within 6 ms of dwell end */
+    int tx_before = g_tx_calls;
+    uint8_t eth[64] = {0};
+    eth[0] = 0x02; eth[12] = 0x86; eth[13] = 0xdd;
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    g_now_ms += (uint64_t)(g_last_roc_dur - 5);
+    yudi_awdl_step();
+    assert(g_tx_calls == tx_before); /* held by 6 ms tail guard */
+
+    /* End ROC and let discovery boost expire (> 3000 ms) */
+    yudi_awdl_scan_event_hook(2, g_last_roc_freq);
+    yudi_awdl_step();
+    /* Clear queued TX by disabling/re-enabling past cooldown, or draining on next ROC */
+    g_now_ms += 4000;
+    yudi_awdl_step(); /* starts ROC & drains eth */
+    yudi_awdl_scan_event_hook(1, g_last_roc_freq);
+    yudi_awdl_step();
+    yudi_awdl_scan_event_hook(2, g_last_roc_freq);
+    yudi_awdl_step();
+
+    /* 4a. Beacon-only ticks (frames += 1; beacons += 1 every 100 ms) must keep sta_busy == 0
+     * and allow the 640 ms idle !sta_busy gap (never pinned to 960 ms by AP beacons!). */
+    g_sta_home_freq = 5180u;
+    int rocs_before = g_roc_calls;
+    for (int i = 0; i < 6; i++) {
+        g_now_ms += 100;
+        nw_wifi_stats.frames += 1u;
+        nw_wifi_stats.beacons += 1u;
+        yudi_awdl_step();
+    }
+    assert(g_roc_calls == rocs_before); /* 600 ms < 640 ms */
+    char diag_idle[384] = {0};
+    assert(nw_wifi_awdl_diag_text(diag_idle, sizeof diag_idle) == 0);
+    assert(strstr(diag_idle, "sta_busy=0") != NULL);
+    g_now_ms += 40;
+    nw_wifi_stats.frames += 1u;
+    nw_wifi_stats.beacons += 1u;
+    yudi_awdl_step();
+    assert(g_roc_calls == rocs_before + 1); /* 640 ms -> ROC starts under beacon-only traffic! */
+
+    /* End that ROC cleanly */
+    yudi_awdl_scan_event_hook(2, g_last_roc_freq);
+    yudi_awdl_step();
+
+    /* 4b. Real non-beacon STA data ticks (frames += 10 without beacons) set sta_busy == 1
+     * and enforce the 960 ms STA-busy quiet gap! */
+    nw_wifi_stats.frames += 10u;
+    rocs_before = g_roc_calls;
+    g_now_ms += 500;
+    yudi_awdl_step(); /* refreshes sta_busy */
+    assert(g_roc_calls == rocs_before);
+    g_now_ms += 459;
+    nw_wifi_stats.frames += 10u;
+    yudi_awdl_step();
+    assert(g_roc_calls == rocs_before); /* 959 ms < 960 ms */
+    g_now_ms += 1;
+    yudi_awdl_step();
+    assert(g_roc_calls == rocs_before + 1); /* 960 ms -> ROC starts */
+
+    /* Diag text includes reinj=1 and sta_busy=1 */
+    char diag[384] = {0};
+    assert(nw_wifi_awdl_diag_text(diag, sizeof diag) == 0);
+    assert(strstr(diag, "reinj=1") != NULL);
+    assert(strstr(diag, "sta_busy=1") != NULL);
+
+    /* 5. Same-channel home_freq == next_freq -> 0 ms gap! */
+    uint32_t same_freq = g_last_roc_freq;
+    yudi_awdl_scan_event_hook(2, same_freq);
+    yudi_awdl_step();
+    g_sta_home_freq = same_freq;
+    rocs_before = g_roc_calls;
+    yudi_awdl_step(); /* 0 ms elapsed -> starts immediately! */
+    assert(g_roc_calls == rocs_before + 1);
+    yudi_awdl_scan_event_hook(2, g_last_roc_freq);
+    yudi_awdl_step();
+
+    /* 6. S5-v2-1: 1 Hz en0 ping under synced US Apple Master peer:
+     *    - sta_busy=1 holds at +500 ms and +900 ms (1100 ms hold)
+     *    - off-channel ROCs use 36 ms dwell, land on social channels only, total <= 250 ms / 5000 ms (>= 95% en0 airtime)
+     *    - synced Apple peer stays alive (peer_count == 1) across the entire 5000 ms run! */
+    g_mock_cc[0] = 'U'; g_mock_cc[1] = 'S';
+    g_sta_home_freq = 5180u;
+    uint8_t peer_mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+    struct nw_awdl_proto *peer = (struct nw_awdl_proto *)calloc(1, sizeof *peer);
+    assert(peer != NULL);
+    assert(nw_awdl_proto_init(peer, peer_mac, g_now_ms) == 0);
+    nw_awdl_proto_set_country(peer, "US");
+    peer->election.self_metric = 60u;
+    peer->election.master_metric = 60u;
+    nw_awdl_proto_set_enabled(peer, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    uint8_t psf[1500];
+    size_t psf_len = 0;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5220u, -45) == 1);
+    yudi_awdl_step();
+
+    struct nw_wifi_awdl_status st6;
+    nw_wifi_awdl_status_get(&st6);
+    assert(st6.peer_count == 1 && st6.is_master == 0);
+
+    /* Ensure discovery boost has expired before starting the 5000 ms 1 Hz ping window */
+    g_now_ms += 1000;
+    nw_wifi_stats.frames += 2u; /* 1 Hz ping starts */
+    yudi_awdl_step();
+    if (g_roc_calls > 0) {
+        yudi_awdl_scan_event_hook(2, g_last_roc_freq);
+        yudi_awdl_step();
+    }
+
+    uint64_t total_offchan_ms = 0;
+    int active_roc = 0;
+    uint64_t active_roc_end_ms = 0;
+    int checked_500 = 0, checked_900 = 0;
+    for (uint64_t elapsed = 20; elapsed <= 5000; elapsed += 20) {
+        g_now_ms += 20;
+        if ((elapsed % 1000u) == 0u) {
+            nw_wifi_stats.frames += 2u; /* 1 Hz en0 ping */
+        }
+        int prev_rocs = g_roc_calls;
+        if (active_roc && g_now_ms >= active_roc_end_ms) {
+            yudi_awdl_scan_event_hook(2, g_last_roc_freq);
+            active_roc = 0;
+        }
+        yudi_awdl_step();
+        if (g_roc_calls > prev_rocs) {
+            assert(g_last_roc_dur == 36);
+            assert(g_last_roc_freq == 2437u || g_last_roc_freq == 5220u || g_last_roc_freq == 5745u);
+            total_offchan_ms += (uint64_t)g_last_roc_dur;
+            active_roc = 1;
+            active_roc_end_ms = g_now_ms + (uint64_t)g_last_roc_dur;
+            yudi_awdl_scan_event_hook(1, g_last_roc_freq);
+            /* Feed a fresh peer PSF on this active AW social slot */
+            psf_len = 0;
+            assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+            assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, g_last_roc_freq, -45) == 1);
+            yudi_awdl_step();
+        }
+        if (elapsed == 1500u) {
+            char d500[384] = {0};
+            assert(nw_wifi_awdl_diag_text(d500, sizeof d500) == 0);
+            assert(strstr(d500, "sta_busy=1") != NULL);
+            checked_500 = 1;
+        }
+        if (elapsed == 1900u) {
+            char d900[384] = {0};
+            assert(nw_wifi_awdl_diag_text(d900, sizeof d900) == 0);
+            assert(strstr(d900, "sta_busy=1") != NULL);
+            checked_900 = 1;
+        }
+    }
+    assert(checked_500 == 1 && checked_900 == 1);
+    assert(total_offchan_ms > 0u && total_offchan_ms <= 250u);
+    nw_wifi_awdl_status_get(&st6);
+    assert(st6.peer_count == 1);
+    free(peer);
+
+    puts("T_BUG3_PASS");
+    return 0;
+}
+"""
+        out = run_full_proto_harness(body, "t_bug3")
+        self.assertIn("T_BUG3_PASS", out)
 
 
 if __name__ == "__main__":

@@ -337,6 +337,12 @@ def patch_ath11k_mac(mac_source: str) -> str:
         '\t\tskb_cb->flags |= ATH11K_SKB_HW_80211_ENCAP;\n'
         '\t} else if (ieee80211_is_mgmt(hdr->frame_control) ||\n'
         '\t\t   (vif && vif->type == NL80211_IFTYPE_P2P_DEVICE)) {\n'
+        '\t\textern int yudi_awdl_is_dot11_data(const u8 *frame, size_t len);\n'
+        '\t\tif (!ieee80211_is_mgmt(hdr->frame_control) &&\n'
+        '\t\t    !yudi_awdl_is_dot11_data(skb->data, skb->len)) {\n'
+        '\t\t\tieee80211_free_txskb(ar->hw, skb);\n'
+        '\t\t\treturn;\n'
+        '\t\t}\n'
         '\t\tis_prb_rsp = ieee80211_is_mgmt(hdr->frame_control) &&\n'
         '\t\t\t     ieee80211_is_probe_resp(hdr->frame_control);\n'
         '\t\tret = ath11k_mac_mgmt_tx(ar, skb, is_prb_rsp);\n'
@@ -414,20 +420,27 @@ def patch_ath11k_mac(mac_source: str) -> str:
         '\n'
         '\tret = 0;',
         '\tif (vif->type == NL80211_IFTYPE_P2P_DEVICE) {\n'
-        '\t\tu32 fw_dwell = (duration > 0) ? (u32)duration : 50u;\n'
+        '\t\textern int yudi_awdl_roc_flags(void);\n'
+        '\t\tconst u32 stay = min_t(u32, max_t(u32, (u32)(duration > 0 ? duration : 50), 16u), scan_time_msec);\n'
+        '\t\tconst int y_rf = yudi_awdl_roc_flags();\n'
         '\t\targ->vdev_id = arvif->vdev_id;\n'
         '\t\targ->scan_id = ATH11K_SCAN_ID;\n'
         '\t\targ->chan_list[0] = chan->center_freq;\n'
-        '\t\targ->dwell_time_active = fw_dwell;\n'
-        '\t\targ->dwell_time_passive = fw_dwell;\n'
-        '\t\targ->max_scan_time = fw_dwell + 40u;\n'
-        '\t\targ->scan_f_passive = 1;\n'
-        '\t\targ->scan_f_promisc_mode = 1;\n'
+        '\t\targ->dwell_time_active = stay;\n'
+        '\t\targ->dwell_time_active_2g = stay;\n'
+        '\t\targ->dwell_time_passive = stay;\n'
+        '\t\targ->max_scan_time = min_t(u32, stay + 16u, scan_time_msec);\n'
+        '\t\targ->adaptive_dwell_time_mode = SCAN_DWELL_MODE_STATIC;\n'
+        '\t\targ->scan_f_promisc_mode = !(y_rf & 1);\n'
+        '\t\targ->scan_f_passive = !(y_rf & 2);\n'
         '\t\targ->scan_f_offchan_mgmt_tx = 1;\n'
         '\t\targ->scan_f_offchan_data_tx = 1;\n'
         '\t\targ->burst_duration = 0;\n'
-        '\t\tret = ath11k_wmi_send_scan_start_cmd(ar, arg);\n'
+        '\t\tif (!ar->ab->hw_params.single_pdev_only)\n'
+        '\t\t\targ->scan_f_filter_prb_req = 1;\n'
+        '\t\tret = ath11k_start_scan(ar, arg);\n'
         '\t\tif (ret) {\n'
+        '\t\t\tath11k_warn(ar->ab, "failed to start awdl roc scan: %d\\n", ret);\n'
         '\t\t\tspin_lock_bh(&ar->data_lock);\n'
         '\t\t\tar->scan.state = ATH11K_SCAN_IDLE;\n'
         '\t\t\tar->scan.roc_freq = 0;\n'
@@ -435,7 +448,7 @@ def patch_ath11k_mac(mac_source: str) -> str:
         '\t\t\tgoto free_chan_list;\n'
         '\t\t}\n'
         '\t\tieee80211_queue_delayed_work(ar->hw, &ar->scan.timeout,\n'
-        '\t\t\t\t\t     msecs_to_jiffies(fw_dwell + 50u));\n'
+        '\t\t\t\t\t     msecs_to_jiffies(stay + 40u));\n'
         '\t\tret = 0;\n'
         '\t\tgoto free_chan_list;\n'
         '\t}\n'
@@ -549,9 +562,40 @@ int yudi_ath11k_offchan_data_supported(void)
     return mac_source
 
 
+def patch_ath11k_dp(dp_source: str) -> str:
+    """Apply fail-fast single-pdev RXDMA replenish fix and AWDL MPDU ring dispatch to ath11k dp.c."""
+    dp_source = _replace_once(
+        dp_source,
+        '\t\t\tif (ab->hw_params.ring_mask->rxdma2host[grp_id] & BIT(id)) {\n'
+        '\t\t\t\twork_done = ath11k_dp_process_rxdma_err(ab, id, budget);\n'
+        '\t\t\t\tbudget -= work_done;\n'
+        '\t\t\t\ttot_work_done += work_done;\n'
+        '\t\t\t}',
+        '\t\t\tif (ab->hw_params.ring_mask->rxdma2host[grp_id] & BIT(id)) {\n'
+        '\t\t\t\textern int yudi_awdl_is_active(void);\n'
+        '\t\t\t\textern int yudi_ath11k_process_rxdma(struct ath11k_base *ab, int mac_id,\n'
+        '\t\t\t\t\t\t\t\t     struct napi_struct *napi, int budget);\n'
+        '\t\t\t\twork_done = yudi_awdl_is_active() ?\n'
+        '\t\t\t\t\tyudi_ath11k_process_rxdma(ab, id, napi, budget) :\n'
+        '\t\t\t\t\tath11k_dp_process_rxdma_err(ab, id, budget);\n'
+        '\t\t\t\tbudget -= work_done;\n'
+        '\t\t\t\ttot_work_done += work_done;\n'
+        '\t\t\t}',
+        'dp.c rxdma2host AWDL dispatch',
+    )
+    dp_source = _replace_once(
+        dp_source,
+        '\t\t\t\tath11k_dp_rxbufs_replenish(ab, id, rx_ring, 0,\n'
+        '\t\t\t\t\t\t\t   hal_params->rx_buf_rbm);',
+        '\t\t\t\tath11k_dp_rxbufs_replenish(ab, dp->mac_id, rx_ring, 0,\n'
+        '\t\t\t\t\t\t\t   hal_params->rx_buf_rbm);',
+        'dp.c host2rxdma single-pdev dp->mac_id replenish',
+    )
+    return dp_source
+
+
 def patch_ath11k_dp_rx(dp_rx_source: str) -> str:
-    """Apply fail-fast Track A AWDL 3-mode HTT RX filter and lock-safe DP RX hooks to ath11k dp_rx.c."""
-    # 1. Insert yudi_ath11k_set_awdl_rx_filter & yudi_ath11k_try_rx_desc_awdl right before ath11k_dp_rx_deliver_msdu
+    """Apply fail-fast Track A AWDL 3-mode HTT RX filter, WCN6855 MPDU processor, and STA reinject to ath11k dp_rx.c."""
     helpers = r"""
 extern struct ath11k *yudi_ath11k_primary_ar(void);
 extern const struct htt_rx_ring_tlv_filter ath11k_mac_mon_status_filter_default;
@@ -559,17 +603,66 @@ extern int yudi_awdl_is_active(void);
 extern int yudi_awdl_dp_rx_dot11_hook(const u8 *dot11, size_t len, s8 rssi, u32 freq_mhz, int path_tag);
 extern int yudi_awdl_dp_rx_eth_hook(const u8 *eth, size_t len, s8 rssi, u32 freq_mhz, int path_tag);
 extern void yudi_awdl_mon_status_hook(u8 rssi_comb, u32 num_mpdu_fcs_ok);
+extern int yudi_awdl_reinject_allowed(void);
+extern int yudi_awdl_sta_reinject_seen(u16 peer_id, u8 tid, u16 seq, u64 now_ns);
+extern void yudi_awdl_note_sta_reinject(void);
+
+static int ath11k_dp_rx_process_msdu(struct ath11k *ar, struct sk_buff *msdu,
+				     struct sk_buff_head *msdu_list,
+				     struct ieee80211_rx_status *rx_status);
+static void ath11k_dp_rx_deliver_msdu(struct ath11k *ar, struct napi_struct *napi,
+				      struct sk_buff *msdu,
+				      struct ieee80211_rx_status *status);
+static int ath11k_dp_rx_link_desc_return(struct ath11k_base *ab, u32 *link_desc,
+					 enum hal_wbm_rel_bm_act action);
+static void ath11k_hal_rx_msdu_list_get(struct ath11k *ar, void *msdu_link_desc,
+					struct hal_rx_msdu_list *msdu_list, u16 *num_msdus);
+
+#define YUDI_AWDL_MSDU_BUFFERS 8
+#define YUDI_AWDL_MOST_BYTES 4096
+#define YUDI_AWDL_DEFAULT_RSSI (-55)
+
+enum yudi_awdl_verdict {
+	YUDI_AWDL_TAKEN,
+	YUDI_AWDL_OTHER,
+	YUDI_AWDL_BROKEN,
+};
 
 /* 3-mode HTT RXDMA filter on rx_mac_buf_ring[0..1] + rx_mon_status_refill_ring[0..1].
- * NEVER sets ATH11K_FLAG_MONITOR_STARTED, NEVER creates WMI_VDEV_TYPE_MONITOR,
- * NEVER starts ab->mon_reap_timer, and MUST be called outside srng->lock / data_lock. */
+ * Matches WCN6855 dp_rxdma_ring_sel_cfg_li baseline on mode 0, never sets
+ * ATH11K_FLAG_MONITOR_STARTED, never creates WMI_VDEV_TYPE_MONITOR, and never
+ * starts ab->mon_reap_timer. MUST be called outside srng->lock / data_lock. */
 int yudi_ath11k_set_awdl_rx_filter(int mode, int rxcfg)
 {
+	static bool yudi_rxf_changed;
 	struct ath11k *ar = yudi_ath11k_primary_ar();
 	struct ath11k_base *ab;
 	struct ath11k_pdev_dp *dp;
-	struct htt_rx_ring_tlv_filter rx_filter = {};
-	struct htt_rx_ring_tlv_filter mon_filter = {};
+	const u32 action =
+		HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
+		HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
+		HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
+		HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
+		HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
+		HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK;
+	const u32 awdl_data =
+		HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+		HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+		HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
+		HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
+	struct htt_rx_ring_tlv_filter buffers = {
+		.rx_filter = HTT_RX_FILTER_TLV_FLAGS_MPDU_START |
+			     HTT_RX_FILTER_TLV_FLAGS_MSDU_START |
+			     HTT_RX_FILTER_TLV_FLAGS_RX_PACKET |
+			     HTT_RX_FILTER_TLV_FLAGS_MSDU_END |
+			     HTT_RX_FILTER_TLV_FLAGS_MPDU_END |
+			     HTT_RX_FILTER_TLV_FLAGS_PACKET_HEADER |
+			     HTT_RX_FILTER_TLV_FLAGS_ATTENTION,
+		.pkt_filter_flags2 = HTT_RX_FP_CTRL_PKT_FILTER_TLV_FLAGS2_BAR,
+		.pkt_filter_flags3 = HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+				     HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST,
+	};
+	struct htt_rx_ring_tlv_filter status = ath11k_mac_mon_status_filter_default;
 	int i, ret = 0, eff_mode = mode;
 
 	if (!ar || !ar->ab)
@@ -579,149 +672,354 @@ int yudi_ath11k_set_awdl_rx_filter(int mode, int rxcfg)
 
 	if (eff_mode > 0 && (rxcfg & 1))
 		eff_mode = 2;
-
-	/* Preserve full FP (Filter-Pass) mgmt/ctrl/data baseline in ALL modes (0/1/2)
-	 * so en0 STA RX is never black-holed on mode=0 or home-channel mode=1! */
-	rx_filter.rx_filter = HTT_RX_MON_FILTER_TLV_FLAGS_MON_BUF_RING;
-	rx_filter.pkt_filter_flags0 = HTT_RX_FP_MGMT_FILTER_FLAGS0;
-	rx_filter.pkt_filter_flags1 = HTT_RX_FP_MGMT_FILTER_FLAGS1;
-	rx_filter.pkt_filter_flags2 = HTT_RX_FP_CTRL_FILTER_FLASG2;
-	rx_filter.pkt_filter_flags3 = HTT_RX_FP_CTRL_FILTER_FLASG3 |
-				      HTT_RX_FP_DATA_FILTER_FLASG3;
-	mon_filter = ath11k_mac_mon_status_filter_default;
+	if (eff_mode <= 0 && !yudi_rxf_changed)
+		return 0;
 
 	if (eff_mode >= 1) {
-		u32 awdl_mgmt_flags1 =
-			HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
-			HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
-			HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
-			HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK;
-		u32 awdl_data_flags3 = 0;
-
+		buffers.pkt_filter_flags1 = action;
+		status.rx_filter = HTT_RX_MON_FILTER_TLV_FLAGS_MON_STATUS_RING;
+		status.pkt_filter_flags1 = action;
 		if (eff_mode >= 2 || (rxcfg & 2)) {
-			awdl_data_flags3 =
-				HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
-				HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
-				HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
-				HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
+			buffers.pkt_filter_flags3 |= awdl_data;
+			status.pkt_filter_flags3 = awdl_data;
 		}
-		rx_filter.pkt_filter_flags1 |= awdl_mgmt_flags1;
-		rx_filter.pkt_filter_flags3 |= awdl_data_flags3;
-		mon_filter.rx_filter |= HTT_RX_MON_FILTER_TLV_FLAGS_MON_STATUS_RING;
-		mon_filter.pkt_filter_flags1 |= awdl_mgmt_flags1;
-		mon_filter.pkt_filter_flags3 |= awdl_data_flags3;
 	}
 
+	yudi_rxf_changed = true;
 	for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++) {
 		u32 ring_id = dp->rx_mac_buf_ring[i].ring_id;
 		int r = ath11k_dp_tx_htt_rx_filter_setup(ab, ring_id,
 							 dp->mac_id + i,
 							 HAL_RXDMA_BUF,
 							 DP_RX_BUFFER_SIZE,
-							 &rx_filter);
-		if (r && !ret)
-			ret = r;
+							 &buffers);
+		if (!r) {
+			ring_id = dp->rx_mon_status_refill_ring[i].refill_buf_ring.ring_id;
+			r = ath11k_dp_tx_htt_rx_filter_setup(ab, ring_id,
+							     dp->mac_id + i,
+							     HAL_RXDMA_MONITOR_STATUS,
+							     DP_RX_BUFFER_SIZE,
+							     &status);
+		}
+		if (r)
+			return r;
 	}
-
-	for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++) {
-		u32 ring_id = dp->rx_mon_status_refill_ring[i].refill_buf_ring.ring_id;
-		int r = ath11k_dp_tx_htt_rx_filter_setup(ab, ring_id,
-							 dp->mac_id + i,
-							 HAL_RXDMA_MONITOR_STATUS,
-							 DP_RX_BUFFER_SIZE,
-							 &mon_filter);
-		if (r && !ret)
-			ret = r;
-	}
-
+	yudi_rxf_changed = (eff_mode > 0);
 	return ret;
 }
 
-static u32 yudi_ath11k_rx_desc_freq_mhz(struct ath11k_base *ab, struct hal_rx_desc *rx_desc)
+static u32 yudi_ath11k_rx_freq(struct ath11k *ar, struct hal_rx_desc *desc)
 {
-	u32 meta = ath11k_dp_rx_h_msdu_start_freq(ab, rx_desc);
-	u8 ch = (u8)(meta & 0xffu);
-	u32 cf = meta >> 16;
+	u32 meta = ath11k_dp_rx_h_msdu_start_freq(ar->ab, desc);
+	u32 freq = meta >> 16;
 
-	if (cf >= 2412u && cf <= 7115u)
-		return cf;
-	if (ch >= 1u && ch <= 13u)
-		return 2407u + (u32)ch * 5u;
-	if (ch == 14u)
-		return 2484u;
-	if (ch >= 36u && ch <= 177u)
-		return 5000u + (u32)ch * 5u;
-	return 0u;
+	if (freq < 2412u || freq > 5885u) {
+		u8 ch = (u8)(meta & 0xffu);
+		if (ch >= 1u && ch <= 13u)
+			freq = 2407u + (u32)ch * 5u;
+		else if (ch == 14u)
+			freq = 2484u;
+		else if (ch >= 36u && ch <= 177u)
+			freq = 5000u + (u32)ch * 5u;
+		else
+			freq = READ_ONCE(ar->scan.roc_freq);
+	}
+	return freq;
 }
 
-static int yudi_ath11k_try_rx_desc_awdl(struct ath11k *ar, struct sk_buff *msdu, int path_tag)
+static s8 yudi_ath11k_rx_rssi(struct ath11k_base *ab, struct hal_rx_desc *desc)
 {
-	static const u8 awdl_bssid[6] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
-	struct ath11k_base *ab;
-	struct hal_rx_desc *rx_desc;
-	struct rx_attention *attn;
-	u32 hal_sz, total_avail, freq_mhz, errmap;
-	u16 msdu_len;
-	u8 l3_pad, decap;
-	const u8 *pay;
+	s32 rssi = (s8)FIELD_GET(RX_MSDU_START_INFO3_USER_RSSI,
+				 __le32_to_cpu(desc->u.wcn6855.msdu_start.info3));
 
-	if (!ar || !ar->ab || !msdu || !msdu->data || !yudi_awdl_is_active())
-		return 0;
+	if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT, ab->wmi_ab.svc_map))
+		rssi += ATH11K_DEFAULT_NOISE_FLOOR;
+	return (rssi > ATH11K_DEFAULT_NOISE_FLOOR && rssi <= -10) ? (s8)rssi : (s8)YUDI_AWDL_DEFAULT_RSSI;
+}
 
-	ab = ar->ab;
-	hal_sz = ab->hw_params.hal_desc_sz;
-	total_avail = msdu->len + skb_tailroom(msdu);
-	if (hal_sz == 0 || hal_sz >= DP_RX_BUFFER_SIZE || hal_sz > total_avail)
-		return 0;
+/* Reconstruct 802.11 3-addr header in front of WCN6855 ETHERNET2_DIX Apple-SNAP frame.
+ * Caller MUST copy mpdu_start and extract freq/rssi BEFORE calling this because
+ * writing frame - 10 overlaps the trailing 10 bytes of hal_rx_desc when offset == desc_sz. */
+static u8 *yudi_ath11k_from_ethernet(u8 *eth, u32 len, u32 headroom,
+				     const struct rx_mpdu_start_wcn6855 *mpdu, bool first)
+{
+	static const u8 snap[] = { 0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00 };
+	static const u8 bssid[ETH_ALEN] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
+	const u32 grow = (u32)(sizeof(struct ieee80211_hdr_3addr) - ETH_HLEN);
+	struct ieee80211_hdr_3addr hdr = {};
 
-	rx_desc = (struct hal_rx_desc *)msdu->data;
-	attn = ath11k_dp_rx_get_attention(ab, rx_desc);
-	if (!attn)
-		return 0;
-	errmap = ath11k_dp_rx_h_attn_mpdu_err(attn);
-	if (errmap & (DP_RX_MPDU_ERR_FCS | DP_RX_MPDU_ERR_MSDU_LEN |
-		      DP_RX_MPDU_ERR_MPDU_LEN | DP_RX_MPDU_ERR_OVERFLOW))
-		return 0;
-	if (!ath11k_dp_rx_h_msdu_end_first_msdu(ab, rx_desc) ||
-	    !ath11k_dp_rx_h_msdu_end_last_msdu(ab, rx_desc))
-		return 0;
+	if (headroom < grow || len < ETH_HLEN + sizeof(snap) ||
+	    memcmp(eth + ETH_HLEN, snap, sizeof(snap)) != 0 ||
+	    !ether_addr_equal(mpdu->addr3, bssid))
+		return NULL;
+	hdr.frame_control = cpu_to_le16(IEEE80211_FTYPE_DATA);
+	if (first)
+		hdr.frame_control |= mpdu->frame_ctrl & cpu_to_le16(IEEE80211_FCTL_RETRY);
+	hdr.duration_id = mpdu->duration;
+	hdr.seq_ctrl = mpdu->seq_ctrl;
+	ether_addr_copy(hdr.addr1, eth);
+	ether_addr_copy(hdr.addr2, eth + ETH_ALEN);
+	ether_addr_copy(hdr.addr3, bssid);
+	eth -= grow;
+	memcpy(eth, &hdr, sizeof(hdr));
+	return eth;
+}
 
-	msdu_len = ath11k_dp_rx_h_msdu_start_msdu_len(ab, rx_desc);
-	l3_pad = ath11k_dp_rx_h_msdu_end_l3pad(ab, rx_desc);
-	decap = ath11k_dp_rx_h_msdu_start_decap_type(ab, rx_desc);
+static enum yudi_awdl_verdict yudi_ath11k_rx_msdu(struct ath11k *ar, struct sk_buff *const *bufs,
+						  unsigned int count, struct hal_rx_desc *mpdu,
+						  bool in_front, int path_tag)
+{
+	struct ath11k_base *ab = ar->ab;
+	const u32 desc_sz = ab->hw_params.hal_desc_sz;
+	const u32 grow = (u32)(sizeof(struct ieee80211_hdr_3addr) - ETH_HLEN);
+	struct hal_rx_desc *first = (struct hal_rx_desc *)bufs[0]->data;
+	struct hal_rx_desc *last = (struct hal_rx_desc *)bufs[count - 1]->data;
+	struct rx_attention *attn = ath11k_dp_rx_get_attention(ab, last);
+	const u32 err = attn ? ath11k_dp_rx_h_attn_mpdu_err(attn) : DP_RX_MPDU_ERR_FCS;
+	const u8 decap = ath11k_dp_rx_h_msdu_start_decap_type(ab, first);
+	u32 len = ath11k_dp_rx_h_msdu_start_msdu_len(ab, first);
+	u32 offset = desc_sz + ath11k_dp_rx_h_msdu_end_l3pad(ab, last);
+	u32 freq = yudi_ath11k_rx_freq(ar, first);
+	s8 rssi = yudi_ath11k_rx_rssi(ab, first);
+	struct rx_mpdu_start_wcn6855 mpdu_copy = mpdu->u.wcn6855.mpdu_start;
+	u8 *joined = NULL, *frame = bufs[0]->data + offset;
+	u32 headroom = offset;
+	bool taken = false;
 
-	if (msdu_len == 0 || l3_pad > 64u ||
-	    (u32)hal_sz + (u32)l3_pad + (u32)msdu_len > DP_RX_BUFFER_SIZE ||
-	    (u32)hal_sz + (u32)l3_pad + (u32)msdu_len > total_avail)
-		return 0;
+	if (err & (DP_RX_MPDU_ERR_FCS | DP_RX_MPDU_ERR_MSDU_LEN |
+		   DP_RX_MPDU_ERR_MPDU_LEN | DP_RX_MPDU_ERR_OVERFLOW))
+		return YUDI_AWDL_BROKEN;
+	if (count > 1) {
+		u32 done = 0;
+		unsigned int i;
 
-	pay = (const u8 *)msdu->data + hal_sz + l3_pad;
-	freq_mhz = yudi_ath11k_rx_desc_freq_mhz(ab, rx_desc);
-	if (!freq_mhz)
-		freq_mhz = ar->scan.roc_freq;
+		if (len > YUDI_AWDL_MOST_BYTES - grow)
+			return YUDI_AWDL_OTHER;
+		joined = kmalloc(YUDI_AWDL_MOST_BYTES, GFP_ATOMIC);
+		if (!joined)
+			return YUDI_AWDL_OTHER;
+		frame = joined + grow;
+		headroom = grow;
+		for (i = 0; i < count && done < len; i++, offset = desc_sz) {
+			u32 avail = DP_RX_BUFFER_SIZE > offset ? DP_RX_BUFFER_SIZE - offset : 0u;
+			u32 part = min_t(u32, len - done, avail);
 
-	if (decap == DP_RX_DECAP_TYPE_RAW) {
-		if (msdu_len <= 24u + FCS_LEN)
-			return 0;
-		msdu_len -= FCS_LEN;
-		return yudi_awdl_dp_rx_dot11_hook(pay, msdu_len, 0, freq_mhz, path_tag);
-	}
-
-	if (decap == DP_RX_DECAP_TYPE_NATIVE_WIFI) {
-		if (msdu_len < 24u)
-			return 0;
-		return yudi_awdl_dp_rx_dot11_hook(pay, msdu_len, 0, freq_mhz, path_tag);
-	}
-
-	if (decap == DP_RX_DECAP_TYPE_ETHERNET2_DIX) {
-		const u8 *first_hdr = ath11k_dp_rx_h_80211_hdr(ab, rx_desc);
-		if (first_hdr && msdu_len >= 14u && msdu_len <= 1514u &&
-		    memcmp(first_hdr + 16, awdl_bssid, 6) == 0) {
-			return yudi_awdl_dp_rx_eth_hook(pay, msdu_len, 0, freq_mhz, path_tag);
+			memcpy(frame + done, bufs[i]->data + offset, part);
+			done += part;
 		}
+		if (done < len)
+			goto broken;
+	} else if (offset + len > DP_RX_BUFFER_SIZE || offset + len > bufs[0]->len + skb_tailroom(bufs[0])) {
+		goto broken;
 	}
 
-	return 0;
+	switch (decap) {
+	case DP_RX_DECAP_TYPE_RAW:
+		if (len <= 24u + FCS_LEN)
+			goto broken;
+		len -= FCS_LEN;
+		break;
+	case DP_RX_DECAP_TYPE_NATIVE_WIFI:
+		if (len < 24u)
+			goto broken;
+		break;
+	default:
+		if (len >= 28u && yudi_awdl_dp_rx_dot11_hook(frame, len, rssi, freq, path_tag)) {
+			taken = true;
+			frame = NULL;
+			break;
+		}
+		frame = yudi_ath11k_from_ethernet(frame, len, headroom, &mpdu_copy, in_front);
+		if (frame)
+			len += grow;
+		break;
+	}
+	if (frame)
+		taken = !!yudi_awdl_dp_rx_dot11_hook(frame, len, rssi, freq, path_tag);
+	kfree(joined);
+	if (taken)
+		return YUDI_AWDL_TAKEN;
+	return (frame && decap != DP_RX_DECAP_TYPE_RAW && decap != DP_RX_DECAP_TYPE_NATIVE_WIFI)
+		? YUDI_AWDL_BROKEN : YUDI_AWDL_OTHER;
+
+broken:
+	kfree(joined);
+	return YUDI_AWDL_BROKEN;
+}
+
+static void yudi_ath11k_reinject_sta(struct ath11k *ar, struct napi_struct *napi,
+				     struct sk_buff_head *mpdu)
+{
+	struct ath11k_base *ab = ar->ab;
+	struct hal_rx_desc *desc = (struct hal_rx_desc *)skb_peek(mpdu)->data;
+	const u16 peer_id = ath11k_dp_rx_h_mpdu_start_peer_id(ab, desc);
+	const u16 seq = ath11k_dp_rx_h_mpdu_start_seq_no(ab, desc);
+	const u8 tid = ath11k_dp_rx_h_mpdu_start_tid(ab, desc);
+	const u8 decap = ath11k_dp_rx_h_msdu_start_decap_type(ab, desc);
+	const struct rx_mpdu_start_wcn6855 *mpdu_start = &desc->u.wcn6855.mpdu_start;
+	const u8 *to = is_multicast_ether_addr(mpdu_start->addr1) ? NULL : mpdu_start->addr1;
+	struct sk_buff *msdu = skb_peek_tail(mpdu);
+	struct rx_attention *tail_attn = msdu ? ath11k_dp_rx_get_attention(ab, (struct hal_rx_desc *)msdu->data) : NULL;
+
+	if (!ieee80211_is_data(mpdu_start->frame_ctrl) ||
+	    !ieee80211_find_sta_by_ifaddr(ar->hw, mpdu_start->addr2, to) ||
+	    !tail_attn || ath11k_dp_rx_h_attn_mpdu_err(tail_attn))
+		return;
+	if (decap == DP_RX_DECAP_TYPE_RAW || !yudi_awdl_reinject_allowed())
+		return;
+	if (!ath11k_dp_rx_h_attn_is_mcbc(ab, desc) &&
+	    yudi_awdl_sta_reinject_seen(peer_id, tid, seq, ktime_get_ns()))
+		return;
+	while ((msdu = __skb_dequeue(mpdu))) {
+		struct ath11k_skb_rxcb *rxcb = ATH11K_SKB_RXCB(msdu);
+		struct ieee80211_rx_status status = {};
+
+		desc = (struct hal_rx_desc *)msdu->data;
+		rxcb->is_first_msdu = ath11k_dp_rx_h_msdu_end_first_msdu(ab, desc);
+		rxcb->is_last_msdu = ath11k_dp_rx_h_msdu_end_last_msdu(ab, desc);
+		rxcb->is_frag = 0;
+		rxcb->peer_id = peer_id;
+		rxcb->seq_no = seq;
+		rxcb->tid = tid;
+		if (ath11k_dp_rx_process_msdu(ar, msdu, mpdu, &status)) {
+			dev_kfree_skb_any(msdu);
+			return;
+		}
+		yudi_awdl_note_sta_reinject();
+		ath11k_dp_rx_deliver_msdu(ar, napi, msdu, &status);
+	}
+}
+
+static void yudi_ath11k_rx_mpdu(struct ath11k *ar, struct napi_struct *napi,
+				struct sk_buff_head *mpdu, bool sound)
+{
+	struct hal_rx_desc *desc = (struct hal_rx_desc *)skb_peek(mpdu)->data;
+	struct sk_buff *bufs[YUDI_AWDL_MSDU_BUFFERS], *skb;
+	enum yudi_awdl_verdict verdict = YUDI_AWDL_BROKEN;
+	unsigned int count = 0;
+	bool first = true;
+
+	skb_queue_walk(mpdu, skb) {
+		enum yudi_awdl_verdict found;
+
+		if (count == ARRAY_SIZE(bufs))
+			break;
+		bufs[count++] = skb;
+		if (ATH11K_SKB_RXCB(skb)->is_continuation)
+			continue;
+		found = yudi_ath11k_rx_msdu(ar, bufs, count, desc, first, 1);
+		if (first)
+			verdict = found;
+		if (verdict != YUDI_AWDL_TAKEN)
+			break;
+		first = false;
+		count = 0;
+	}
+	if (verdict == YUDI_AWDL_OTHER && sound)
+		yudi_ath11k_reinject_sta(ar, napi, mpdu);
+	__skb_queue_purge(mpdu);
+}
+
+static int yudi_ath11k_pop_mpdu(struct ath11k *ar, struct dp_rxdma_ring *rx_ring,
+				void *entry, struct sk_buff_head *mpdu)
+{
+	struct ath11k_base *ab = ar->ab;
+	struct dp_link_desc_bank *banks = ab->dp.link_desc_banks;
+	struct ath11k_buffer_addr link = ((struct hal_reo_entrance_ring *)entry)->buf_addr_info;
+	int msdus = FIELD_GET(RX_MPDU_DESC_INFO0_MSDU_COUNT,
+			      ((struct hal_reo_entrance_ring *)entry)->rx_mpdu_info.info0);
+	int taken = 0, links = 0;
+
+	do {
+		struct hal_rx_msdu_list list = {};
+		struct ath11k_buffer_addr next;
+		struct hal_rx_msdu_link *desc;
+		dma_addr_t paddr;
+		u32 bank;
+		u16 num, i;
+
+		ath11k_hal_rx_reo_ent_paddr_get(ab, &link, &paddr, &bank);
+		if (!paddr || bank >= DP_LINK_DESC_BANKS_MAX || !banks[bank].vaddr)
+			break;
+		desc = banks[bank].vaddr + (paddr - banks[bank].paddr);
+		next = desc->buf_addr_info;
+		if (FIELD_GET(BUFFER_ADDR_INFO0_ADDR, desc->msdu_link[0].buf_addr_info.info0))
+			ath11k_hal_rx_msdu_list_get(ar, desc, &list, &num);
+		else
+			num = 0;
+		for (i = 0; i < num; i++) {
+			const int buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, list.sw_cookie[i]);
+			struct ath11k_skb_rxcb *rxcb;
+			struct sk_buff *skb;
+
+			spin_lock_bh(&rx_ring->idr_lock);
+			skb = idr_find(&rx_ring->bufs_idr, buf_id);
+			if (skb)
+				idr_remove(&rx_ring->bufs_idr, buf_id);
+			spin_unlock_bh(&rx_ring->idr_lock);
+			if (!skb)
+				continue;
+			rxcb = ATH11K_SKB_RXCB(skb);
+			dma_unmap_single(ab->dev, rxcb->paddr, skb->len + skb_tailroom(skb), DMA_FROM_DEVICE);
+			memset(rxcb, 0, sizeof(*rxcb));
+			rxcb->is_continuation = !!(list.msdu_info[i].msdu_flags & RX_MSDU_DESC_INFO0_MSDU_CONTINUATION);
+			msdus -= !rxcb->is_continuation;
+			__skb_queue_tail(mpdu, skb);
+			taken++;
+		}
+		ath11k_dp_rx_link_desc_return(ab, (u32 *)&link, HAL_WBM_REL_BM_ACT_PUT_IN_IDLE);
+		link = next;
+	} while (msdus > 0 && ++links < 16);
+	return taken;
+}
+
+int yudi_ath11k_process_rxdma(struct ath11k_base *ab, int mac_id, struct napi_struct *napi, int budget)
+{
+	struct ath11k *ar = ab->pdevs[ath11k_hw_mac_id_to_pdev_id(&ab->hw_params, mac_id)].ar;
+	struct dp_srng *ring = &ar->dp.rxdma_err_dst_ring[ath11k_hw_mac_id_to_srng_id(&ab->hw_params, mac_id)];
+	struct hal_srng *srng = &ab->hal.srng_list[ring->ring_id];
+	struct dp_rxdma_ring *rx_ring = &ar->dp.rx_refill_buf_ring;
+	int done, taken = 0;
+
+	for (done = 0; done < budget; done++) {
+		struct hal_reo_entrance_ring *entry;
+		struct sk_buff_head mpdu;
+		bool sound = false, whole = true;
+
+		__skb_queue_head_init(&mpdu);
+		spin_lock_bh(&srng->lock);
+		ath11k_hal_srng_access_begin(ab, srng);
+		entry = (struct hal_reo_entrance_ring *)ath11k_hal_srng_dst_get_next_entry(ab, srng);
+		if (entry) {
+			const u32 reason = FIELD_GET(HAL_REO_ENTR_RING_INFO1_RXDMA_PUSH_REASON, entry->info1);
+			const u32 code = FIELD_GET(HAL_REO_ENTR_RING_INFO1_RXDMA_ERROR_CODE, entry->info1);
+
+			sound = (reason == HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION);
+			if (!sound) {
+				ab->soc_stats.rxdma_error[min_t(u32, code, HAL_REO_ENTR_RING_RXDMA_ECODE_MAX - 1)]++;
+				whole = code != HAL_REO_ENTR_RING_RXDMA_ECODE_FLUSH_REQUEST_ERR &&
+					code != HAL_REO_ENTR_RING_RXDMA_ECODE_MPDU_LEN_ERR &&
+					code != HAL_REO_ENTR_RING_RXDMA_ECODE_OVERFLOW_ERR &&
+					code != HAL_REO_ENTR_RING_RXDMA_ECODE_FCS_ERR;
+			}
+			taken += yudi_ath11k_pop_mpdu(ar, rx_ring, entry, &mpdu);
+		}
+		ath11k_hal_srng_access_end(ab, srng);
+		spin_unlock_bh(&srng->lock);
+		if (!entry)
+			break;
+		if (!whole || skb_queue_empty(&mpdu)) {
+			__skb_queue_purge(&mpdu);
+			continue;
+		}
+		rcu_read_lock();
+		yudi_ath11k_rx_mpdu(ar, napi, &mpdu, sound);
+		rcu_read_unlock();
+	}
+	if (taken)
+		ath11k_dp_rxbufs_replenish(ab, ar->dp.mac_id, rx_ring, taken,
+					   ab->hw_params.hal_params->rx_buf_rbm);
+	return done;
 }
 """
     dp_rx_source = _replace_once(
@@ -732,7 +1030,7 @@ static int yudi_ath11k_try_rx_desc_awdl(struct ath11k *ar, struct sk_buff *msdu,
     )
 
     # 2. ath11k_dp_rx_deliver_msdu: save rxcb->rx_desc BEFORE *rx_status = *status overwrites msdu->cb,
-    #    then intercept AWDL frames before mac80211
+    #    then intercept AWDL frames (including ETHERNET2_DIX Apple-SNAP using a safe stack buffer)
     dp_rx_source = _replace_once(
         dp_rx_source,
         '\trx_status = IEEE80211_SKB_RXCB(msdu);\n'
@@ -751,6 +1049,7 @@ static int yudi_ath11k_try_rx_desc_awdl(struct ath11k *ar, struct sk_buff *msdu,
         '\n'
         '\tieee80211_rx_napi(ar->hw, pubsta, msdu, napi);',
         '\tstruct hal_rx_desc *y_rx_desc = (!(status->flag & RX_FLAG_ONLY_MONITOR)) ? rxcb->rx_desc : NULL;\n'
+        '\ts8 y_rssi = y_rx_desc ? yudi_ath11k_rx_rssi(ar->ab, y_rx_desc) : (s8)YUDI_AWDL_DEFAULT_RSSI;\n'
         '\trx_status = IEEE80211_SKB_RXCB(msdu);\n'
         '\t*rx_status = *status;\n'
         '\n'
@@ -767,16 +1066,27 @@ static int yudi_ath11k_try_rx_desc_awdl(struct ath11k *ar, struct sk_buff *msdu,
         '\n'
         '\tif (yudi_awdl_is_active() && !(rx_status->flag & RX_FLAG_FAILED_FCS_CRC)) {\n'
         '\t\tstatic const u8 y_awdl_bssid[6] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };\n'
+        '\t\tu32 y_freq = rx_status->freq ? (u32)rx_status->freq : READ_ONCE(ar->scan.roc_freq);\n'
         '\t\tif ((rx_status->flag & RX_FLAG_8023) && y_rx_desc) {\n'
-        '\t\t\tconst u8 *fh = ath11k_dp_rx_h_80211_hdr(ar->ab, y_rx_desc);\n'
-        '\t\t\tif (fh && msdu->len >= 14u && msdu->len <= 1514u &&\n'
-        '\t\t\t    memcmp(fh + 16, y_awdl_bssid, 6) == 0 &&\n'
-        '\t\t\t    yudi_awdl_dp_rx_eth_hook(msdu->data, msdu->len, (s8)rx_status->signal, rx_status->freq, 3)) {\n'
-        '\t\t\t\tdev_kfree_skb_any(msdu);\n'
-        '\t\t\t\treturn;\n'
+        '\t\t\tif (msdu->len >= ETH_HLEN + 8u && msdu->len <= 1536u &&\n'
+        '\t\t\t    ether_addr_equal(y_rx_desc->u.wcn6855.mpdu_start.addr3, y_awdl_bssid)) {\n'
+        '\t\t\t\tu8 awdl_buf[1552];\n'
+        '\t\t\t\tconst u32 grow = (u32)(sizeof(struct ieee80211_hdr_3addr) - ETH_HLEN);\n'
+        '\t\t\t\tu8 *dot11;\n'
+        '\t\t\t\tmemcpy(awdl_buf + grow, msdu->data, msdu->len);\n'
+        '\t\t\t\tdot11 = yudi_ath11k_from_ethernet(awdl_buf + grow, msdu->len, grow,\n'
+        '\t\t\t\t\t\t\t\t  &y_rx_desc->u.wcn6855.mpdu_start, true);\n'
+        '\t\t\t\tif (dot11 && yudi_awdl_dp_rx_dot11_hook(dot11, msdu->len + grow, y_rssi, y_freq, 3)) {\n'
+        '\t\t\t\t\tdev_kfree_skb_any(msdu);\n'
+        '\t\t\t\t\treturn;\n'
+        '\t\t\t\t}\n'
+        '\t\t\t\tif (yudi_awdl_dp_rx_eth_hook(msdu->data, msdu->len, y_rssi, y_freq, 3)) {\n'
+        '\t\t\t\t\tdev_kfree_skb_any(msdu);\n'
+        '\t\t\t\t\treturn;\n'
+        '\t\t\t\t}\n'
         '\t\t\t}\n'
         '\t\t} else if (!(rx_status->flag & RX_FLAG_8023) && msdu->len >= 24u &&\n'
-        '\t\t\t   yudi_awdl_dp_rx_dot11_hook(msdu->data, msdu->len, (s8)rx_status->signal, rx_status->freq, 3)) {\n'
+        '\t\t\t   yudi_awdl_dp_rx_dot11_hook(msdu->data, msdu->len, y_rssi, y_freq, 3)) {\n'
         '\t\t\tdev_kfree_skb_any(msdu);\n'
         '\t\t\treturn;\n'
         '\t\t}\n'
@@ -796,7 +1106,8 @@ static int yudi_ath11k_try_rx_desc_awdl(struct ath11k *ar, struct sk_buff *msdu,
         '\n'
         '\tath11k_dp_rx_deliver_msdu(ar, napi, msdu, &rxs);',
         '\tif (drop) {\n'
-        '\t\t(void)yudi_ath11k_try_rx_desc_awdl(ar, msdu, 2);\n'
+        '\t\tif (yudi_awdl_is_active())\n'
+        '\t\t\t(void)yudi_ath11k_rx_msdu(ar, &msdu, 1, (struct hal_rx_desc *)msdu->data, true, 2);\n'
         '\t\tdev_kfree_skb_any(msdu);\n'
         '\t\treturn;\n'
         '\t}\n'
@@ -805,48 +1116,7 @@ static int yudi_ath11k_try_rx_desc_awdl(struct ath11k *ar, struct sk_buff *msdu,
         'dp_rx.c ath11k_dp_rx_wbm_err AWDL hook',
     )
 
-    # 4. ath11k_dp_process_rxdma_err: collect skbs under srng->lock, inspect+free strictly OUTSIDE srng->lock!
-    dp_rx_source = _replace_once(
-        dp_rx_source,
-        '\tstruct ath11k_skb_rxcb *rxcb;\n'
-        '\tstruct sk_buff *skb;\n'
-        '\tstruct hal_reo_entrance_ring *entr_ring;',
-        '\tstruct ath11k_skb_rxcb *rxcb;\n'
-        '\tstruct sk_buff *skb;\n'
-        '\tstruct sk_buff_head awdl_skbs;\n'
-        '\tstruct hal_reo_entrance_ring *entr_ring;',
-        'dp_rx.c ath11k_dp_process_rxdma_err awdl_skbs decl',
-    )
-    dp_rx_source = _replace_once(
-        dp_rx_source,
-        '\tsrng = &ab->hal.srng_list[err_ring->ring_id];\n'
-        '\n'
-        '\tspin_lock_bh(&srng->lock);',
-        '\t__skb_queue_head_init(&awdl_skbs);\n'
-        '\tsrng = &ab->hal.srng_list[err_ring->ring_id];\n'
-        '\n'
-        '\tspin_lock_bh(&srng->lock);',
-        'dp_rx.c ath11k_dp_process_rxdma_err awdl_skbs init',
-    )
-    dp_rx_source = _replace_once(
-        dp_rx_source,
-        '\t\t\tdma_unmap_single(ab->dev, rxcb->paddr,\n'
-        '\t\t\t\t\t skb->len + skb_tailroom(skb),\n'
-        '\t\t\t\t\t DMA_FROM_DEVICE);\n'
-        '\t\t\tdev_kfree_skb_any(skb);\n'
-        '\n'
-        '\t\t\tnum_buf_freed++;',
-        '\t\t\tdma_unmap_single(ab->dev, rxcb->paddr,\n'
-        '\t\t\t\t\t skb->len + skb_tailroom(skb),\n'
-        '\t\t\t\t\t DMA_FROM_DEVICE);\n'
-        '\t\t\tif (yudi_awdl_is_active())\n'
-        '\t\t\t\t__skb_queue_tail(&awdl_skbs, skb);\n'
-        '\t\t\telse\n'
-        '\t\t\t\tdev_kfree_skb_any(skb);\n'
-        '\n'
-        '\t\t\tnum_buf_freed++;',
-        'dp_rx.c ath11k_dp_process_rxdma_err collect under lock',
-    )
+    # 4. ath11k_dp_process_rxdma_err: fix single-pdev replenish mac_id -> ar->dp.mac_id (Bug 1!)
     dp_rx_source = _replace_once(
         dp_rx_source,
         '\tif (num_buf_freed)\n'
@@ -855,16 +1125,11 @@ static int yudi_ath11k_try_rx_desc_awdl(struct ath11k *ar, struct sk_buff *msdu,
         '\n'
         '\treturn budget - quota;',
         '\tif (num_buf_freed)\n'
-        '\t\tath11k_dp_rxbufs_replenish(ab, mac_id, rx_ring, num_buf_freed,\n'
+        '\t\tath11k_dp_rxbufs_replenish(ab, ar->dp.mac_id, rx_ring, num_buf_freed,\n'
         '\t\t\t\t\t   ab->hw_params.hal_params->rx_buf_rbm);\n'
         '\n'
-        '\twhile ((skb = __skb_dequeue(&awdl_skbs)) != NULL) {\n'
-        '\t\t(void)yudi_ath11k_try_rx_desc_awdl(ar, skb, 1);\n'
-        '\t\tdev_kfree_skb_any(skb);\n'
-        '\t}\n'
-        '\n'
         '\treturn budget - quota;',
-        'dp_rx.c ath11k_dp_process_rxdma_err drain outside lock',
+        'dp_rx.c ath11k_dp_process_rxdma_err single-pdev ar->dp.mac_id replenish',
     )
 
     # 5. ath11k_dp_rx_process_mon_status: record PPDU telemetry when AWDL active
@@ -934,6 +1199,10 @@ def main() -> None:
             content = patch_ath11k_dp_rx(content)
         (gen / name).unlink()
         (gen / name).write_text(content)
+
+    dp_ath = patch_ath11k_dp((source / 'dp.c').read_text())
+    (gen / 'dp.c').unlink()
+    (gen / 'dp.c').write_text(dp_ath)
 
     mac_ath = patch_ath11k_mac((source / 'mac.c').read_text())
     (gen / 'mac.c').unlink()

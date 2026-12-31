@@ -1198,8 +1198,8 @@ void wifiWorker(void *arg, wait_result_t) {
                     }
                     IOLog("[YUDI-WIFI] en0 mac %02x:%02x:%02x:%02x:%02x:%02x\n",
                           st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5]);
-                    sheng_wifi_net_start(st.mac);
                     if (sheng_wifi_awdl_start) sheng_wifi_awdl_start(st.mac);
+                    sheng_wifi_net_start(st.mac);
                     native_yudi_wifi_stats[7] = 1;
                     native_yudi_wifi_stats[0] = 70;
                     nw_wifi_scan(nullptr, 0);
