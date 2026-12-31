@@ -3285,18 +3285,23 @@ int main(void) {
         perf_cmd = eth_cpp.split("SInt32 performCommand(IONetworkController *controller, unsigned long cmd, void *arg0, void *arg1) override {")[1].split("IOReturn newUserClient(")[0]
         self.assertIn("if (isAwdl && cmd == SHENG_SIOCSIFFLAGS)", perf_cmd)
         sioc_flags = perf_cmd.split("if (isAwdl && cmd == SHENG_SIOCSIFFLAGS)")[1].split("if (isAwdl && cmd == SHENG_SIOCSIFLLADDR)")[0]
+        self.assertIn("if (rc == 0 && arg1 != nullptr)", sioc_flags)
         self.assertLess(sioc_flags.index("IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);"),
                         sioc_flags.index("sheng_ethernet_awdl_sync_ll6(1);"))
         self.assertIn("if (isAwdl && cmd == SHENG_SIOCSIFLLADDR)", perf_cmd)
         self.assertIn("if (saLen != 6u || !isValidUnicastMac(mac)) return EINVAL;", perf_cmd)
         self.assertIn("sheng_ethernet_awdl_sync_ll6(0);", perf_cmd)
 
-        sync_ll6 = eth_cpp.split('extern "C" void sheng_ethernet_awdl_sync_ll6(int ensure_if_up)\n{')[1].split('extern "C" void sheng_ethernet_awdl_post_event')[0]
+        sync_ll6 = eth_cpp.split("static void runAwdlSyncLl6Once(ShengEthernet *controller, bool ensureIfUp)\n{")[1].split('extern "C" void sheng_ethernet_awdl_post_event')[0]
         self.assertIn("b[1] == 0x80u", sync_ll6)
         self.assertIn("ifnet_get_address_list_family(ifp, &addrs, AF_INET6)", sync_ll6)
         self.assertIn("in6_purgeaddr(addrs[i]);", sync_ll6)
         self.assertIn("ifnet_free_address_list(addrs);", sync_ll6)
+        self.assertIn("gAwdlLl6EverAttached", sync_ll6)
+        self.assertIn("gAwdlLl6SyncState", sync_ll6)
         self.assertIn("in6_ifattach_aliasreq(ifp, nullptr, nullptr);", sync_ll6)
+        self.assertNotIn("IOLock", sync_ll6)
+        self.assertNotIn("if (want == cur) return;", sync_ll6)
 
         # 2. WifiAwdl.cpp source contracts: handler registered, sync_ll6 NEVER called inside onAwdlMacChanged
         #    or sheng_wifi_awdl_radio_power (IOCommandGate re-entrancy guard!), and strictly AFTER unlock on wake/panel/sync
@@ -3319,6 +3324,415 @@ int main(void) {
             self.assertEqual(len(abi["slots"]), 400)
             self.assertEqual(len(abi["interface_slots"]), 346)
             self.assertEqual(abi["slots"][363][1], "0xa34d")
+
+    def test_t_c7c_ll6_reentrancy_boot_plumb_and_coalescing_safety(self) -> None:
+        eth_cpp = (ROOT / "package/ShengEthernet.cpp").read_text(encoding="utf-8")
+        sync_impl = (
+            "static void runAwdlSyncLl6Once(ShengEthernet *controller, bool ensureIfUp)\n{"
+            + eth_cpp.split("static void runAwdlSyncLl6Once(ShengEthernet *controller, bool ensureIfUp)\n{")[1]
+            .split('extern "C" void sheng_ethernet_awdl_post_event')[0]
+        )
+        harness = f"""
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <thread>
+#include <vector>
+
+using errno_t = int;
+
+struct MockIfaddr {{
+    uint8_t addr6[16];
+    std::atomic<bool> alive{{true}};
+}};
+struct MockIfnet {{
+    std::mutex mu;
+    uint16_t flags = IFF_UP;
+    uint8_t lladdr[6] = {{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}};
+    std::vector<MockIfaddr *> addrs;
+}};
+using ifnet_t = MockIfnet *;
+using ifaddr_t = MockIfaddr *;
+
+struct ShengEthernet {{
+    ifnet_t ifp = nullptr;
+    volatile uint64_t macPacked = 0;
+    ifnet_t bsdIfnet() {{ return ifp; }}
+    void copyAddress(uint8_t out[6]) {{
+        const uint64_t v = __atomic_load_n(&macPacked, __ATOMIC_ACQUIRE);
+        for (int i = 0; i < 6; ++i) out[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xffu);
+    }}
+    void setMac(const uint8_t m[6]) {{
+        uint64_t v = 0;
+        for (int i = 0; i < 6; ++i) v |= static_cast<uint64_t>(m[i]) << (i * 8);
+        __atomic_store_n(&macPacked, v, __ATOMIC_RELEASE);
+    }}
+}};
+
+static ShengEthernet *gAwdlController = nullptr;
+static volatile uint32_t gAwdlLl6SyncState = 0;
+static volatile bool gAwdlLl6EverAttached = false;
+static constexpr uint32_t kLl6SyncBusy          = 1u << 0;
+static constexpr uint32_t kLl6SyncPending       = 1u << 1;
+static constexpr uint32_t kLl6SyncPendingEnsure = 1u << 2;
+
+static bool isValidUnicastMac(const uint8_t m[6]) {{
+    if (!m) return false;
+    if ((m[0] & 0x01u) != 0u) return false;
+    return (m[0] | m[1] | m[2] | m[3] | m[4] | m[5]) != 0u;
+}}
+
+/* Non-recursive proto_family_mutex: instant abort on same-thread re-entry (models XNU dlil panic). */
+struct NonRecursiveMutex {{
+    std::mutex mu;
+    std::atomic<bool> held{{false}};
+    std::atomic<pthread_t> owner{{nullptr}};
+    void lock() {{
+        pthread_t self = pthread_self();
+        if (held.load(std::memory_order_acquire) && pthread_equal(owner.load(std::memory_order_relaxed), self)) {{
+            fprintf(stderr, "FATAL: recursive lock on non-recursive proto_family_mutex!\\n");
+            abort();
+        }}
+        mu.lock();
+        owner.store(self, std::memory_order_relaxed);
+        held.store(true, std::memory_order_release);
+    }}
+    void unlock() {{
+        held.store(false, std::memory_order_release);
+        owner.store(nullptr, std::memory_order_relaxed);
+        mu.unlock();
+    }}
+}};
+
+static NonRecursiveMutex gProtoFamilyMutex;
+static std::recursive_mutex gAbbaMutex;
+static std::atomic<bool> gUseAbbaMutex{{false}};
+static std::atomic<int> gIfattachCalls{{0}};
+static std::atomic<int> gPurgeCalls{{0}};
+static std::atomic<int> gGetAddrCalls{{0}};
+static std::atomic<bool> gInjectReentrantSyncInAttach{{false}};
+static std::atomic<bool> gInjectMidFlightRotate{{false}};
+static std::atomic<bool> gInjectStorm{{false}};
+static std::atomic<bool> gC5ArmPending{{false}};
+static std::atomic<int> gC5Signal{{0}};
+static uint8_t gRotateTargetMac[6] = {{0}};
+
+extern "C" void sheng_ethernet_awdl_sync_ll6(int ensure_if_up);
+
+static void makeLl6FromMac(const uint8_t mac[6], uint8_t out[16]) {{
+    memset(out, 0, 16);
+    out[0] = 0xfeu;
+    out[1] = 0x80u;
+    out[2] = 0x00u;
+    out[3] = 0x0eu; /* KAME embedded scope ID */
+    out[8] = static_cast<uint8_t>(mac[0] ^ 0x02u);
+    out[9] = mac[1];
+    out[10] = mac[2];
+    out[11] = 0xffu;
+    out[12] = 0xfeu;
+    out[13] = mac[3];
+    out[14] = mac[4];
+    out[15] = mac[5];
+}}
+
+static uint16_t ifnet_flags(ifnet_t ifp) {{
+    std::lock_guard<std::mutex> lk(ifp->mu);
+    return ifp->flags;
+}}
+static errno_t ifnet_lladdr_copy_bytes(ifnet_t ifp, void *lladdr, size_t len) {{
+    std::lock_guard<std::mutex> lk(ifp->mu);
+    memcpy(lladdr, ifp->lladdr, len < 6 ? len : 6);
+    return 0;
+}}
+static errno_t ifnet_set_lladdr(ifnet_t ifp, const void *lladdr, size_t len) {{
+    std::lock_guard<std::mutex> lk(ifp->mu);
+    memcpy(ifp->lladdr, lladdr, len < 6 ? len : 6);
+    return 0;
+}}
+static errno_t ifnet_get_address_list_family(ifnet_t ifp, ifaddr_t **addrs, sa_family_t family) {{
+    gGetAddrCalls.fetch_add(1, std::memory_order_relaxed);
+    if (gInjectStorm.load(std::memory_order_acquire)) {{
+        sheng_ethernet_awdl_sync_ll6(1);
+    }}
+    if (gC5ArmPending.exchange(false, std::memory_order_acq_rel)) {{
+        /* Pre-arm kLl6SyncPending while kLl6SyncBusy is active (state = 0b011) and release Thread 2 to race fetch_and. */
+        sheng_ethernet_awdl_sync_ll6(0);
+        gC5Signal.store(1, std::memory_order_release);
+    }}
+    if (family != AF_INET6) {{ *addrs = nullptr; return 0; }}
+    std::lock_guard<std::mutex> lk(ifp->mu);
+    size_t n = 0;
+    for (auto *a : ifp->addrs) if (a->alive) ++n;
+    auto *arr = static_cast<ifaddr_t *>(calloc(n + 1, sizeof(ifaddr_t)));
+    size_t idx = 0;
+    for (auto *a : ifp->addrs) if (a->alive) arr[idx++] = a;
+    *addrs = arr;
+    return 0;
+}}
+static void ifnet_free_address_list(ifaddr_t *addrs) {{ free(addrs); }}
+static errno_t ifaddr_address(ifaddr_t ifa, struct sockaddr *out, uint32_t outlen) {{
+    if (outlen < sizeof(struct sockaddr_in6)) return -1;
+    auto *s6 = reinterpret_cast<struct sockaddr_in6 *>(out);
+    memset(s6, 0, sizeof(*s6));
+    s6->sin6_family = AF_INET6;
+    memcpy(&s6->sin6_addr, ifa->addr6, 16);
+    return 0;
+}}
+static void in6_purgeaddr(ifaddr_t ifa) {{
+    gPurgeCalls.fetch_add(1, std::memory_order_relaxed);
+    ifa->alive.store(false, std::memory_order_release);
+}}
+static errno_t in6_ifattach_aliasreq(ifnet_t ifp, ifnet_t, void *) {{
+    gIfattachCalls.fetch_add(1, std::memory_order_relaxed);
+    const bool abba = gUseAbbaMutex.load(std::memory_order_acquire);
+    if (abba) gAbbaMutex.lock();
+    else gProtoFamilyMutex.lock();
+    if (gInjectReentrantSyncInAttach.exchange(false, std::memory_order_acq_rel)) {{
+        /* Models dlil_handle_proto_attach -> ifnet_ioctl(SIOCSIFFLAGS) re-entering sync_ll6 while proto_family_mutex is held! */
+        sheng_ethernet_awdl_sync_ll6(1);
+    }}
+    uint8_t ll[6];
+    {{
+        std::lock_guard<std::mutex> lk(ifp->mu);
+        memcpy(ll, ifp->lladdr, 6);
+        auto *a = new MockIfaddr{{{{0}}, true}};
+        makeLl6FromMac(ll, a->addr6);
+        ifp->addrs.push_back(a);
+    }}
+    if (gInjectMidFlightRotate.exchange(false, std::memory_order_acq_rel)) {{
+        gAwdlController->setMac(gRotateTargetMac);
+        sheng_ethernet_awdl_sync_ll6(0);
+    }}
+    if (abba) gAbbaMutex.unlock();
+    else gProtoFamilyMutex.unlock();
+    return 0;
+}}
+
+{sync_impl}
+
+static int mockPerformSiocsifflags(ifnet_t ifp, void *arg1) {{
+    const int rc = 0;
+    if (rc == 0 && arg1 != nullptr) {{
+        if (ifp && (ifnet_flags(ifp) & IFF_UP) != 0) {{
+            sheng_ethernet_awdl_sync_ll6(1);
+        }}
+    }}
+    return rc;
+}}
+
+static std::vector<std::array<uint8_t, 16>> liveLl6(MockIfnet &ifp) {{
+    std::lock_guard<std::mutex> lk(ifp.mu);
+    std::vector<std::array<uint8_t, 16>> out;
+    for (auto *a : ifp.addrs) {{
+        if (a->alive) {{
+            std::array<uint8_t, 16> v;
+            memcpy(v.data(), a->addr6, 16);
+            out.push_back(v);
+        }}
+    }}
+    return out;
+}}
+
+int main() {{
+    MockIfnet ifp;
+    ShengEthernet ctrl;
+    ctrl.ifp = &ifp;
+    gAwdlController = &ctrl;
+    const uint8_t m0[6] = {{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x00}};
+    const uint8_t m1[6] = {{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01}};
+    const uint8_t m2[6] = {{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02}};
+
+    /* Case 1 (Boot Panic Regression — Run 53008873046):
+     * everAttached == false, 0 IPv6 addrs, IFF_UP == 1 -> SIOCSIFFLAGS(&ifr), panel_power(1), SIOCSIFFLAGS(NULL)
+     * MUST perform 0 in6_ifattach_aliasreq calls and NEVER plumb PF_INET6 early. */
+    ctrl.setMac(m1);
+    ifnet_set_lladdr(&ifp, m1, 6);
+    int dummyIfr = 1;
+    assert(mockPerformSiocsifflags(&ifp, &dummyIfr) == 0);
+    sheng_ethernet_awdl_sync_ll6(1);
+    assert(mockPerformSiocsifflags(&ifp, nullptr) == 0);
+    assert(gIfattachCalls.load() == 0);
+    assert(!__atomic_load_n(&gAwdlLl6EverAttached, __ATOMIC_ACQUIRE));
+    assert(__atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE) == 0u);
+
+    /* Case 2 (Same-Thread Recursive proto_plumb -> dlil_handle_proto_attach -> sync_ll6 Re-Entrancy):
+     * Seed stale fe80::<EUI64(m0)> so sync_ll6 purges m0 and invokes in6_ifattach_aliasreq,
+     * which holds non-recursive proto_family_mutex and recursively calls sync_ll6(1) before installing m1. */
+    auto *stale = new MockIfaddr{{{{0}}, true}};
+    makeLl6FromMac(m0, stale->addr6);
+    ifp.addrs.push_back(stale);
+    gGetAddrCalls.store(0);
+    gIfattachCalls.store(0);
+    gInjectReentrantSyncInAttach.store(true);
+    sheng_ethernet_awdl_sync_ll6(1);
+    assert(gIfattachCalls.load() == 1);     /* zero recursion into in6_ifattach_aliasreq */
+    assert(gGetAddrCalls.load() == 2);      /* pass 1 attached m1; coalesced pass 2 verified m1 */
+    assert(__atomic_load_n(&gAwdlLl6EverAttached, __ATOMIC_ACQUIRE));
+    assert(__atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE) == 0u);
+    auto v2 = liveLl6(ifp);
+    assert(v2.size() == 1);
+    uint8_t expectM1[16];
+    makeLl6FromMac(m1, expectM1);
+    assert(memcmp(v2[0].data() + 8, expectM1 + 8, 8) == 0);
+
+    /* Case 3a (Post-Attach Strip Self-Heal): once everAttached == true, stripping all fe80:: and calling sync_ll6(1) restores m1. */
+    for (auto *a : ifp.addrs) a->alive = false;
+    gIfattachCalls.store(0);
+    sheng_ethernet_awdl_sync_ll6(1);
+    assert(gIfattachCalls.load() == 1);
+    auto v3a = liveLl6(ifp);
+    assert(v3a.size() == 1 && memcmp(v3a[0].data() + 8, expectM1 + 8, 8) == 0);
+
+    /* Case 3b (Mid-Flight SIOCSIFLLADDR MAC Rotation Coalescing):
+     * Start from stale m0 -> sync m1 -> mid-flight inside attach(m1), rotate MAC to m2 and call sync_ll6(0).
+     * Coalesced pass must purge m1 and finish at exact fe80::<EUI64(m2)>. */
+    for (auto *a : ifp.addrs) a->alive = false;
+    auto *stale3b = new MockIfaddr{{{{0}}, true}};
+    makeLl6FromMac(m0, stale3b->addr6);
+    ifp.addrs.push_back(stale3b);
+    ctrl.setMac(m1);
+    memcpy(gRotateTargetMac, m2, 6);
+    gInjectMidFlightRotate.store(true);
+    sheng_ethernet_awdl_sync_ll6(0);
+    assert(__atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE) == 0u);
+    auto v3b = liveLl6(ifp);
+    assert(v3b.size() == 1);
+    uint8_t expectM2[16];
+    makeLl6FromMac(m2, expectM2);
+    assert(memcmp(v3b[0].data() + 8, expectM2 + 8, 8) == 0);
+
+    /* Case 4 (2-Thread AB-BA Stress): 5,000 iterations of Thread A (sync_ll6 -> proto_family_mutex)
+     * racing Thread B (proto_family_mutex -> sync_ll6). Must complete with zero deadlocks and syncState == 0. */
+    gUseAbbaMutex.store(true, std::memory_order_release);
+    std::thread tA([&]() {{
+        for (int i = 0; i < 5000; ++i) {{
+            if ((i & 3) == 0) {{
+                std::lock_guard<std::mutex> lk(ifp.mu);
+                for (auto *a : ifp.addrs) a->alive.store(false, std::memory_order_release);
+            }}
+            sheng_ethernet_awdl_sync_ll6(1);
+        }}
+    }});
+    std::thread tB([&]() {{
+        for (int i = 0; i < 5000; ++i) {{
+            gAbbaMutex.lock();
+            sheng_ethernet_awdl_sync_ll6(1);
+            gAbbaMutex.unlock();
+        }}
+    }});
+    tA.join();
+    tB.join();
+    gUseAbbaMutex.store(false, std::memory_order_release);
+    assert(__atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE) == 0u);
+
+    /* Case 5 (AT-3 Concurrent Pending-already-set MAC rotation across fetch_and):
+     * 10,000 iterations where Thread 1 has kLl6SyncBusy|kLl6SyncPending already set and Thread 2
+     * writes macPacked = m2 (release) + calls sync_ll6(0) (casal) racing Thread 1's fetch_and (ldclral).
+     * Must record ZERO lost MAC rotations and finish at fe80::<EUI64(m2)> with syncState == 0. */
+    std::atomic<bool> c5Stop{{false}};
+    std::atomic<int> c5IterDone{{0}};
+    std::thread tC5([&]() {{
+        int done = 0;
+        while (!c5Stop.load(std::memory_order_acquire)) {{
+            if (gC5Signal.exchange(0, std::memory_order_acq_rel) == 1) {{
+                ctrl.setMac(m2);
+                sheng_ethernet_awdl_sync_ll6(0);
+                c5IterDone.store(++done, std::memory_order_release);
+            }}
+        }}
+    }});
+    for (int it = 1; it <= 10000; ++it) {{
+        for (auto *a : ifp.addrs) delete a;
+        ifp.addrs.clear();
+        auto *a1 = new MockIfaddr{{{{0}}, true}};
+        makeLl6FromMac(m1, a1->addr6);
+        ifp.addrs.push_back(a1);
+        ctrl.setMac(m1);
+        ifnet_set_lladdr(&ifp, m1, 6);
+        gC5ArmPending.store(true, std::memory_order_release);
+        sheng_ethernet_awdl_sync_ll6(0);
+        while (c5IterDone.load(std::memory_order_acquire) < it) {{}}
+        assert(__atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE) == 0u);
+        auto v5 = liveLl6(ifp);
+        assert(v5.size() == 1);
+        assert(memcmp(v5[0].data() + 8, expectM2 + 8, 8) == 0);
+    }}
+    c5Stop.store(true, std::memory_order_release);
+    tC5.join();
+
+    /* Case 6 (AT-1 Early-return & 4-pass storm-cap non-wedge invariants):
+     * Verify !ifp, all-zero MAC, multicast MAC, and continuous re-entry storm (> 4 passes)
+     * all exit cleanly with syncState == 0u, storm caps at 4 passes, and subsequent valid sync succeeds. */
+    ctrl.ifp = nullptr;
+    sheng_ethernet_awdl_sync_ll6(1);
+    assert(__atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE) == 0u);
+    ctrl.ifp = &ifp;
+
+    const uint8_t zeroMac[6] = {{0, 0, 0, 0, 0, 0}};
+    const uint8_t mcastMac[6] = {{0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}};
+    ctrl.setMac(zeroMac);
+    sheng_ethernet_awdl_sync_ll6(1);
+    assert(__atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE) == 0u);
+    ctrl.setMac(mcastMac);
+    sheng_ethernet_awdl_sync_ll6(1);
+    assert(__atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE) == 0u);
+
+    ctrl.setMac(m1);
+    gGetAddrCalls.store(0, std::memory_order_relaxed);
+    gInjectStorm.store(true, std::memory_order_release);
+    sheng_ethernet_awdl_sync_ll6(1);
+    gInjectStorm.store(false, std::memory_order_release);
+    assert(gGetAddrCalls.load(std::memory_order_relaxed) == 4);
+    assert(__atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE) == 0u);
+
+    /* Post-storm valid sync must still work cleanly (proves non-wedge). */
+    ctrl.setMac(m2);
+    sheng_ethernet_awdl_sync_ll6(1);
+    assert(__atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE) == 0u);
+    auto v6 = liveLl6(ifp);
+    assert(v6.size() == 1 && memcmp(v6[0].data() + 8, expectM2 + 8, 8) == 0);
+
+    for (auto *a : ifp.addrs) delete a;
+    puts("T_C7C_LL6_SAFETY_PASS");
+    return 0;
+}}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "t_c7c_ll6.cpp"
+            exe = Path(td) / "t_c7c_ll6"
+            src.write_text(harness, encoding="utf-8")
+            comp = subprocess.run(
+                [
+                    "clang++",
+                    "-std=c++17",
+                    "-O1",
+                    "-g",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-fsanitize=address,undefined",
+                    "-pthread",
+                    str(src),
+                    "-o",
+                    str(exe),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(comp.returncode, 0, f"compile failed:\n{comp.stderr}")
+            res = subprocess.run([str(exe)], capture_output=True, text=True, check=False)
+            self.assertEqual(res.returncode, 0, f"run failed:\n{res.stdout}\n{res.stderr}")
+            self.assertIn("T_C7C_LL6_SAFETY_PASS", res.stdout)
 
     def test_t_c7b_selfhosted_workflow_macos26_dual_runner_contract(self) -> None:
         wf_path = ROOT / ".github/workflows/build-yudi-selfhosted.yml"

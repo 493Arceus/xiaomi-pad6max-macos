@@ -69,6 +69,11 @@ static int (*volatile gAwdlOutput)(mbuf_t);
 static int (*volatile gAwdlRequest)(unsigned long, void *);
 static int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t);
 static void (*volatile gAwdlMacChanged)(const uint8_t mac[6]);
+static volatile uint32_t gAwdlLl6SyncState = 0;
+static volatile bool gAwdlLl6EverAttached = false;
+static constexpr uint32_t kLl6SyncBusy          = 1u << 0;
+static constexpr uint32_t kLl6SyncPending       = 1u << 1;
+static constexpr uint32_t kLl6SyncPendingEnsure = 1u << 2;
 static volatile bool gAwdlLink;
 static volatile bool gAwdlEnabled;
 
@@ -505,7 +510,7 @@ public:
         }
         if (isAwdl && cmd == SHENG_SIOCSIFFLAGS) {
             const SInt32 rc = IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);
-            if (rc == 0) {
+            if (rc == 0 && arg1 != nullptr) {
                 ifnet_t ifp = getIfnet();
                 if (ifp && (ifnet_flags(ifp) & IFF_UP) != 0) {
                     sheng_ethernet_awdl_sync_ll6(1);
@@ -910,10 +915,8 @@ extern "C" void sheng_ethernet_awdl_set_mac_handler(void (*handler)(const uint8_
 {
     __atomic_store_n(&gAwdlMacChanged, handler, __ATOMIC_RELEASE);
 }
-extern "C" void sheng_ethernet_awdl_sync_ll6(int ensure_if_up)
+static void runAwdlSyncLl6Once(ShengEthernet *controller, bool ensureIfUp)
 {
-    ShengEthernet *controller = gAwdlController;
-    if (!controller) return;
     ifnet_t ifp = controller->bsdIfnet();
     if (!ifp) return;
     uint8_t mac[6];
@@ -954,9 +957,48 @@ extern "C" void sheng_ethernet_awdl_sync_ll6(int ensure_if_up)
         ifnet_free_address_list(addrs);
     }
 
-    if (!hadExactMatch && (hadAnyLinkLocal || (ensure_if_up && (ifnet_flags(ifp) & IFF_UP) != 0))) {
+    if (hadAnyLinkLocal) {
+        __atomic_store_n(&gAwdlLl6EverAttached, true, __ATOMIC_RELEASE);
+    }
+    const bool everAttached = hadAnyLinkLocal || __atomic_load_n(&gAwdlLl6EverAttached, __ATOMIC_ACQUIRE);
+
+    if (!hadExactMatch && (hadAnyLinkLocal || (ensureIfUp && everAttached && (ifnet_flags(ifp) & IFF_UP) != 0))) {
         (void)in6_ifattach_aliasreq(ifp, nullptr, nullptr);
     }
+}
+extern "C" void sheng_ethernet_awdl_sync_ll6(int ensure_if_up)
+{
+    ShengEthernet *controller = gAwdlController;
+    if (!controller) return;
+
+    const uint32_t ensureBit = ensure_if_up ? kLl6SyncPendingEnsure : 0u;
+    uint32_t cur = __atomic_load_n(&gAwdlLl6SyncState, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if ((cur & kLl6SyncBusy) != 0u) {
+            const uint32_t want = cur | kLl6SyncPending | ensureBit;
+            if (__atomic_compare_exchange_n(&gAwdlLl6SyncState, &cur, want, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                return;
+            }
+        } else {
+            const uint32_t want = kLl6SyncBusy | ensureBit;
+            if (__atomic_compare_exchange_n(&gAwdlLl6SyncState, &cur, want, false,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+        }
+    }
+
+    for (unsigned pass = 0; pass < 4u; ++pass) {
+        const uint32_t snap = __atomic_fetch_and(&gAwdlLl6SyncState, kLl6SyncBusy, __ATOMIC_ACQ_REL);
+        runAwdlSyncLl6Once(controller, (snap & kLl6SyncPendingEnsure) != 0u);
+        uint32_t expected = kLl6SyncBusy;
+        if (__atomic_compare_exchange_n(&gAwdlLl6SyncState, &expected, 0u, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+    }
+    __atomic_store_n(&gAwdlLl6SyncState, 0u, __ATOMIC_RELEASE);
 }
 extern "C" void sheng_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t length)
 {
