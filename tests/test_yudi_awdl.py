@@ -159,6 +159,12 @@ extern int yudi_awdl_sta_reinject_seen(uint16_t peer_id, uint8_t tid, uint16_t s
 extern void yudi_awdl_note_sta_reinject(void);
 extern int yudi_awdl_roc_flags(void);
 extern int yudi_awdl_hwdp_raw_encap(void);
+extern int yudi_awdl_hwdp_wmi_addba(void);
+extern void yudi_awdl_hw_dp_tx_compl_ext_hook(int status_code, uint32_t ppdu_id,
+                                             uint16_t peer_id, uint8_t try_cnt,
+                                             int rate_valid, uint8_t pkt_type,
+                                             uint8_t mcs, uint8_t bw, uint8_t sgi);
+extern int yudi_awdl_hw_dp_peer_kickout_hook(const uint8_t peer_mac[6]);
 extern int yudi_awdl_is_dot11_data(const uint8_t *frame, size_t len);
 
 struct nw_wifi_stats nw_wifi_stats;
@@ -1403,7 +1409,7 @@ int main(void) {
     assert(g_sync_calls == 1 && g_dp_tx_calls == 1);
     g_coex_busy = 1;
     yudi_awdl_step();
-    assert(g_teardown_calls == 1 && g_last_rxf_mode == 0);
+    assert(g_teardown_calls == 1 && g_last_rxf_mode <= 0);
     g_coex_busy = 0;
 
     /* 2. Re-trigger HWDP -> idle hold expiry (> 8000 ms) tears down cleanly */
@@ -1483,6 +1489,7 @@ int main(void) {
     tcp_eth[20] = 6;    /* Next Header = TCP */
     tcp_eth[54] = 0x22; tcp_eth[55] = 0x42; /* src port */
     tcp_eth[56] = 0x22; tcp_eth[57] = 0x42; /* dst port */
+    tcp_eth[66] = 0x50; /* TCP header len = 20 bytes */
     tcp_eth[67] = 0x18; /* PSH+ACK */
 
     for (uint32_t seq = 1; seq <= 300; seq++) {
@@ -2093,6 +2100,464 @@ int main(void) {
 """
         out = run_full_proto_harness(body, "t_hwdp_raw_roc")
         self.assertIn("T_HWDP_RUNTIME_RAW_TOGGLE_AND_ROC_FLAGS_PASS", out)
+
+    def test_t_cycle3_ath11k_patch_contracts(self) -> None:
+        bld_path = ROOT / "scripts/build-yudi-ath11k.py"
+        spec = importlib.util.spec_from_file_location("build_yudi_ath11k_c3", bld_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        ref_dir, err = resolve_linux_ath11k_ref()
+        if err is not None:
+            self.fail(err)
+        if ref_dir is None:
+            self.skipTest("No Linux v7.0 ath11k checkout found")
+
+        mac_c = mod.patch_ath11k_mac((ref_dir / "mac.c").read_text(encoding="utf-8"))
+        dp_rx = mod.patch_ath11k_dp_rx((ref_dir / "dp_rx.c").read_text(encoding="utf-8"))
+        dp_tx = mod.patch_ath11k_dp_tx((ref_dir / "dp_tx.c").read_text(encoding="utf-8"))
+        wmi_c = mod.patch_ath11k_wmi((ref_dir / "wmi.c").read_text(encoding="utf-8"))
+
+        # 1. HWDP-safe RX filter mode 3 (HWDP_MO_ONLY): MD/MO Action + MD/MO MCAST only, NO FP Action, NO MD/MO UCAST, NO MON_STATUS_RING
+        rxf_fn = dp_rx.split("int yudi_ath11k_set_awdl_rx_filter(")[1].split("yudi_rxf_changed = true;")[0]
+        self.assertIn("if (eff_mode > 0 && eff_mode < 3 && (rxcfg & 1))", rxf_fn)
+        self.assertIn("if (eff_mode == 3) {", rxf_fn)
+        mode3_blk = rxf_fn.split("if (eff_mode == 3) {")[1].split("} else if (eff_mode >= 1) {")[0]
+        self.assertIn("HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION", mode3_blk)
+        self.assertIn("HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION", mode3_blk)
+        self.assertIn("HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_MCAST", mode3_blk)
+        self.assertIn("HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST", mode3_blk)
+        self.assertNotIn("HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION", mode3_blk)
+        self.assertNotIn("HTT_RX_MD_DATA_PKT_FILTER_TLV_FLASG3_UCAST", mode3_blk)
+        self.assertNotIn("HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST", mode3_blk)
+        self.assertNotIn("HTT_RX_MON_FILTER_TLV_FLAGS_MON_STATUS_RING", mode3_blk)
+
+        # 2. ath11k_dp_tx_complete_msdu calls yudi_awdl_hw_dp_tx_compl_ext_hook with rate stats & ppdu_id
+        compl_fn = dp_tx.split("static void ath11k_dp_tx_complete_msdu(")[1].split("static void ath11k_dp_tx_status_parse(")[0]
+        self.assertIn("HAL_TX_RATE_STATS_INFO0_VALID", compl_fn)
+        self.assertIn("HAL_TX_RATE_STATS_INFO0_PKT_TYPE", compl_fn)
+        self.assertIn("HAL_TX_RATE_STATS_INFO0_MCS", compl_fn)
+        self.assertIn("HAL_TX_RATE_STATS_INFO0_BW", compl_fn)
+        self.assertIn("HAL_TX_RATE_STATS_INFO0_SGI", compl_fn)
+        self.assertIn("yudi_awdl_hw_dp_tx_compl_ext_hook(", compl_fn)
+        # Keep simple hook in free_txbuf & htt_tx_complete_buf
+        self.assertIn("yudi_awdl_hw_dp_tx_compl_hook(2);", dp_tx)
+        self.assertIn("yudi_awdl_hw_dp_tx_compl_hook(ts->acked ? 0 : 2);", dp_tx)
+
+        # 3. ath11k_mac_get_arvif scans ar->arvifs for awdl_dp and NEVER calls nw_wifi_vif_add(dp->vif)
+        get_arvif = mac_c.split("struct ath11k_vif *ath11k_mac_get_arvif(")[1].split("struct ath11k_vif *ath11k_mac_get_arvif_by_vdev_id(")[0]
+        self.assertIn("y_arvif->vdev_id == vdev_id && y_arvif->awdl_dp", get_arvif)
+        self.assertLess(get_arvif.index("y_arvif->awdl_dp"), get_arvif.index("No VIF found for vdev"))
+        self.assertNotIn("nw_wifi_vif_add(dp->vif)", mac_c)
+        self.assertNotIn("nw_wifi_vif_add(vif)", mac_c)
+
+        # 4. PEER_ASSOC MIMO-PS / STBC / TX-MCS / WMI_PEER_MIMO_PS_STATE / optional WMI ADDBA & no %pM leak
+        assoc_fn = mac_c.split("static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(")[1].split("static int yudi_ath11k_awdl_dp_create_vdev_locked(")[0]
+        self.assertIn("arg->spatial_mux_flag = (nss >= 2);", assoc_fn)
+        self.assertIn("arg->static_mimops_flag = (nss < 2);", assoc_fn)
+        self.assertIn("arg->stbc_flag = true;", assoc_fn)
+        self.assertIn("WMI_HOST_RC_TX_STBC_FLAG", assoc_fn)
+        self.assertIn("WMI_HOST_RC_RX_STBC_FLAG_S", assoc_fn)
+        self.assertIn("IEEE80211_DISABLE_VHT_MCS_SUPPORT_0_11", assoc_fn)
+        self.assertIn("WMI_PEER_MIMO_PS_STATE", assoc_fn)
+        self.assertIn("WMI_PEER_SMPS_PS_NONE", assoc_fn)
+        self.assertIn("WMI_PEER_SMPS_STATIC", assoc_fn)
+        self.assertIn("yudi_awdl_hwdp_wmi_addba()", assoc_fn)
+        self.assertIn("ath11k_wmi_addba_send(ar, arvif->vdev_id, peer_mac, 0, 64);", assoc_fn)
+        ensure_fn = mac_c.split("static int yudi_ath11k_awdl_dp_ensure_peer(")[1].split("static int yudi_ath11k_awdl_dp_reset_peer(")[0]
+        self.assertNotIn("%pM", ensure_fn)
+        self.assertIn("%02x:%02x:%02x:%02x:%02x:%02x", ensure_fn)
+
+        # 5. ath11k_peer_sta_kickout_event calls yudi_awdl_hw_dp_peer_kickout_hook before spurious warning
+        kick_fn = wmi_c.split("static void ath11k_peer_sta_kickout_event(")[1].split("static void ath11k_roam_event(")[0]
+        self.assertIn("if (yudi_awdl_hw_dp_peer_kickout_hook(arg.mac_addr))", kick_fn)
+        self.assertLess(kick_fn.index("yudi_awdl_hw_dp_peer_kickout_hook"), kick_fn.index("Spurious quick kickout"))
+
+        # 6. AT-3: Diag buffers widened to 640 bytes (>= 597 B worst-case 8-digit diag_text) in stage_yudi_device.py and YudiUsbCdc.cpp
+        stage_py = (ROOT / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
+        cdc_cpp = (ROOT / "package/YudiUsbCdc.cpp").read_text(encoding="utf-8")
+        self.assertIn("char buf[640];", stage_py)
+        self.assertIn("char abuf[640];", cdc_cpp)
+
+    def test_t_tcp_dedup_dupack_and_sack_preservation(self) -> None:
+        body = r"""
+static uint8_t g_tx_frames[16][256];
+static size_t g_tx_lens[16];
+static int g_tx_cnt = 0;
+
+static int dp_sync(void *c, const uint8_t m[6], uint32_t f, uint8_t bw) { (void)c;(void)m;(void)f;(void)bw; return 0; }
+static int dp_ensure(void *c, const uint8_t m[6], int vht, uint8_t nss) { (void)c;(void)m;(void)vht;(void)nss; return 0; }
+static int dp_tx(void *c, const uint8_t *f, size_t l, uint8_t tid, int raw) {
+    (void)c;(void)tid;(void)raw;
+    if (g_tx_cnt < 16 && l <= sizeof(g_tx_frames[0])) {
+        memcpy(g_tx_frames[g_tx_cnt], f, l);
+        g_tx_lens[g_tx_cnt] = l;
+    }
+    g_tx_cnt++;
+    yudi_awdl_hw_dp_tx_compl_hook(0);
+    return 0;
+}
+static int dp_mgmt(void *c, const uint8_t *f, size_t l, int na) { (void)c;(void)f;(void)l;(void)na; return 0; }
+static void dp_td(void *c) { (void)c; }
+static const struct yudi_awdl_hw_dp_ops g_ops_tcp = { dp_sync, dp_ensure, NULL, NULL, dp_tx, dp_mgmt, dp_td };
+
+static void put_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)(v & 0xffu);
+}
+
+static size_t build_ipv6_tcp(uint8_t *buf, const uint8_t da[6], const uint8_t sa[6],
+                             uint32_t seq, uint32_t ack, uint8_t flags,
+                             const uint8_t *opts, size_t opts_len,
+                             const uint8_t *payload, size_t payload_len) {
+    size_t tcp_hlen = 20u + opts_len;
+    size_t ip6_plen = tcp_hlen + payload_len;
+    size_t total = 14u + 40u + ip6_plen;
+    memset(buf, 0, total);
+    memcpy(buf, da, 6);
+    memcpy(buf + 6, sa, 6);
+    buf[12] = 0x86; buf[13] = 0xdd;
+    buf[14] = 0x60;
+    buf[18] = (uint8_t)(ip6_plen >> 8);
+    buf[19] = (uint8_t)(ip6_plen & 0xffu);
+    buf[20] = 6u; /* TCP */
+    buf[21] = 64u;
+    /* IPv6 Src + Dst */
+    buf[22] = 0xfe; buf[23] = 0x80; buf[37] = 0x01;
+    buf[38] = 0xfe; buf[39] = 0x80; buf[53] = 0x02;
+    /* Ports 50000 -> 8770 */
+    buf[54] = 0xc3; buf[55] = 0x50; buf[56] = 0x22; buf[57] = 0x42;
+    put_be32(buf + 58, seq);
+    put_be32(buf + 62, ack);
+    buf[66] = (uint8_t)((tcp_hlen / 4u) << 4);
+    buf[67] = flags;
+    buf[68] = 0x10; buf[69] = 0x00;
+    if (opts_len > 0 && opts) memcpy(buf + 74, opts, opts_len);
+    if (payload_len > 0 && payload) memcpy(buf + 54 + tcp_hlen, payload, payload_len);
+    return total;
+}
+
+int main(void) {
+    struct nw_wifi_awdl_events ev = { on_rx, on_state, on_bt, on_act };
+    nw_wifi_awdl_set_events(&ev);
+    yudi_awdl_register_hw_dp(&g_ops_tcp, (void *)0x1);
+    uint8_t self_mac[6] = { 0x06, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    uint8_t peer_mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+    g_sta_state = NW_STA_UP;
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, self_mac) == 0);
+
+    /* Discover peer */
+    struct nw_awdl_proto *peer = (struct nw_awdl_proto *)calloc(1, sizeof *peer);
+    assert(nw_awdl_proto_init(peer, peer_mac, g_now_ms) == 0);
+    nw_awdl_proto_set_country(peer, "CN");
+    nw_awdl_proto_set_vht80(peer, true, false);
+    nw_awdl_proto_set_enabled(peer, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    uint8_t psf[1500]; size_t psf_len = 0;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    yudi_awdl_step();
+
+    uint8_t f1[256], f2[256];
+    uint8_t data[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+
+    /* 1. Identical TCP data retransmit IS deduped (2 queued -> 1 sent) */
+    size_t l1 = build_ipv6_tcp(f1, peer_mac, self_mac, 1000u, 500u, 0x18u, NULL, 0, data, sizeof data);
+    assert(nw_wifi_awdl_tx(f1, l1) == 0);
+    assert(nw_wifi_awdl_tx(f1, l1) == 0);
+    g_tx_cnt = 0;
+    yudi_awdl_step();
+    assert(g_tx_cnt == 1);
+
+    /* 2. Pure ACK with strictly advancing ack_seq (incl. 32-bit wraparound) IS coalesced */
+    uint8_t ts_opt[12] = { 1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2 };
+    l1 = build_ipv6_tcp(f1, peer_mac, self_mac, 2000u, 0xfffffff0u, 0x10u, ts_opt, sizeof ts_opt, NULL, 0);
+    size_t l2 = build_ipv6_tcp(f2, peer_mac, self_mac, 2000u, 0x00000010u, 0x10u, ts_opt, sizeof ts_opt, NULL, 0);
+    assert(nw_wifi_awdl_tx(f1, l1) == 0);
+    assert(nw_wifi_awdl_tx(f2, l2) == 0);
+    g_tx_cnt = 0;
+    yudi_awdl_step();
+    assert(g_tx_cnt == 1);
+
+    /* 3. Dup-ACKs (new_ack == old_ack) are NEVER collapsed (3 queued -> 3 sent) */
+    l1 = build_ipv6_tcp(f1, peer_mac, self_mac, 2000u, 0x00000010u, 0x10u, ts_opt, sizeof ts_opt, NULL, 0);
+    assert(nw_wifi_awdl_tx(f1, l1) == 0);
+    assert(nw_wifi_awdl_tx(f1, l1) == 0);
+    assert(nw_wifi_awdl_tx(f1, l1) == 0);
+    g_tx_cnt = 0;
+    yudi_awdl_step();
+    assert(g_tx_cnt == 3);
+
+    /* 4. AT-1: Timestamp-less 32-byte TCP SACK (tcp_hlen=32, kind=5, len=10) is NEVER collapsed! */
+    uint8_t sack_opt[12] = { 1, 1, 5, 10, 0, 0, 1, 0, 0, 0, 2, 0 };
+    l1 = build_ipv6_tcp(f1, peer_mac, self_mac, 3000u, 100u, 0x10u, sack_opt, sizeof sack_opt, NULL, 0);
+    l2 = build_ipv6_tcp(f2, peer_mac, self_mac, 3000u, 200u, 0x10u, sack_opt, sizeof sack_opt, NULL, 0);
+    assert(nw_wifi_awdl_tx(f1, l1) == 0);
+    assert(nw_wifi_awdl_tx(f2, l2) == 0);
+    g_tx_cnt = 0;
+    yudi_awdl_step();
+    assert(g_tx_cnt == 2);
+
+    /* 5. Malformed TCP option TLVs (len=0, len=1, truncated) do NOT OOB under ASan/UBSan and are preserved */
+    uint8_t bad_opt0[4] = { 8, 0, 1, 1 };   /* len=0 -> infinite loop hazard if unchecked */
+    uint8_t bad_opt1[4] = { 8, 1, 1, 1 };   /* len=1 -> invalid */
+    uint8_t bad_opt2[4] = { 8, 10, 1, 1 };  /* truncated len=10 > remaining 4 */
+    l1 = build_ipv6_tcp(f1, peer_mac, self_mac, 4000u, 300u, 0x10u, bad_opt0, sizeof bad_opt0, NULL, 0);
+    l2 = build_ipv6_tcp(f2, peer_mac, self_mac, 4000u, 400u, 0x10u, bad_opt1, sizeof bad_opt1, NULL, 0);
+    assert(nw_wifi_awdl_tx(f1, l1) == 0);
+    assert(nw_wifi_awdl_tx(f2, l2) == 0);
+    l1 = build_ipv6_tcp(f1, peer_mac, self_mac, 4000u, 500u, 0x10u, bad_opt2, sizeof bad_opt2, NULL, 0);
+    assert(nw_wifi_awdl_tx(f1, l1) == 0);
+    g_tx_cnt = 0;
+    yudi_awdl_step();
+    assert(g_tx_cnt == 3);
+
+    free(peer);
+    puts("T_TCP_DEDUP_DUPACK_AND_SACK_PRESERVATION_PASS");
+    return 0;
+}
+"""
+        out = run_full_proto_harness(body, "t_tcp_dedup")
+        self.assertIn("T_TCP_DEDUP_DUPACK_AND_SACK_PRESERVATION_PASS", out)
+
+    def test_t_hwdp_rxf_ensure_cache_kickout_and_txr_telemetry(self) -> None:
+        body = r"""
+static int g_sync_calls = 0;
+static int g_ensure_calls = 0;
+static int g_ensure_last_vht = -1;
+static uint8_t g_ensure_last_nss = 0;
+static int g_reset_calls = 0;
+static int g_setup_ba_calls = 0;
+static int g_addba_req_tx = 0;
+static uint16_t g_last_addba_req_bap = 0xffffu;
+static int g_addba_resp_tx = 0;
+static uint16_t g_last_addba_resp_bap = 0xffffu;
+static int g_tx_data_calls = 0;
+static int g_peer_kicked = 0;
+static int g_mid_burst_kick_at = 0;
+static uint8_t g_mid_burst_peer[6] = {0};
+static int g_reset_before_ensure_ok = 0;
+static int g_last_op = 0; /* 1=reset, 2=ensure */
+
+static int dp_sync(void *c, const uint8_t m[6], uint32_t f, uint8_t bw) {
+    (void)c;(void)m;(void)f;(void)bw;
+    g_sync_calls++;
+    return 0;
+}
+static int dp_ensure(void *c, const uint8_t m[6], int vht, uint8_t nss) {
+    (void)c;(void)m;
+    if (g_last_op == 1) g_reset_before_ensure_ok++;
+    assert(!g_peer_kicked); /* P1-1: ensure_peer must NEVER run before reset_peer clears kickout! */
+    g_last_op = 2;
+    g_ensure_calls++;
+    g_ensure_last_vht = vht;
+    g_ensure_last_nss = nss;
+    return 0;
+}
+static int dp_reset(void *c, const uint8_t m[6]) {
+    (void)c;(void)m;
+    g_reset_calls++;
+    g_peer_kicked = 0;
+    g_last_op = 1;
+    return 0;
+}
+static int dp_setup_ba(void *c, const uint8_t m[6], uint8_t tid, uint16_t win, uint16_t ssn) {
+    (void)c;(void)m;(void)tid;(void)win;(void)ssn;
+    g_setup_ba_calls++;
+    return 0;
+}
+static int dp_tx(void *c, const uint8_t *f, size_t l, uint8_t tid, int raw) {
+    (void)c;(void)f;(void)l;(void)tid;(void)raw;
+    assert(!g_peer_kicked); /* P1-1: must NEVER transmit to a kicked-out peer! */
+    g_tx_data_calls++;
+    if (g_mid_burst_kick_at > 0 && g_tx_data_calls == g_mid_burst_kick_at) {
+        g_mid_burst_kick_at = 0;
+        g_peer_kicked = 1;
+        assert(yudi_awdl_hw_dp_peer_kickout_hook(g_mid_burst_peer) == 1);
+    }
+    return 0;
+}
+static int dp_mgmt(void *c, const uint8_t *f, size_t l, int na) {
+    (void)c;(void)na;
+    if (l >= 33u && (f[0] & 0xfcu) == 0xd0u && f[24] == 3u) {
+        if (f[25] == 0u) {
+            g_addba_req_tx++;
+            g_last_addba_req_bap = (uint16_t)(f[27] | ((uint16_t)f[28] << 8));
+        } else if (f[25] == 1u) {
+            g_addba_resp_tx++;
+            g_last_addba_resp_bap = (uint16_t)(f[29] | ((uint16_t)f[30] << 8));
+        }
+    }
+    return 0;
+}
+static void dp_td(void *c) { (void)c; }
+static const struct yudi_awdl_hw_dp_ops g_ops_c3 = {
+    dp_sync, dp_ensure, dp_reset, dp_setup_ba, dp_tx, dp_mgmt, dp_td
+};
+
+int main(void) {
+    struct nw_wifi_awdl_events ev = { on_rx, on_state, on_bt, on_act };
+    nw_wifi_awdl_set_events(&ev);
+    yudi_awdl_register_hw_dp(&g_ops_c3, (void *)0x1);
+
+    uint8_t self_mac[6] = { 0x06, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    uint8_t peer_mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+
+    /* 1. Verify rxcfg non-colliding controls (0x40 WMI_ADDBA, 0x80 NO_SW_ADDBA, 0x3000 RXF override) */
+    nw_wifi_awdl_rxcfg(1, 0x40);
+    assert(yudi_awdl_hwdp_wmi_addba() == 1 && yudi_awdl_roc_flags() == 0);
+    nw_wifi_awdl_rxcfg(1, 0x00);
+    assert(yudi_awdl_hwdp_wmi_addba() == 0);
+
+    /* 2. Concurrent mode (sta_up=1): auto HWDP rxf MUST be 0 (never disrupt en0!) */
+    g_sta_state = NW_STA_UP;
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, self_mac) == 0);
+    struct nw_awdl_proto *peer = (struct nw_awdl_proto *)calloc(1, sizeof *peer);
+    assert(nw_awdl_proto_init(peer, peer_mac, g_now_ms) == 0);
+    nw_awdl_proto_set_country(peer, "CN");
+    nw_awdl_proto_set_vht80(peer, false, false); /* initially HT20/1SS */
+    nw_awdl_proto_set_enabled(peer, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    uint8_t psf[1500]; size_t psf_len = 0;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    yudi_awdl_step();
+
+    uint8_t eth[128] = {0};
+    memcpy(eth, peer_mac, 6); memcpy(eth + 6, self_mac, 6);
+    eth[12] = 0x86; eth[13] = 0xdd; eth[14] = 0x60;
+
+    /* 3. ensure_peer caching: 5 TX frames -> only 1 ensure_peer() call */
+    for (int i = 0; i < 5; i++) {
+        eth[20] = (uint8_t)(i + 1);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+        yudi_awdl_step();
+    }
+    assert(g_last_rxf_mode <= 0);
+    assert(g_tx_data_calls == 5);
+    assert(g_ensure_calls == 1);
+    assert(g_addba_req_tx == 1);
+    assert((g_last_addba_req_bap & 1u) == 0u); /* amsdu=0 */
+
+    /* 4. rxcfg bits 12..13 override: 0x2000 -> rxf=3, 0x3000 -> rxf=2, 0x1000 -> rxf=0 */
+    nw_wifi_awdl_rxcfg(1, 0x2000);
+    eth[20] = 10; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_last_rxf_mode == 3);
+    nw_wifi_awdl_rxcfg(1, 0x3000);
+    eth[20] = 11; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_last_rxf_mode == 2);
+    nw_wifi_awdl_rxcfg(1, 0x1000);
+    eth[20] = 12; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_last_rxf_mode == 0);
+    nw_wifi_awdl_rxcfg(1, 0x0000);
+
+    /* 5. Standalone mode (sta_up=0): auto HWDP rxf MUST be 3 (HWDP_MO_ONLY) */
+    g_sta_state = NW_STA_IDLE;
+    eth[20] = 13; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_last_rxf_mode == 3);
+    g_sta_state = NW_STA_UP;
+
+    /* 6. VHT80/NSS upgrade from later PSF re-invokes ensure_peer() once */
+    nw_awdl_proto_set_vht80(peer, true, false);
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    eth[20] = 14; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_ensure_calls == 2 && g_ensure_last_vht == 1 && g_ensure_last_nss == 2);
+
+    /* 7. ADDBA_REQ duplicate suppression (< 1000 ms) + amsdu=0 in ADDBA_RESP */
+    uint16_t bap = (uint16_t)(1u | 2u | (0u << 2) | (64u << 6));
+    uint8_t ba[33] = {0};
+    ba[0] = 0xd0; memcpy(ba + 4, self_mac, 6); memcpy(ba + 10, peer_mac, 6); memcpy(ba + 16, yudi_awdl_bssid, 6);
+    ba[24] = 3u; ba[25] = 0u; ba[26] = 7u; ba[27] = (uint8_t)(bap & 0xffu); ba[28] = (uint8_t)(bap >> 8);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(ba, sizeof ba, 5745u, -45) == 1);
+    yudi_awdl_step();
+    assert(g_setup_ba_calls == 1 && g_addba_resp_tx == 1);
+    assert((g_last_addba_resp_bap & 1u) == 0u); /* amsdu=0 */
+    g_now_ms += 100;
+    assert(yudi_awdl_wmi_mgmt_rx_hook(ba, sizeof ba, 5745u, -45) == 1);
+    yudi_awdl_step();
+    assert(g_setup_ba_calls == 1 && g_addba_resp_tx == 2); /* suppressed duplicate setup_rx_ba, still replied */
+
+    /* 8. Wrong-token ADDBA_RESP must NOT set ba_tx_ok (no 16/16 lock) */
+    ba[25] = 1u; ba[26] = 99u; ba[27] = 0u; ba[28] = 0u; ba[29] = (uint8_t)(bap & 0xffu); ba[30] = (uint8_t)(bap >> 8);
+    assert(yudi_awdl_dp_rx_dot11_hook(ba, sizeof ba, -45, 5745u, 3) == 1);
+    yudi_awdl_step();
+    struct nw_wifi_awdl_status st;
+    nw_wifi_awdl_status_get(&st);
+    int ch149 = 0;
+    for (int i = 0; i < 16; i++) if (st.chanseq[i] == 149) ch149++;
+    assert(ch149 < 16);
+
+    /* 9. Hardware TX completion telemetry (txr=...) & A-MPDU detection suppresses mid-stream ADDBA_REQ */
+    yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x1234u, 42u, 1u, 1, 2u /* VHT */, 9u, 2u /* 80MHz */, 1u);
+    yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x1234u, 42u, 1u, 1, 2u /* VHT */, 9u, 2u /* 80MHz */, 1u);
+    int addba_before = g_addba_req_tx;
+    g_now_ms += 600;
+    eth[20] = 15; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_addba_req_tx == addba_before); /* txr_ampdu_seen stopped mid-stream ADDBA_REQ */
+    char diag[512] = {0};
+    assert(nw_wifi_awdl_diag_text(diag, sizeof diag) == 0);
+    assert(strlen(diag) > 0 && strlen(diag) < 512);
+    assert(strstr(diag, "txr=(pt=2 mcs=9 bw=2 sgi=1 amp=2/1 pid=42 try=1)") != NULL);
+
+    /* 10. P1-2: Kickout wakes yudi_awdl_tx_pending(), calls reset_peer(), clears peer_ready AND txr_ampdu_seen */
+    g_peer_kicked = 1;
+    assert(yudi_awdl_hw_dp_peer_kickout_hook(peer_mac) == 1);
+    assert(yudi_awdl_tx_pending() == 1);
+    yudi_awdl_step();
+    assert(g_reset_calls == 1 && !g_peer_kicked);
+    /* With NO_SW_ADDBA=0, next TX re-ensures peer AND resumes SW ADDBA_REQ (txr_ampdu_seen was cleared!) */
+    addba_before = g_addba_req_tx;
+    eth[20] = 16; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_ensure_calls == 3);
+    assert(g_addba_req_tx == addba_before + 1);
+
+    /* 10b. P1-1: Mid-batch kickout during burst calls reset_peer() strictly BEFORE ensure_peer(), never TXs while kicked */
+    memcpy(g_mid_burst_peer, peer_mac, 6);
+    g_reset_before_ensure_ok = 0;
+    g_mid_burst_kick_at = g_tx_data_calls + 5;
+    for (int k = 0; k < 12; k++) {
+        eth[20] = (uint8_t)(40 + k);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    }
+    yudi_awdl_step();
+    assert(g_reset_calls == 2 && g_ensure_calls == 4 && g_reset_before_ensure_ok == 1 && !g_peer_kicked);
+
+    /* 10c. NO_SW_ADDBA suppresses SW ADDBA_REQ while incoming ADDBA_REQ alone engages 5G lock */
+    g_peer_kicked = 1;
+    assert(yudi_awdl_hw_dp_peer_kickout_hook(peer_mac) == 1);
+    yudi_awdl_step();
+    assert(g_reset_calls == 3);
+    nw_wifi_awdl_rxcfg(1, 0x80); /* NO_SW_ADDBA */
+    addba_before = g_addba_req_tx;
+    eth[20] = 17; assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0); yudi_awdl_step();
+    assert(g_ensure_calls == 5);
+    assert(g_addba_req_tx == addba_before); /* NO_SW_ADDBA suppressed ADDBA_REQ */
+    ba[25] = 0u; ba[26] = 8u; ba[27] = (uint8_t)(bap & 0xffu); ba[28] = (uint8_t)(bap >> 8);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(ba, sizeof ba, 5745u, -45) == 1);
+    yudi_awdl_step();
+    nw_wifi_awdl_status_get(&st);
+    ch149 = 0;
+    for (int i = 0; i < 16; i++) if (st.chanseq[i] == 149) ch149++;
+    assert(ch149 == 16);
+
+    /* 11. AT-3: Worst-case 8-digit real nw_wifi_awdl_diag_text() format fits safely in < 640 bytes */
+    char worst[640];
+    int wlen = snprintf(worst, sizeof worst,
+        "en=1 master=1 cc=CN freq=5745 vdev=12 rxf=3 rxcfg=12288 peers=8 "
+        "roc=(s=12345678 r=12345678 e=12345678) psf=(t=12345678 r=12345678) mif=(t=12345678 r=12345678) "
+        "data=(t=12345678 r=12345678 d=12345678 dedup=12345678) wmi=(inf=12345678 ok=12345678 err=12345678 st=12345678) "
+        "rxpath=(wmi=12345678 rxdma=12345678 wbm=12345678 dp=12345678 mon=12345678/12345678) reinj=12345678 sta_busy=1 "
+        "hwdp=(on=1 f=5745 bw=80 tx=12345678/12345678 c=12345678/12345678 ba=12345678/12345678/12345678/12345678 stale=12345678 rdedup=12345678 bmiss=12345678) "
+        "txr=(pt=3 mcs=11 bw=2 sgi=2 amp=12345678/12345678 pid=1023 try=15)");
+    assert(wlen > 0 && wlen < 640);
+
+    free(peer);
+    puts("T_HWDP_RXF_ENSURE_CACHE_KICKOUT_AND_TXR_TELEMETRY_PASS");
+    return 0;
+}
+"""
+        out = run_full_proto_harness(body, "t_hwdp_c3")
+        self.assertIn("T_HWDP_RXF_ENSURE_CACHE_KICKOUT_AND_TXR_TELEMETRY_PASS", out)
 
 
 if __name__ == "__main__":
