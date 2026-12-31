@@ -185,6 +185,7 @@ static int g_vif_add_calls = 0;
 static int g_roc_calls = 0;
 static uint32_t g_last_roc_freq = 0;
 static int g_last_roc_dur = 0;
+static uint32_t g_mock_roc_fail_once_freq = 0;
 static int g_cancel_calls = 0;
 static int g_tx_calls = 0;
 static uint32_t g_last_tx_flags = 0;
@@ -213,9 +214,9 @@ static const struct lx_platform g_plat = { mock_now_ms, mock_now_ns, mock_poll, 
 const struct lx_platform *lx_plat = &g_plat;
 
 static struct ieee80211_channel g_ch2[] = { {2437} };
-static struct ieee80211_channel g_ch5[] = { {5220}, {5745} };
+static struct ieee80211_channel g_ch5[] = { {5180}, {5220}, {5745} };
 static struct ieee80211_supported_band g_sb2 = { 1, g_ch2 };
-static struct ieee80211_supported_band g_sb5 = { 2, g_ch5 };
+static struct ieee80211_supported_band g_sb5 = { 3, g_ch5 };
 static struct wiphy g_wiphy = { { &g_sb2, &g_sb5 } };
 static struct ieee80211_hw g_hw = { &g_wiphy, 64 };
 static struct ieee80211_vif g_sta_vif = { NL80211_IFTYPE_STATION, { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 } };
@@ -234,6 +235,10 @@ static int mock_roc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
                     struct ieee80211_channel *chan, int duration, enum ieee80211_roc_type type) {
     (void)hw; (void)type;
     assert(vif->type == NL80211_IFTYPE_P2P_DEVICE);
+    if (g_mock_roc_fail_once_freq != 0u && chan->center_freq == g_mock_roc_fail_once_freq) {
+        g_mock_roc_fail_once_freq = 0u;
+        return -EINVAL;
+    }
     g_roc_calls++;
     g_last_roc_freq = chan->center_freq;
     g_last_roc_dur = duration;
@@ -3816,6 +3821,231 @@ int main() {{
             self.assertIn("tree/build/xnu", blk)
             for forbidden in ("native-legacy-display", "adreno740", "build-ath11k", "armdt-platform"):
                 self.assertNotIn(forbidden, blk)
+
+    def test_t_c7d_discovery_sweep_phase_lock_immunity_and_sta_social_priority(self) -> None:
+        body = r"""
+static void drive_one_roc(uint64_t step_gap_ms, uint32_t *out_freq, int *out_dur, int poll_during_gap) {
+    int before = g_roc_calls;
+    if (poll_during_gap && step_gap_ms > 960u) {
+        /* Poll 50 times strictly inside the 960 ms min_gap wait: MUST NOT advance disc_sweep_idx! */
+        uint64_t start = g_now_ms;
+        for (int p = 1; p <= 50; p++) {
+            g_now_ms = start + (uint64_t)(955u * (uint64_t)p / 50u);
+            yudi_awdl_step();
+            assert(g_roc_calls == before);
+        }
+        g_now_ms = start + step_gap_ms;
+    } else {
+        g_now_ms += step_gap_ms;
+    }
+    yudi_awdl_step();
+    assert(g_roc_calls == before + 1);
+    *out_freq = g_last_roc_freq;
+    *out_dur = g_last_roc_dur;
+    yudi_awdl_roc_ready();
+    g_now_ms += (uint64_t)g_last_roc_dur;
+    yudi_awdl_roc_expired();
+}
+
+int main(void) {
+    const uint8_t macA[6] = { 0x02, 0x7d, 0x01, 0x02, 0x03, 0x04 };
+    const uint8_t macB[6] = { 0x02, 0x7d, 0x01, 0x02, 0x03, 0x05 };
+    const uint8_t peer_mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x7d };
+    struct nw_wifi_awdl_events ev = { 0 };
+    nw_wifi_awdl_set_events(&ev);
+
+    /* Case 1: All 16 AW starting phases under exact 4-slot boost (262 ms) & 16-slot sta_busy (1048 ms) harmonic cadences */
+    memcpy(g_mock_cc, "US", 3);
+    g_sta_state = NW_STA_UP;
+    g_sta_home_freq = 5745u;
+    nw_wifi_stats.frames = 100u;
+    /* Allocate runtime and latch sta_frames_init baseline before the 16-phase sweep */
+    assert(nw_wifi_awdl_configure(1, 1u, macA) == 0);
+    assert(nw_wifi_awdl_configure(0, 0u, macA) == 0);
+    yudi_awdl_step();
+
+    for (unsigned phase = 0u; phase < 16u; phase++) {
+        g_now_ms = 50000ULL + (uint64_t)phase * 66ULL + (uint64_t)phase * 20000ULL;
+        assert(nw_wifi_awdl_configure(0, 0u, macA) == 0);
+        yudi_awdl_step();
+        assert(nw_wifi_awdl_configure(1, 1u, (phase & 1u) ? macB : macA) == 0);
+        /* Keep sta_busy active (>40 frames delta) */
+        nw_wifi_stats.frames += 60u;
+
+        /* Boost cadence (~4 slots = 262 ms period): ROC #1 = 5745, #2 = 5220, #3 = 2437 */
+        uint32_t f1 = 0, f2 = 0, f3 = 0;
+        int d1 = 0, d2 = 0, d3 = 0;
+        drive_one_roc(0u, &f1, &d1, 0);
+        nw_wifi_stats.frames += 60u;
+        drive_one_roc(226u, &f2, &d2, 0);
+        nw_wifi_stats.frames += 60u;
+        drive_one_roc(226u, &f3, &d3, 0);
+        assert(f1 == 5745u && f2 == 5220u && f3 == 2437u);
+        assert(d1 == 36 && d2 == 36 && d3 == 36);
+
+        /* Post-boost 16-slot sta_busy harmonic cadence (960 ms gap + 36 ms dwell, with 50 polls during min_gap!) */
+        g_now_ms += 4000ULL; /* exit 3000 ms discovery boost */
+        nw_wifi_stats.frames += 60u;
+        drive_one_roc(0u, &f1, &d1, 0);
+        nw_wifi_stats.frames += 60u;
+        drive_one_roc(1012u, &f2, &d2, 1);
+        nw_wifi_stats.frames += 60u;
+        drive_one_roc(1012u, &f3, &d3, 1);
+        assert(f1 == 5745u && f2 == 5220u && f3 == 2437u);
+        assert(d1 == 36 && d2 == 36 && d3 == 36);
+    }
+
+    /* Multicast mDNS TX queued (tx_queued=1) while peer_count==0 & sta_busy=1 MUST keep 36 ms discovery dwell & sweep all 3! */
+    g_now_ms += 10000ULL;
+    assert(nw_wifi_awdl_configure(0, 0u, macA) == 0);
+    yudi_awdl_step();
+    assert(nw_wifi_awdl_configure(1, 1u, macA) == 0);
+    nw_wifi_stats.frames += 60u;
+    uint8_t mdns_eth[64];
+    memset(mdns_eth, 0, sizeof mdns_eth);
+    mdns_eth[0] = 0x33; mdns_eth[1] = 0x33; mdns_eth[2] = 0x00; mdns_eth[3] = 0x00; mdns_eth[4] = 0x00; mdns_eth[5] = 0xfb;
+    memcpy(mdns_eth + 6, macA, 6);
+    mdns_eth[12] = 0x86; mdns_eth[13] = 0xdd;
+    assert(nw_wifi_awdl_tx(mdns_eth, sizeof mdns_eth) == 0);
+    uint32_t mf1 = 0, mf2 = 0, mf3 = 0;
+    int md1 = 0, md2 = 0, md3 = 0;
+    drive_one_roc(0u, &mf1, &md1, 0);
+    assert(nw_wifi_awdl_tx(mdns_eth, sizeof mdns_eth) == 0);
+    nw_wifi_stats.frames += 60u;
+    drive_one_roc(100u, &mf2, &md2, 0);
+    assert(nw_wifi_awdl_tx(mdns_eth, sizeof mdns_eth) == 0);
+    nw_wifi_stats.frames += 60u;
+    drive_one_roc(100u, &mf3, &md3, 0);
+    assert(mf1 == 5745u && mf2 == 5220u && mf3 == 2437u);
+    assert(md1 == 36 && md2 == 36 && md3 == 36);
+
+    /* Case 2: Regulatory & non-social en0 isolation (negative tests) */
+    /* 2a. cc="CN" with en0 on Ch 44 (5220) -> strictly [5745, 2437], NEVER 5220 */
+    g_now_ms += 10000ULL;
+    memcpy(g_mock_cc, "CN", 3);
+    g_sta_state = NW_STA_UP;
+    g_sta_home_freq = 5220u;
+    assert(nw_wifi_awdl_configure(0, 0u, macA) == 0);
+    yudi_awdl_step();
+    assert(nw_wifi_awdl_configure(1, 1u, macA) == 0);
+    uint32_t cf1 = 0, cf2 = 0, cf3 = 0;
+    int cd1 = 0, cd2 = 0, cd3 = 0;
+    drive_one_roc(0u, &cf1, &cd1, 0);
+    drive_one_roc(1000u, &cf2, &cd2, 0);
+    drive_one_roc(1000u, &cf3, &cd3, 0);
+    assert(cf1 == 5745u && cf2 == 2437u && cf3 == 5745u);
+
+    /* 2b. cc="DE" (EU) with en0 on Ch 149 (5745) -> strictly [5220, 2437], NEVER 5745 */
+    g_now_ms += 10000ULL;
+    memcpy(g_mock_cc, "DE", 3);
+    g_sta_home_freq = 5745u;
+    drive_one_roc(1000u, &cf1, &cd1, 0);
+    drive_one_roc(1000u, &cf2, &cd2, 0);
+    drive_one_roc(1000u, &cf3, &cd3, 0);
+    assert(cf1 == 5220u && cf2 == 2437u && cf3 == 5220u);
+
+    /* 2c. cc="US" with non-social en0 on Ch 36 (5180) -> [5220, 5745, 2437], NEVER 5180 */
+    g_now_ms += 10000ULL;
+    memcpy(g_mock_cc, "US", 3);
+    g_sta_home_freq = 5180u;
+    drive_one_roc(1000u, &cf1, &cd1, 0);
+    drive_one_roc(1000u, &cf2, &cd2, 0);
+    drive_one_roc(1000u, &cf3, &cd3, 0);
+    assert(cf1 == 5220u && cf2 == 5745u && cf3 == 2437u);
+
+    /* 2d. Standalone (NW_STA_IDLE) on cc="US" -> [5220, 5745, 2437] */
+    g_now_ms += 10000ULL;
+    g_sta_state = NW_STA_IDLE;
+    g_sta_home_freq = 5745u;
+    assert(nw_wifi_awdl_configure(0, 0u, macA) == 0);
+    yudi_awdl_step();
+    assert(nw_wifi_awdl_configure(1, 1u, macA) == 0);
+    drive_one_roc(0u, &cf1, &cd1, 0);
+    drive_one_roc(100u, &cf2, &cd2, 0);
+    drive_one_roc(100u, &cf3, &cd3, 0);
+    assert(cf1 == 5220u && cf2 == 5745u && cf3 == 2437u);
+
+    /* 2e. WifiAwdlCore.h COUNTRY_CODE("US") pattern via nw_wifi_awdl_set_chanseq (custom_chanseq=true) + en0=5745 */
+    g_now_ms += 10000ULL;
+    g_sta_state = NW_STA_UP;
+    g_sta_home_freq = 5745u;
+    const uint16_t us_core_seq[16] = { 5220, 0, 5745, 0, 0, 0, 0, 0, 2437, 0, 5745, 0, 0, 0, 0, 0 };
+    assert(nw_wifi_awdl_set_chanseq(us_core_seq, 16u) == 0);
+    drive_one_roc(1000u, &cf1, &cd1, 0);
+    drive_one_roc(1000u, &cf2, &cd2, 0);
+    drive_one_roc(1000u, &cf3, &cd3, 0);
+    assert(cf1 == 5745u && cf2 == 5220u && cf3 == 2437u);
+
+    /* Case 3: Explicit custom_chanseq whitelist, ROC failure non-livelock, and peer-expiry reset */
+    /* 3a. 1-channel custom_chanseq (all 2437) with en0=5745 -> strictly [2437] */
+    uint16_t only_ch6[16];
+    for (int i = 0; i < 16; i++) only_ch6[i] = 2437u;
+    assert(nw_wifi_awdl_set_chanseq(only_ch6, 16u) == 0);
+    drive_one_roc(1000u, &cf1, &cd1, 0);
+    drive_one_roc(1000u, &cf2, &cd2, 0);
+    assert(cf1 == 2437u && cf2 == 2437u);
+
+    /* 3b. 2-channel custom_chanseq ({5180, 2437}) with en0=5745 -> strictly [5180, 2437], zero 5745 leak */
+    uint16_t two_ch[16] = { 5180, 0, 2437, 0, 5180, 0, 2437, 0, 5180, 0, 2437, 0, 5180, 0, 2437, 0 };
+    assert(nw_wifi_awdl_set_chanseq(two_ch, 16u) == 0);
+    drive_one_roc(1000u, &cf1, &cd1, 0);
+    drive_one_roc(1000u, &cf2, &cd2, 0);
+    drive_one_roc(1000u, &cf3, &cd3, 0);
+    assert(cf1 == 5180u && cf2 == 2437u && cf3 == 5180u);
+
+    /* 3c. Transient remain_on_channel failure (-EINVAL) on cands[0] (5745) -> next ROC advances to cands[1] (5220) */
+    assert(nw_wifi_awdl_set_chanseq(us_core_seq, 16u) == 0);
+    g_mock_roc_fail_once_freq = 5745u;
+    int rocs_before_err = g_roc_calls;
+    g_now_ms += 1000u;
+    yudi_awdl_step();
+    assert(g_roc_calls == rocs_before_err && g_mock_roc_fail_once_freq == 0u);
+    drive_one_roc(1000u, &cf1, &cd1, 0);
+    assert(cf1 == 5220u);
+
+    /* 3d. Ingest Ch 149 Apple Master PSF (peer_count 0 -> 1), verify synced AW slot tracking, then expire peer (1 -> 0)
+     * while disc_sweep_idx != 0 -> first post-expiry recovery ROC probes 5745u! */
+    struct nw_awdl_proto *peer = (struct nw_awdl_proto *)calloc(1u, sizeof(*peer));
+    assert(peer != NULL);
+    nw_awdl_proto_init(peer, peer_mac, g_now_ms);
+    nw_awdl_proto_set_country(peer, "US");
+    peer->election.self_metric = 120u;
+    peer->election.master_metric = 120u;
+    nw_awdl_proto_set_enabled(peer, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    uint8_t psf[512];
+    size_t psf_len = 0u;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms, psf, sizeof psf, &psf_len) == 0 && psf_len > 24u);
+    /* Inject PSF so mgmt_rx ingests it */
+    yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45);
+    g_now_ms += 10u;
+    yudi_awdl_step();
+    struct nw_wifi_awdl_status st;
+    nw_wifi_awdl_status_get(&st);
+    assert(st.peer_count == 1u);
+    /* Cancel any active ROC and expire peer (+5500 ms -> peer_count 1 -> 0) */
+    if (g_roc_calls > 0) {
+        yudi_awdl_roc_expired();
+    }
+    g_now_ms += 5500ULL;
+    yudi_awdl_step();
+    nw_wifi_awdl_status_get(&st);
+    assert(st.peer_count == 0u);
+    /* First post-expiry recovery ROC MUST start at cands[0] == 5745u (disc_sweep_idx reset to 0) */
+    if (g_last_roc_freq != 5745u) {
+        /* If step above already started a ROC on expiry, it must have been 5745u */
+        assert(g_last_roc_freq == 5745u);
+    }
+    yudi_awdl_roc_expired();
+    drive_one_roc(1000u, &cf2, &cd2, 0);
+    assert(cf2 == 5220u);
+
+    free(peer);
+    puts("T_C7D_DISCOVERY_SWEEP_PASS");
+    return 0;
+}
+"""
+        out = run_full_proto_harness(body, "t_c7d_disc_sweep")
+        self.assertIn("T_C7D_DISCOVERY_SWEEP_PASS", out)
 
 
 if __name__ == "__main__":

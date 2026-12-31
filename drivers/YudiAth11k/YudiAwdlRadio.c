@@ -224,6 +224,7 @@ struct yudi_awdl_runtime {
     uint64_t sta_busy_until_ms;
     uint64_t discovery_boost_until_ms;
     uint64_t discovery_boost_cooldown_until_ms;
+    uint32_t disc_sweep_idx;
 
     /* Heap-backed 64-entry STA reinject dedup table (zero static .bss!) */
     struct yudi_awdl_sta_seen sta_seen[YUDI_AWDL_STA_SEEN_SLOTS];
@@ -1253,6 +1254,7 @@ int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_ov
         }
         nw_awdl_proto_set_enabled(&rt->proto, true, oper_mode ? oper_mode : NW_AWDL_OPER_MODE_AUTO, now_ms);
         nw_awdl_rx_ring_set_enabled(&rt->mgmt_rx, true);
+        rt->disc_sweep_idx = 0u;
         rt->cancel_req = (mac_changed && rt->roc_active) ? 1 : 0;
         if (now_ms >= rt->discovery_boost_cooldown_until_ms) {
             rt->discovery_boost_until_ms = now_ms + YUDI_AWDL_DISC_BOOST_MS;
@@ -1279,6 +1281,7 @@ int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_ov
             rt->cancel_req = 1;
         }
         rt->roc_ready = 0;
+        rt->disc_sweep_idx = 0u;
         rt->hwdp_xfer_hold_until_ms = 0ULL;
         rt->act_head = rt->act_tail = rt->act_count = 0;
         rt->tx_head = rt->tx_tail = rt->tx_count = 0;
@@ -1317,6 +1320,9 @@ int nw_wifi_awdl_set_chanseq(const uint16_t *freqs_mhz, size_t count)
     }
     awdl_lock();
     int rc = nw_awdl_proto_set_chanseq_mhz(&rt->proto, freqs_mhz, count);
+    if (rc == 0) {
+        rt->disc_sweep_idx = 0u;
+    }
     awdl_unlock();
     return rc == 0 ? 0 : -EINVAL;
 }
@@ -2337,6 +2343,91 @@ static void hwdp_tx_step_worker(struct yudi_awdl_runtime *rt, const struct yudi_
     }
 }
 
+static void yudi_awdl_append_unique_freq(uint32_t *arr, unsigned *cnt, unsigned cap, uint32_t freq_mhz)
+{
+    if (freq_mhz == 0u || *cnt >= cap) {
+        return;
+    }
+    for (unsigned i = 0u; i < *cnt; i++) {
+        if (arr[i] == freq_mhz) {
+            return;
+        }
+    }
+    arr[(*cnt)++] = freq_mhz;
+}
+
+static int yudi_awdl_freq_in_list(const uint32_t *arr, unsigned cnt, uint32_t freq_mhz)
+{
+    if (freq_mhz == 0u) {
+        return 0;
+    }
+    for (unsigned i = 0u; i < cnt; i++) {
+        if (arr[i] == freq_mhz) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t yudi_awdl_pick_discovery_freq_locked(const struct yudi_awdl_runtime *rt,
+                                                     uint32_t sta_home_freq,
+                                                     unsigned *out_cnt)
+{
+    uint32_t pool[NW_AWDL_CHANSEQ_LEN];
+    unsigned pool_n = 0u;
+
+    for (unsigned i = 0u; i < NW_AWDL_CHANSEQ_LEN; i++) {
+        uint8_t ch = rt->proto.idle_chanseq[i];
+        if (ch != 0u) {
+            yudi_awdl_append_unique_freq(pool, &pool_n, NW_AWDL_CHANSEQ_LEN, nw_awdl_chan_to_freq(ch));
+        }
+    }
+
+    uint32_t master_freq = nw_awdl_chan_to_freq(nw_awdl_proto_master_channel(&rt->proto));
+    if (rt->proto.custom_chanseq) {
+        if (pool_n == 0u) {
+            for (unsigned i = 0u; i < NW_AWDL_CHANSEQ_LEN; i++) {
+                uint8_t ch = rt->proto.active_chanseq[i];
+                if (ch != 0u) {
+                    yudi_awdl_append_unique_freq(pool, &pool_n, NW_AWDL_CHANSEQ_LEN, nw_awdl_chan_to_freq(ch));
+                }
+            }
+        }
+    } else {
+        yudi_awdl_append_unique_freq(pool, &pool_n, NW_AWDL_CHANSEQ_LEN, master_freq);
+        yudi_awdl_append_unique_freq(pool, &pool_n, NW_AWDL_CHANSEQ_LEN,
+                                     nw_awdl_chan_to_freq(nw_awdl_proto_secondary_channel(&rt->proto)));
+    }
+    if (pool_n == 0u) {
+        yudi_awdl_append_unique_freq(pool, &pool_n, NW_AWDL_CHANSEQ_LEN,
+                                     master_freq ? master_freq : (uint32_t)YUDI_AWDL_SOCIAL_CH149);
+    }
+
+    uint32_t cands[NW_AWDL_CHANSEQ_LEN];
+    unsigned n = 0u;
+    if (yudi_awdl_freq_in_list(pool, pool_n, sta_home_freq)) {
+        yudi_awdl_append_unique_freq(cands, &n, NW_AWDL_CHANSEQ_LEN, sta_home_freq);
+    }
+    if (master_freq >= 5000u && yudi_awdl_freq_in_list(pool, pool_n, master_freq)) {
+        yudi_awdl_append_unique_freq(cands, &n, NW_AWDL_CHANSEQ_LEN, master_freq);
+    }
+    for (unsigned i = 0u; i < pool_n; i++) {
+        if (pool[i] >= 5000u) {
+            yudi_awdl_append_unique_freq(cands, &n, NW_AWDL_CHANSEQ_LEN, pool[i]);
+        }
+    }
+    for (unsigned i = 0u; i < pool_n; i++) {
+        if (pool[i] < 5000u) {
+            yudi_awdl_append_unique_freq(cands, &n, NW_AWDL_CHANSEQ_LEN, pool[i]);
+        }
+    }
+
+    if (out_cnt) {
+        *out_cnt = n;
+    }
+    return cands[rt->disc_sweep_idx % n];
+}
+
 void yudi_awdl_step(void)
 {
     struct yudi_awdl_runtime *rt = __atomic_load_n(&g_awdl, __ATOMIC_ACQUIRE);
@@ -2394,6 +2485,7 @@ void yudi_awdl_step(void)
             nw_awdl_proto_set_country(&rt->proto, cc);
             rt->last_cc[0] = cc[0];
             rt->last_cc[1] = cc[1];
+            rt->disc_sweep_idx = 0u;
             awdl_unlock();
         }
     }
@@ -2478,6 +2570,9 @@ void yudi_awdl_step(void)
             if (cur_master != rt->last_is_master ||
                 rt->proto.peer_count != rt->last_peer_count ||
                 peer_ev != rt->last_peer_events) {
+                if (rt->last_peer_count > 0u && rt->proto.peer_count == 0u) {
+                    rt->disc_sweep_idx = 0u;
+                }
                 fill_status_locked(rt, &st_snap, now_ms);
                 rt->last_is_master = cur_master;
                 rt->last_peer_count = rt->proto.peer_count;
@@ -2852,6 +2947,8 @@ void yudi_awdl_step(void)
         uint32_t next_dwell = YUDI_AWDL_DISC_DWELL_MS;
         int can_start = 0;
         int from_act_freq = 0;
+        int used_disc_sweep = 0;
+        unsigned disc_cand_cnt = 0u;
 
         awdl_lock();
         int tx_queued = (rt->act_count > 0u || rt->tx_count > 0u);
@@ -2862,10 +2959,12 @@ void yudi_awdl_step(void)
         if (rt->act_count > 0u && rt->act_q[rt->act_head].freq_mhz != 0u) {
             next_freq = rt->act_q[rt->act_head].freq_mhz;
             from_act_freq = 1;
+        } else if (rt->proto.peer_count == 0u) {
+            next_freq = yudi_awdl_pick_discovery_freq_locked(rt, sta_up ? sta_st.freq_mhz : 0u, &disc_cand_cnt);
+            used_disc_sweep = 1;
         } else {
             next_freq = nw_awdl_proto_current_freq_mhz(&rt->proto, now_ms);
-            if (next_freq == 0u &&
-                (tx_queued || !rt->proto.has_master_sync || rt->proto.peer_count == 0u)) {
+            if (next_freq == 0u && (tx_queued || !rt->proto.has_master_sync)) {
                 next_freq = nw_awdl_chan_to_freq(nw_awdl_proto_master_channel(&rt->proto));
             }
         }
@@ -2893,7 +2992,7 @@ void yudi_awdl_step(void)
         if (next_freq != 0u && (!rt->have_roc_end ||
             (now_ms >= rt->last_roc_end_ms && (now_ms - rt->last_roc_end_ms) >= min_gap))) {
             can_start = 1;
-            if (tx_queued || escalated) {
+            if (!used_disc_sweep && (tx_queued || escalated)) {
                 uint32_t multi = nw_awdl_proto_multi_slot_dwell_ms(&rt->proto, now_ms, 2u);
                 if (multi > YUDI_AWDL_MAX_BURST_DWELL_MS) {
                     multi = YUDI_AWDL_MAX_BURST_DWELL_MS;
@@ -2916,6 +3015,9 @@ void yudi_awdl_step(void)
             notify_bt = 0;
             bt_cb = 0;
             awdl_lock();
+            if (used_disc_sweep && disc_cand_cnt > 0u) {
+                rt->disc_sweep_idx = (rt->disc_sweep_idx + 1u) % disc_cand_cnt;
+            }
             if (rc == 0) {
                 uint64_t started_ms = awdl_now_ms();
                 rt->roc_active = 1;
