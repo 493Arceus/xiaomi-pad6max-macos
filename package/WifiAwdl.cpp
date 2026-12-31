@@ -41,6 +41,7 @@ extern "C" void sheng_ethernet_awdl_link(bool up);
 extern "C" ifnet_t sheng_ethernet_awdl_ifnet(void);
 extern "C" bool sheng_ethernet_awdl_mac(uint8_t out[6]);
 extern "C" void sheng_ethernet_awdl_post_event(uint32_t code, const void *payload, size_t length);
+extern "C" unsigned sheng_receive_awdl_batch(mbuf_t packets);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" void sheng_wifi_wake(void);
 extern "C" int sheng_awdl_kev_post(struct kev_msg *) __asm__("_kev_post_msg");
@@ -70,6 +71,12 @@ sheng_awdl_ioctl_state *gAwdlState;
 // (POST_PRESENCE_DONE), never the other way round, and no driver call or KPI runs under it.
 IOLock *gAwdlNodeLock;
 sheng_awdl_nodes *gAwdlNodes;
+// Protects AWDL RX spare pool & pending batch chain against sleep/quiesce races.
+IOLock *gAwdlRxLock;
+mbuf_t gAwdlRxSpare;
+mbuf_t gAwdlRxPendingHead;
+mbuf_t gAwdlRxPendingTail;
+unsigned gAwdlRxPendingCount;
 uint32_t gAwdlNodeLogCount;
 constexpr uint32_t kAwdlDiagLogLimit = 64u;
 uint32_t gAwdlLogged[1024 / 32];
@@ -246,23 +253,77 @@ const sheng_awdl_ops kAwdlOps = {
 
 const sheng_awdl_errnos kAwdlErrnos = { EINVAL, EOPNOTSUPP };
 
+void onAwdlRxFlush(void) {
+  mbuf_t head = nullptr;
+  unsigned count = 0;
+  if (gAwdlRxLock) {
+    IOLockLock(gAwdlRxLock);
+    head = gAwdlRxPendingHead;
+    count = gAwdlRxPendingCount;
+    gAwdlRxPendingHead = nullptr;
+    gAwdlRxPendingTail = nullptr;
+    gAwdlRxPendingCount = 0;
+    IOLockUnlock(gAwdlRxLock);
+  } else {
+    head = gAwdlRxPendingHead;
+    count = gAwdlRxPendingCount;
+    gAwdlRxPendingHead = nullptr;
+    gAwdlRxPendingTail = nullptr;
+    gAwdlRxPendingCount = 0;
+  }
+  if (head) {
+    const unsigned delivered = sheng_receive_awdl_batch(head);
+    if (delivered < count) gAwdlRxDrop += (count - delivered);
+  }
+}
+
 void onAwdlRx(const uint8_t *eth, size_t len) {
   if (!eth || len < 14 || len > 1514) { gAwdlRxDrop++; return; }
   ifnet_t ifp = sheng_ethernet_awdl_ifnet();
   if (!ifp) { gAwdlRxDrop++; return; }
 
   constexpr size_t kAlign = 2;
-  // Request a single contiguous cluster (maxchunks=1): passing nullptr lets XNU return
-  // a 2-mbuf chain for medium Ethernet frames (~292-576 B), which previously dropped
-  // multi-chunk packets and black-holed AirDrop pairing/prepair RPCs.
-  unsigned int maxchunks = 1;
+  constexpr unsigned kBatchSize = 64u;
   mbuf_t m = nullptr;
-  if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, &maxchunks, &m) != 0 || !m) {
-    if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, nullptr, &m) != 0 || !m) {
-      gAwdlRxDrop++;
-      return;
+
+  if (gAwdlRxLock) {
+    IOLockLock(gAwdlRxLock);
+    if (gAwdlRxSpare) {
+      m = gAwdlRxSpare;
+      gAwdlRxSpare = mbuf_nextpkt(m);
+      mbuf_setnextpkt(m, nullptr);
+    }
+    IOLockUnlock(gAwdlRxLock);
+  }
+  if (!m) {
+    unsigned int maxchunks = 1;
+    mbuf_t batch = nullptr;
+    if (mbuf_allocpacket_list(kBatchSize, MBUF_DONTWAIT, 2048, &maxchunks, &batch) == 0 && batch) {
+      m = batch;
+      mbuf_t rest = mbuf_nextpkt(batch);
+      mbuf_setnextpkt(m, nullptr);
+      if (rest) {
+        if (gAwdlRxLock) {
+          IOLockLock(gAwdlRxLock);
+          if (!gAwdlRxSpare) {
+            gAwdlRxSpare = rest;
+            rest = nullptr;
+          }
+          IOLockUnlock(gAwdlRxLock);
+        }
+        if (rest) mbuf_freem_list(rest);
+      }
+    } else {
+      maxchunks = 1;
+      if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, &maxchunks, &m) != 0 || !m) {
+        if (mbuf_allocpacket(MBUF_DONTWAIT, len + kAlign, nullptr, &m) != 0 || !m) {
+          gAwdlRxDrop++;
+          return;
+        }
+      }
     }
   }
+
   size_t done = 0;
   bool first = true;
   for (mbuf_t n = m; n; n = mbuf_next(n)) {
@@ -284,18 +345,34 @@ void onAwdlRx(const uint8_t *eth, size_t len) {
     return;
   }
   mbuf_pkthdr_setlen(m, len);
-  mbuf_pkthdr_setrcvif(m, ifp);
-  bpf_tap_in(ifp, DLT_EN10MB, m, nullptr, 0);
-  mbuf_pkthdr_setheader(m, mbuf_data(m));
-  mbuf_adj(m, 14);
-  if (ifnet_input(ifp, m, nullptr) != 0) {
-    gAwdlRxDrop++;
-    return;
+  mbuf_setnextpkt(m, nullptr);
+
+  mbuf_t flushHead = nullptr;
+  unsigned flushCount = 0;
+  if (gAwdlRxLock) {
+    IOLockLock(gAwdlRxLock);
+    if (gAwdlRxPendingTail) mbuf_setnextpkt(gAwdlRxPendingTail, m);
+    else gAwdlRxPendingHead = m;
+    gAwdlRxPendingTail = m;
+    gAwdlRxPendingCount++;
+    gAwdlRxCount++;
+    if (gAwdlRxPendingCount >= kBatchSize) {
+      flushHead = gAwdlRxPendingHead;
+      flushCount = gAwdlRxPendingCount;
+      gAwdlRxPendingHead = nullptr;
+      gAwdlRxPendingTail = nullptr;
+      gAwdlRxPendingCount = 0;
+    }
+    IOLockUnlock(gAwdlRxLock);
+  } else {
+    gAwdlRxCount++;
+    flushHead = m;
+    flushCount = 1;
   }
-  // IOEthernetInterface attaches a host-only Skywalk compat nexus where dlil_input_sync
-  // skips stats sync; increment RX counters explicitly like WifiNet.cpp flush_rx().
-  ifnet_stat_increment_in(ifp, 1, static_cast<uint32_t>(len), 0);
-  gAwdlRxCount++;
+  if (flushHead) {
+    const unsigned delivered = sheng_receive_awdl_batch(flushHead);
+    if (delivered < flushCount) gAwdlRxDrop += (flushCount - delivered);
+  }
 }
 
 void onAwdlStateChanged(const struct nw_wifi_awdl_status *status) {
@@ -366,22 +443,51 @@ int awdlOutput(mbuf_t m) {
   // before ShengEthernet::outputPacket(), so outbound frames are tapped without a
   // duplicate bpf_tap_out() here (same invariant as WifiNet.cpp SHENG_WIFI_ETHERNET).
   if (len >= 14 && len <= 1514) {
-    uint8_t *flat = static_cast<uint8_t *>(IOMallocData(len));
-    if (!flat) {
-      err = ENOMEM;
+    int rc = -22;
+    if (!mbuf_next(m) && mbuf_len(m) == len) {
+      // Fast-path 1: single contiguous mbuf -> zero IOMallocData.
+      rc = nw_wifi_awdl_tx(static_cast<const uint8_t *>(mbuf_data(m)), len);
     } else {
-      if (mbuf_copydata(m, 0, len, flat) == 0) {
-        int rc = nw_wifi_awdl_tx(flat, len);
-        if (rc == 0) {
-          gAwdlTxCount++;
-          if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
-          sheng_wifi_wake();
-          err = 0;
+      // Fast-path 2: <= 8-fragment scatter-gather chain -> zero IOMallocData.
+      yudi_awdl_iov iov[8];
+      size_t iovCnt = 0;
+      size_t iovSum = 0;
+      bool fitsIov = true;
+      for (mbuf_t n = m; n; n = mbuf_next(n)) {
+        const size_t nlen = mbuf_len(n);
+        if (nlen == 0) continue;
+        if (iovCnt >= 8u) {
+          fitsIov = false;
+          break;
+        }
+        iov[iovCnt].base = mbuf_data(n);
+        iov[iovCnt].len = nlen;
+        iovCnt++;
+        iovSum += nlen;
+      }
+      if (fitsIov && iovCnt > 0 && iovSum == len) {
+        rc = nw_wifi_awdl_tx_iov(iov, iovCnt, len);
+      } else {
+        uint8_t *flat = static_cast<uint8_t *>(IOMallocData(len));
+        if (!flat) {
+          err = ENOMEM;
         } else {
-          err = (rc == -22) ? EINVAL : ENOBUFS;
+          if (mbuf_copydata(m, 0, len, flat) == 0) {
+            rc = nw_wifi_awdl_tx(flat, len);
+          }
+          IOFreeData(flat, len);
         }
       }
-      IOFreeData(flat, len);
+    }
+    if (err != ENOMEM) {
+      if (rc == 0) {
+        gAwdlTxCount++;
+        if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
+        sheng_wifi_wake();
+        err = 0;
+      } else {
+        err = (rc == -22) ? EINVAL : ENOBUFS;
+      }
     }
   }
   mbuf_freem(m);
@@ -503,6 +609,7 @@ IOReturn awdlSleepInterest(void *, void *, natural_t message, IOService *, void 
 
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
   if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+  onAwdlRxFlush();
   IOLockLock(gAwdlLock);
   sheng_awdl_handle_sleep(gAwdlState, &kAwdlOps);
   IOLockUnlock(gAwdlLock);
@@ -517,6 +624,7 @@ extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {
 
 extern "C" void sheng_wifi_awdl_radio_power(int on) {
   if (!gAwdlStarted || !gAwdlLock || !gAwdlState) return;
+  if (!on) onAwdlRxFlush();
   IOLockLock(gAwdlLock);
   sheng_awdl_handle_radio_power(gAwdlState, &kAwdlOps, on);
   IOLockUnlock(gAwdlLock);
@@ -578,8 +686,12 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
     memcpy(gAwdlState->mac, ethMac, 6);
   }
 
+  gAwdlRxLock = IOLockAlloc();
+  nw_wifi_awdl_set_rx_flush(onAwdlRxFlush);
   nw_wifi_awdl_set_events(&kAwdlDriverEvents);
   if (!sheng_ethernet_awdl_attach(awdlOutput, awdlIoctlRequest, awdlKernelRequest)) {
+    nw_wifi_awdl_set_rx_flush(nullptr);
+    if (gAwdlRxLock) { IOLockFree(gAwdlRxLock); gAwdlRxLock = nullptr; }
     if (gAwdlNodes) IOFreeData(gAwdlNodes, sizeof(*gAwdlNodes));
     if (gAwdlNodeLock) IOLockFree(gAwdlNodeLock);
     gAwdlNodes = nullptr;

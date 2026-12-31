@@ -46,8 +46,8 @@ int yudi_ath11k_set_awdl_rx_filter(int mode, int rxcfg);
 
 enum {
     YUDI_AWDL_ACT_QUEUE_CAP = 8,
-    YUDI_AWDL_DATA_TX_CAP = 64,
-    YUDI_AWDL_DATA_RX_CAP = 64,
+    YUDI_AWDL_DATA_TX_CAP = 2048,
+    YUDI_AWDL_DATA_RX_CAP = 2048,
     YUDI_AWDL_DATA_DEDUP_SLOTS = 16,
     YUDI_AWDL_ACT_BODY_MAX = NW_AWDL_MAX_FRAME_LEN - NW_IEEE80211_HDR_LEN, /* 1476 B */
     YUDI_AWDL_WMI_INFLIGHT_NORM = 6,
@@ -70,6 +70,41 @@ enum {
     YUDI_AWDL_DWELL_TAIL_GUARD_MS = 6,
     YUDI_AWDL_STA_SEEN_SLOTS = 64,
     YUDI_AWDL_SELF_METRIC = 50,
+    YUDI_AWDL_HWDP_MAX_PEERS = 8,
+    YUDI_AWDL_BA_RX_Q_SLOTS = 8,
+    YUDI_AWDL_HWDP_XFER_HOLD_MS = 8000,
+    YUDI_AWDL_HWDP_TX_INFLIGHT_CAP = 512,
+    YUDI_AWDL_HWDP_TX_BATCH_MAX = 128,
+    YUDI_AWDL_TX_STALE_MS = 500,
+    YUDI_AWDL_TX_DEDUP_TAIL = 64,
+    YUDI_AWDL_HWDP_FAIL_MAX = 3,
+    YUDI_AWDL_HWDP_SWEEP_PERIOD_MS = 4500,
+    YUDI_AWDL_HWDP_SWEEP_DUR_MS = 180,
+    YUDI_AWDL_RXCFG_NO_HWDP = 0x10,
+};
+
+struct yudi_awdl_hwdp_peer {
+    uint8_t used;
+    uint8_t is_vht80;
+    uint8_t nss;
+    uint8_t ba_tx_ok;
+    uint8_t ba_rx_ok;
+    uint8_t ba_attempts;
+    uint8_t ba_tx_token;
+    uint8_t mac[6];
+    uint64_t ba_attempt_ms;
+};
+
+struct yudi_awdl_ba_rx_event {
+    uint8_t action;
+    uint8_t token;
+    uint8_t tid;
+    uint8_t immediate;
+    uint16_t status;
+    uint16_t win_sz;
+    uint16_t ssn;
+    uint64_t received_ms;
+    uint8_t sa[6];
 };
 
 struct yudi_awdl_sta_seen {
@@ -87,6 +122,7 @@ struct yudi_awdl_act_slot {
 };
 
 struct yudi_awdl_eth_slot {
+    uint64_t queued_ms;
     uint16_t len;
     uint8_t eth[NW_AWDL_MAX_ETH_FRAME];
 };
@@ -167,38 +203,74 @@ struct yudi_awdl_runtime {
     struct yudi_awdl_sta_seen sta_seen[YUDI_AWDL_STA_SEEN_SLOTS];
     uint32_t sta_seen_next;
 
-    /* Queues & scratch buffers */
+    /* Queues & scratch buffers (2048-slot TX/RX rings are heap-allocated) */
     struct yudi_awdl_act_slot act_q[YUDI_AWDL_ACT_QUEUE_CAP];
     unsigned act_head;
     unsigned act_tail;
     unsigned act_count;
 
-    struct yudi_awdl_eth_slot tx_q[YUDI_AWDL_DATA_TX_CAP];
+    struct yudi_awdl_eth_slot *tx_q;
     unsigned tx_head;
     unsigned tx_tail;
     unsigned tx_count;
 
-    struct yudi_awdl_eth_slot rx_q[YUDI_AWDL_DATA_RX_CAP];
+    struct yudi_awdl_eth_slot *rx_q;
     unsigned rx_head;
     unsigned rx_tail;
     unsigned rx_count;
+
+    /* HWDP VHT80 + ADDBA state & telemetry */
+    int hwdp_active;
+    uint32_t hwdp_freq;
+    uint8_t hwdp_bw;
+    uint32_t hwdp_fail_streak;
+    uint64_t hwdp_xfer_hold_until_ms;
+    uint64_t hwdp_last_sweep_ms;
+    uint64_t hwdp_sweep_until_ms;
+    uint64_t last_data_ms;
+    volatile int hwdp_bmiss_pending;
+    volatile uint32_t hwdp_bmiss_cnt;
+    volatile uint32_t tx_dp_inflight;
+    uint64_t tx_dp_last_submit_ms;
+    uint32_t hwdp_tx_ok;
+    uint32_t hwdp_tx_err;
+    volatile uint32_t hwdp_compl_ok;
+    volatile uint32_t hwdp_compl_fail;
+    volatile int hwdp_compl_last_status;
+    uint32_t ba_req_rx;
+    uint32_t ba_resp_tx;
+    uint32_t ba_req_tx;
+    uint32_t ba_resp_rx;
+    uint32_t tx_stale_drop;
+    uint32_t tx_retrans_dedup;
+    uint8_t ba_next_token;
+    struct yudi_awdl_hwdp_peer hwdp_peers[YUDI_AWDL_HWDP_MAX_PEERS];
+    struct yudi_awdl_ba_rx_event ba_rx_q[YUDI_AWDL_BA_RX_Q_SLOTS];
+    unsigned ba_rx_head;
+    unsigned ba_rx_tail;
+    unsigned ba_rx_count;
 
     struct yudi_awdl_rx_dedup rx_dedup[YUDI_AWDL_DATA_DEDUP_SLOTS];
     uint8_t rx_dedup_next;
 
     uint8_t tx_dot11[NW_AWDL_MAX_DOT11_DATA_FRAME + 32];
+    uint8_t rx_dot11[NW_AWDL_MAX_DOT11_DATA_FRAME + 32];
     uint8_t act_frame[NW_AWDL_MAX_FRAME_LEN];
     uint8_t rx_eth[1536];
 };
 
-/* Minimal static footprint (~64 bytes total) to protect 16K XNU __DATA ceiling. */
+/* Minimal static footprint (< 128 bytes total) to protect 16K XNU __DATA ceiling. */
 static volatile uint32_t g_awdl_lock;
 static struct yudi_awdl_runtime *g_awdl;
 static struct nw_wifi_awdl_events g_ev;
 static volatile int g_awdl_rxcfg;
 static volatile int g_awdl_active;
 static volatile int g_awdl_p2p_vdev_id = -1;
+static volatile int g_awdl_hwdp_vdev_id = -1;
 static volatile uint32_t g_awdl_active_roc_freq;
+static const struct yudi_awdl_hw_dp_ops *g_hwdp_ops;
+static void *g_hwdp_ctx;
+static void (*g_rx_flush_fn)(void);
 
 static inline void awdl_lock(void)
 {
@@ -238,6 +310,18 @@ static struct yudi_awdl_runtime *yudi_awdl_rt_ensure(void)
         return 0;
     }
     memset(rt, 0, sizeof(*rt));
+    rt->tx_q = (struct yudi_awdl_eth_slot *)lx_plat->alloc(sizeof(*rt->tx_q) * YUDI_AWDL_DATA_TX_CAP);
+    rt->rx_q = (struct yudi_awdl_eth_slot *)lx_plat->alloc(sizeof(*rt->rx_q) * YUDI_AWDL_DATA_RX_CAP);
+    if (!rt->tx_q || !rt->rx_q) {
+        if (lx_plat->free) {
+            if (rt->tx_q) lx_plat->free(rt->tx_q);
+            if (rt->rx_q) lx_plat->free(rt->rx_q);
+            lx_plat->free(rt);
+        }
+        return 0;
+    }
+    memset(rt->tx_q, 0, sizeof(*rt->tx_q) * YUDI_AWDL_DATA_TX_CAP);
+    memset(rt->rx_q, 0, sizeof(*rt->rx_q) * YUDI_AWDL_DATA_RX_CAP);
     rt->p2p_vdev_id = -1;
     rt->last_cc[0] = 'X';
     rt->last_cc[1] = 'X';
@@ -258,6 +342,8 @@ static struct yudi_awdl_runtime *yudi_awdl_rt_ensure(void)
     struct yudi_awdl_runtime *expected = 0;
     if (!__atomic_compare_exchange_n(&g_awdl, &expected, rt, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
         if (lx_plat->free) {
+            lx_plat->free(rt->tx_q);
+            lx_plat->free(rt->rx_q);
             lx_plat->free(rt);
         }
         return expected;
@@ -447,8 +533,14 @@ static void fill_status_locked(const struct yudi_awdl_runtime *rt, struct nw_wif
     out->tx_data = rt->proto.stats.tx_data;
     out->rx_data = rt->proto.stats.rx_data;
     out->rx_dropped = rt->proto.stats.rx_data_dropped;
-    const uint8_t *seq = out->escalated ? rt->proto.active_chanseq : rt->proto.idle_chanseq;
-    memcpy(out->chanseq, seq, NW_AWDL_CHANSEQ_LEN);
+    if (rt->proto.hwdp_5g_lock) {
+        for (uint8_t i = 0; i < NW_AWDL_CHANSEQ_LEN; i++) {
+            out->chanseq[i] = nw_awdl_freq_to_chan(nw_awdl_proto_slot_freq_mhz(&rt->proto, i, now_ms));
+        }
+    } else {
+        const uint8_t *seq = out->escalated ? rt->proto.active_chanseq : rt->proto.idle_chanseq;
+        memcpy(out->chanseq, seq, NW_AWDL_CHANSEQ_LEN);
+    }
 
     uint8_t count = 0;
     for (uint8_t i = 0; i < NW_AWDL_MAX_PEERS && count < NW_WIFI_AWDL_MAX_PEERS; i++) {
@@ -469,9 +561,10 @@ static void fill_status_locked(const struct yudi_awdl_runtime *rt, struct nw_wif
     out->peer_count = count;
 }
 
-static int data_rx_is_dup_locked(struct yudi_awdl_runtime *rt, const uint8_t *dot11, size_t len)
+static int data_rx_is_dup_locked(struct yudi_awdl_runtime *rt, const uint8_t *dot11, size_t len, int path_tag)
 {
-    if (len < 24u) {
+    if (len < 24u || path_tag == 4) {
+        /* path_tag == 4 is a 2nd+ subframe of a REO hardware-split A-MSDU sharing seq_ctrl. */
         return 0;
     }
     uint16_t fc = (uint16_t)(dot11[0] | ((uint16_t)dot11[1] << 8));
@@ -484,12 +577,21 @@ static int data_rx_is_dup_locked(struct yudi_awdl_runtime *rt, const uint8_t *do
         }
     }
     const uint8_t *sa = dot11 + 10;
+    int slot_idx = -1;
     for (uint8_t i = 0; i < YUDI_AWDL_DATA_DEDUP_SLOTS; i++) {
         struct yudi_awdl_rx_dedup *e = &rt->rx_dedup[i];
-        if (e->valid && e->sc == sc && e->tid == tid && memcmp(e->sa, sa, 6) == 0) {
+        if (e->valid && e->tid == tid && memcmp(e->sa, sa, 6) == 0) {
+            slot_idx = (int)i;
+            break;
+        }
+    }
+    if (slot_idx >= 0) {
+        if (rt->rx_dedup[slot_idx].sc == sc) {
             rt->data_dedup_drops++;
             return 1;
         }
+        rt->rx_dedup[slot_idx].sc = sc;
+        return 0;
     }
     struct yudi_awdl_rx_dedup *slot = &rt->rx_dedup[rt->rx_dedup_next % YUDI_AWDL_DATA_DEDUP_SLOTS];
     rt->rx_dedup_next = (uint8_t)((rt->rx_dedup_next + 1u) % YUDI_AWDL_DATA_DEDUP_SLOTS);
@@ -511,13 +613,152 @@ static void enqueue_rx_eth_locked(struct yudi_awdl_runtime *rt, const uint8_t *e
         return;
     }
     struct yudi_awdl_eth_slot *s = &rt->rx_q[rt->rx_tail];
+    s->queued_ms = now_ms;
     s->len = (uint16_t)len;
     memcpy(s->eth, eth, len);
     rt->rx_tail = (rt->rx_tail + 1u) % YUDI_AWDL_DATA_RX_CAP;
     rt->rx_count++;
     rt->proto.stats.rx_data++;
+    rt->last_data_ms = now_ms ? now_ms : 1ULL;
+    if ((eth[0] & 1u) == 0u && rt->proto.peer_count > 0u) {
+        if (rt->hwdp_xfer_hold_until_ms < now_ms + YUDI_AWDL_HWDP_XFER_HOLD_MS) {
+            rt->hwdp_xfer_hold_until_ms = now_ms + YUDI_AWDL_HWDP_XFER_HOLD_MS;
+        }
+    }
     nw_awdl_proto_touch_peer(&rt->proto, eth + 6, now_ms);
     (void)nw_awdl_proto_note_rx_eth(&rt->proto, eth, len, now_ms);
+}
+
+static int ba_rx_try_ingest(struct yudi_awdl_runtime *rt, const uint8_t *frame, size_t len)
+{
+    if (!rt || !frame || len < 27u) {
+        return 0;
+    }
+    uint16_t fc = (uint16_t)(frame[0] | ((uint16_t)frame[1] << 8));
+    if ((fc & 0x00fcu) != 0x00d0u || frame[24] != 3u) {
+        return 0; /* Not WLAN_CATEGORY_BACK Action */
+    }
+    uint64_t now_ms = awdl_now_ms();
+    awdl_lock();
+    if (!rt->proto.enabled || memcmp(frame + 4, rt->proto.self_mac, 6) != 0) {
+        awdl_unlock();
+        return 0;
+    }
+    uint8_t act = frame[25];
+    if ((act == 0u || act == 1u) && len >= 33u && rt->ba_rx_count < YUDI_AWDL_BA_RX_Q_SLOTS) {
+        struct yudi_awdl_ba_rx_event *ev = &rt->ba_rx_q[rt->ba_rx_tail];
+        memset(ev, 0, sizeof *ev);
+        ev->action = act;
+        ev->token = frame[26];
+        ev->received_ms = now_ms;
+        unsigned bap_off = (act == 0u) ? 27u : 29u;
+        uint16_t bap = (uint16_t)(frame[bap_off] | ((uint16_t)frame[bap_off + 1u] << 8));
+        ev->immediate = (bap & 2u) ? 1u : 0u;
+        if (act == 1u) {
+            ev->status = (uint16_t)(frame[27] | ((uint16_t)frame[28] << 8));
+        }
+        ev->tid = (uint8_t)((bap >> 2) & 0x0fu);
+        ev->win_sz = (uint16_t)((bap >> 6) & 0x3ffu);
+        if (act == 0u) {
+            uint16_t ssc = (uint16_t)(frame[31] | ((uint16_t)frame[32] << 8));
+            ev->ssn = (uint16_t)(ssc >> 4);
+            rt->ba_req_rx++;
+            if (rt->hwdp_xfer_hold_until_ms < now_ms + YUDI_AWDL_HWDP_XFER_HOLD_MS) {
+                rt->hwdp_xfer_hold_until_ms = now_ms + YUDI_AWDL_HWDP_XFER_HOLD_MS;
+            }
+            rt->last_data_ms = now_ms ? now_ms : 1ULL;
+        }
+        memcpy(ev->sa, frame + 10, 6);
+        rt->ba_rx_tail = (rt->ba_rx_tail + 1u) % YUDI_AWDL_BA_RX_Q_SLOTS;
+        rt->ba_rx_count++;
+    }
+    awdl_unlock();
+    return 1;
+}
+
+static int awdl_is_llc_snap_hdr(const uint8_t *llc, size_t avail)
+{
+    if (avail < NW_AWDL_LLC_LEN || llc[0] != 0xaau || llc[1] != 0xaau || llc[2] != 0x03u) {
+        return 0;
+    }
+    if (llc[3] == 0x00u && llc[4] == 0x17u && llc[5] == 0xf2u && llc[6] == 0x08u && llc[7] == 0x00u) {
+        return 1;
+    }
+    return (llc[3] == 0x00u && llc[4] == 0x00u && (llc[5] == 0x00u || llc[5] == 0xf8u)) ? 1 : 0;
+}
+
+/* ---- HWDP Registration & Lock-Free Hooks ---- */
+
+void yudi_awdl_register_hw_dp(const struct yudi_awdl_hw_dp_ops *ops, void *hw_ctx)
+{
+    __atomic_store_n(&g_hwdp_ctx, hw_ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_hwdp_ops, ops, __ATOMIC_RELEASE);
+}
+
+void yudi_awdl_set_hwdp_vdev_id(int vdev_id)
+{
+    __atomic_store_n(&g_awdl_hwdp_vdev_id, vdev_id, __ATOMIC_RELEASE);
+}
+
+int yudi_awdl_is_hwdp_vdev(uint32_t vdev_id)
+{
+    int vid = __atomic_load_n(&g_awdl_hwdp_vdev_id, __ATOMIC_ACQUIRE);
+    return (vid >= 0 && (uint32_t)vid == vdev_id) ? 1 : 0;
+}
+
+void yudi_awdl_hw_dp_tx_compl_hook(int status_code)
+{
+    struct yudi_awdl_runtime *rt = __atomic_load_n(&g_awdl, __ATOMIC_ACQUIRE);
+    if (!rt) {
+        return;
+    }
+    uint32_t cur = __atomic_load_n(&rt->tx_dp_inflight, __ATOMIC_ACQUIRE);
+    while (cur > 0u) {
+        if (__atomic_compare_exchange_n(&rt->tx_dp_inflight, &cur, cur - 1u, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            break;
+        }
+    }
+    __atomic_store_n(&rt->hwdp_compl_last_status, status_code, __ATOMIC_RELAXED);
+    if (status_code == 0) {
+        __atomic_fetch_add(&rt->hwdp_compl_ok, 1u, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&rt->hwdp_compl_fail, 1u, __ATOMIC_RELAXED);
+    }
+}
+
+void yudi_awdl_hw_dp_bmiss_hook(void)
+{
+    struct yudi_awdl_runtime *rt = __atomic_load_n(&g_awdl, __ATOMIC_ACQUIRE);
+    if (!rt) {
+        return;
+    }
+    __atomic_fetch_add(&rt->hwdp_bmiss_cnt, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&rt->hwdp_bmiss_pending, 1, __ATOMIC_RELEASE);
+}
+
+int yudi_awdl_hwdp_busy(void)
+{
+    if (!__atomic_load_n(&g_awdl_active, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    struct yudi_awdl_runtime *rt = __atomic_load_n(&g_awdl, __ATOMIC_ACQUIRE);
+    if (!rt || !__atomic_load_n(&rt->hwdp_active, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    if (__atomic_load_n(&rt->tx_dp_inflight, __ATOMIC_RELAXED) > 0u ||
+        __atomic_load_n(&rt->tx_count, __ATOMIC_RELAXED) > 0u ||
+        __atomic_load_n(&rt->rx_count, __ATOMIC_RELAXED) > 0u) {
+        return 1;
+    }
+    uint64_t now_ms = awdl_now_ms();
+    uint64_t last_d = __atomic_load_n(&rt->last_data_ms, __ATOMIC_RELAXED);
+    return (last_d && now_ms >= last_d && (now_ms - last_d) <= 250ULL) ? 1 : 0;
+}
+
+void nw_wifi_awdl_set_rx_flush(void (*flush_fn)(void))
+{
+    __atomic_store_n(&g_rx_flush_fn, flush_fn, __ATOMIC_RELEASE);
 }
 
 /* ---- Hooks called from patched ath11k wmi.c / mac.c / dp_rx.c ---- */
@@ -635,6 +876,9 @@ int yudi_awdl_wmi_mgmt_rx_hook(const uint8_t *frame, size_t len, uint32_t freq_m
     if (!rt || !__atomic_load_n(&g_awdl_active, __ATOMIC_ACQUIRE)) {
         return 0;
     }
+    if (ba_rx_try_ingest(rt, frame, len)) {
+        return 1;
+    }
     if (!nw_awdl_is_action_frame(frame, len)) {
         return 0;
     }
@@ -656,6 +900,9 @@ int yudi_awdl_dp_rx_dot11_hook(const uint8_t *dot11, size_t len, int8_t rssi, ui
     struct yudi_awdl_runtime *rt = __atomic_load_n(&g_awdl, __ATOMIC_ACQUIRE);
     if (!rt || !__atomic_load_n(&g_awdl_active, __ATOMIC_ACQUIRE) || !dot11 || len < 24u) {
         return 0;
+    }
+    if (ba_rx_try_ingest(rt, dot11, len)) {
+        return 1;
     }
     if (nw_awdl_is_action_frame(dot11, len)) {
         uint64_t ts_us = awdl_now_us();
@@ -683,30 +930,61 @@ int yudi_awdl_dp_rx_dot11_hook(const uint8_t *dot11, size_t len, int8_t rssi, ui
         if (path_tag == 1) rt->rx_rxdma_cnt++;
         else if (path_tag == 2) rt->rx_wbm_cnt++;
         else rt->rx_dp_cnt++;
-        if (data_rx_is_dup_locked(rt, dot11, len)) {
+        if (data_rx_is_dup_locked(rt, dot11, len, path_tag)) {
             awdl_unlock();
             return 1;
         }
         size_t eth_len = 0u;
         int decap_rc = -1;
-        /* Handle WCN6855 NATIVE_WIFI QoS-stripped Data frames (fc=0x0088 with LLC/SNAP at +24). */
+        /* Handle WCN6855 NATIVE_WIFI QoS-stripped Data frames (fc=0x0088 with LLC/SNAP at +24).
+         * D-03: use dedicated rt->rx_dot11 scratch so synchronous RX during hwdp_ensure_peer_worker
+         * can NEVER overwrite an in-flight outbound frame in rt->tx_dot11. */
         if ((fc & 0x0088u) == 0x0088u && (fc & 0x0300u) != 0x0300u && (fc & 0x8000u) == 0u &&
-            len >= 32u && len <= sizeof rt->tx_dot11 &&
+            len >= 32u && len <= sizeof rt->rx_dot11 &&
             dot11[24] == 0xaau && dot11[25] == 0xaau && dot11[26] == 0x03u &&
             !(len >= 34u && dot11[26] == 0xaau && dot11[27] == 0xaau && dot11[28] == 0x03u)) {
-            memcpy(rt->tx_dot11, dot11, len);
-            rt->tx_dot11[0] = (uint8_t)(rt->tx_dot11[0] & ~0x80u);
-            decap_rc = nw_awdl_data_decap(rt->tx_dot11, len, rt->rx_eth, sizeof rt->rx_eth, &eth_len);
+            memcpy(rt->rx_dot11, dot11, len);
+            rt->rx_dot11[0] = (uint8_t)(rt->rx_dot11[0] & ~0x80u);
+            decap_rc = nw_awdl_data_decap(rt->rx_dot11, len, rt->rx_eth, sizeof rt->rx_eth, &eth_len);
         } else {
             decap_rc = nw_awdl_data_decap(dot11, len, rt->rx_eth, sizeof rt->rx_eth, &eth_len);
         }
         if (decap_rc != 0) {
             eth_len = yudi_awdl_data_to_eth(dot11, len, rt->rx_eth, sizeof rt->rx_eth);
         }
-        if (eth_len == 0u) {
-            rt->proto.stats.rx_data_dropped++;
-        } else {
+        if (eth_len > 0u) {
             enqueue_rx_eth_locked(rt, rt->rx_eth, eth_len, now_ms);
+        } else {
+            /* Software QoS A-MSDU multi-subframe extraction (QoS bit 7 set, non-protected). */
+            int amsdu_ok = 0;
+            size_t hdr_len = 24u + ((fc & 0x0080u) ? 2u : 0u) + ((fc & 0x8000u) ? 4u : 0u);
+            if ((fc & 0x4000u) == 0u && (fc & 0x0080u) != 0u && (fc & 0x0300u) == 0u &&
+                len >= hdr_len && (dot11[24] & 0x80u) != 0u &&
+                !awdl_is_llc_snap_hdr(dot11 + hdr_len, len - hdr_len)) {
+                size_t pos = hdr_len;
+                while (pos + 14u + NW_AWDL_LLC_LEN <= len) {
+                    const uint8_t *sub_da = dot11 + pos;
+                    const uint8_t *sub_sa = dot11 + pos + 6u;
+                    size_t sub_len = (size_t)(((uint16_t)dot11[pos + 12u] << 8) | dot11[pos + 13u]);
+                    if (sub_len < NW_AWDL_LLC_LEN || pos + 14u + sub_len > len) {
+                        break;
+                    }
+                    size_t sub_eth_len = 0u;
+                    if (nw_awdl_llc_payload_to_eth(sub_da, sub_sa, dot11 + pos + 14u, sub_len,
+                                                   rt->rx_eth, sizeof rt->rx_eth, &sub_eth_len) == 0) {
+                        enqueue_rx_eth_locked(rt, rt->rx_eth, sub_eth_len, now_ms);
+                        amsdu_ok = 1;
+                    }
+                    size_t step = (14u + sub_len + 3u) & ~((size_t)3u);
+                    if (step == 0u || step > len - pos) {
+                        break;
+                    }
+                    pos += step;
+                }
+            }
+            if (!amsdu_ok) {
+                rt->proto.stats.rx_data_dropped++;
+            }
         }
         awdl_unlock();
         return 1;
@@ -820,13 +1098,15 @@ int nw_wifi_awdl_configure(int enable, uint32_t oper_mode, const uint8_t *mac_ov
         nw_awdl_rx_ring_flush(&rt->mgmt_rx);
         __atomic_store_n(&g_awdl_active, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_awdl_active_roc_freq, 0u, __ATOMIC_RELEASE);
-        if (rt->roc_active) {
+        if (rt->roc_active || rt->hwdp_active) {
             rt->cancel_req = 1;
         }
         rt->roc_ready = 0;
+        rt->hwdp_xfer_hold_until_ms = 0ULL;
         rt->act_head = rt->act_tail = rt->act_count = 0;
         rt->tx_head = rt->tx_tail = rt->tx_count = 0;
         rt->rx_head = rt->rx_tail = rt->rx_count = 0;
+        rt->ba_rx_head = rt->ba_rx_tail = rt->ba_rx_count = 0;
         if (rt->bt_coex_ch6) {
             rt->bt_coex_ch6 = 0;
             notify_bt_off = 1;
@@ -933,6 +1213,62 @@ int nw_wifi_awdl_tx_action(const uint8_t *dst_mac, uint32_t freq_mhz, const uint
     return 0;
 }
 
+static void tx_prune_stale_locked(struct yudi_awdl_runtime *rt, uint64_t now_ms)
+{
+    while (rt->tx_count > 0u) {
+        struct yudi_awdl_eth_slot *head = &rt->tx_q[rt->tx_head];
+        if (head->queued_ms && now_ms >= head->queued_ms &&
+            (now_ms - head->queued_ms) > YUDI_AWDL_TX_STALE_MS) {
+            rt->tx_head = (rt->tx_head + 1u) % YUDI_AWDL_DATA_TX_CAP;
+            rt->tx_count--;
+            rt->tx_stale_drop++;
+        } else {
+            break;
+        }
+    }
+}
+
+static int tx_dedup_ipv6_tcp_locked(struct yudi_awdl_runtime *rt, const uint8_t *eth, size_t len, uint64_t now_ms)
+{
+    /* Unicast IPv6/TCP retransmit dedup across the tail-64 queued frames. */
+    if ((eth[0] & 1u) != 0u || len < 14u + 40u + 20u) {
+        return 0;
+    }
+    if (eth[12] != 0x86u || eth[13] != 0xddu || (eth[14] >> 4) != 6u || eth[20] != 6u) {
+        return 0;
+    }
+    unsigned scan = rt->tx_count < YUDI_AWDL_TX_DEDUP_TAIL ? rt->tx_count : YUDI_AWDL_TX_DEDUP_TAIL;
+    for (unsigned k = 0; k < scan; k++) {
+        unsigned idx = (rt->tx_tail + YUDI_AWDL_DATA_TX_CAP - 1u - k) % YUDI_AWDL_DATA_TX_CAP;
+        struct yudi_awdl_eth_slot *s = &rt->tx_q[idx];
+        if (s->len == (uint16_t)len && s->len >= 74u &&
+            s->eth[12] == 0x86u && s->eth[13] == 0xddu &&
+            (s->eth[14] >> 4) == 6u && s->eth[20] == 6u &&
+            memcmp(s->eth, eth, 6) == 0 &&
+            memcmp(s->eth + 38, eth + 38, 16) == 0 && /* IPv6 dst */
+            memcmp(s->eth + 54, eth + 54, 4) == 0 &&  /* TCP src+dst ports */
+            memcmp(s->eth + 58, eth + 58, 4) == 0 &&  /* TCP seq */
+            s->eth[67] == eth[67]) {                  /* TCP flags */
+            memcpy(s->eth, eth, len);
+            s->queued_ms = now_ms ? now_ms : 1ULL;
+            rt->tx_retrans_dedup++;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void tx_note_enqueued_locked(struct yudi_awdl_runtime *rt, const uint8_t *eth, size_t len, uint64_t now_ms)
+{
+    rt->last_data_ms = now_ms ? now_ms : 1ULL;
+    if ((eth[0] & 1u) == 0u && rt->proto.peer_count > 0u) {
+        if (rt->hwdp_xfer_hold_until_ms < now_ms + YUDI_AWDL_HWDP_XFER_HOLD_MS) {
+            rt->hwdp_xfer_hold_until_ms = now_ms + YUDI_AWDL_HWDP_XFER_HOLD_MS;
+        }
+    }
+    (void)nw_awdl_proto_note_tx_eth(&rt->proto, eth, len, now_ms);
+}
+
 int nw_wifi_awdl_tx(const uint8_t *eth, size_t len)
 {
     if (!eth || len < 14u || len > NW_AWDL_MAX_ETH_FRAME) {
@@ -945,16 +1281,76 @@ int nw_wifi_awdl_tx(const uint8_t *eth, size_t len)
         awdl_unlock();
         return -ENETDOWN;
     }
+    tx_prune_stale_locked(rt, now_ms);
+    if (tx_dedup_ipv6_tcp_locked(rt, eth, len, now_ms)) {
+        tx_note_enqueued_locked(rt, eth, len, now_ms);
+        awdl_unlock();
+        return 0;
+    }
     if (rt->tx_count >= YUDI_AWDL_DATA_TX_CAP) {
         awdl_unlock();
         return -ENOBUFS;
     }
     struct yudi_awdl_eth_slot *slot = &rt->tx_q[rt->tx_tail];
+    slot->queued_ms = now_ms ? now_ms : 1ULL;
     slot->len = (uint16_t)len;
     memcpy(slot->eth, eth, len);
     rt->tx_tail = (rt->tx_tail + 1u) % YUDI_AWDL_DATA_TX_CAP;
     rt->tx_count++;
-    (void)nw_awdl_proto_note_tx_eth(&rt->proto, eth, len, now_ms);
+    tx_note_enqueued_locked(rt, slot->eth, len, now_ms);
+    awdl_unlock();
+    return 0;
+}
+
+int nw_wifi_awdl_tx_iov(const struct yudi_awdl_iov *iov, size_t iov_cnt, size_t total_len)
+{
+    if (!iov || iov_cnt == 0u || total_len < 14u || total_len > NW_AWDL_MAX_ETH_FRAME) {
+        return -EINVAL;
+    }
+    size_t sum = 0u;
+    for (size_t i = 0; i < iov_cnt; i++) {
+        if (iov[i].len > 0u && !iov[i].base) {
+            return -EINVAL;
+        }
+        if (iov[i].len > total_len - sum) {
+            return -EINVAL;
+        }
+        sum += iov[i].len;
+    }
+    if (sum != total_len) {
+        return -EINVAL;
+    }
+    struct yudi_awdl_runtime *rt = __atomic_load_n(&g_awdl, __ATOMIC_ACQUIRE);
+    uint64_t now_ms = awdl_now_ms();
+    awdl_lock();
+    if (!rt || !rt->proto.enabled) {
+        awdl_unlock();
+        return -ENETDOWN;
+    }
+    tx_prune_stale_locked(rt, now_ms);
+    if (rt->tx_count >= YUDI_AWDL_DATA_TX_CAP) {
+        awdl_unlock();
+        return -ENOBUFS;
+    }
+    /* Gather directly into the next ring slot with zero heap allocation. */
+    struct yudi_awdl_eth_slot *slot = &rt->tx_q[rt->tx_tail];
+    size_t off = 0u;
+    for (size_t i = 0; i < iov_cnt; i++) {
+        if (iov[i].len > 0u) {
+            memcpy(slot->eth + off, iov[i].base, iov[i].len);
+            off += iov[i].len;
+        }
+    }
+    if (tx_dedup_ipv6_tcp_locked(rt, slot->eth, total_len, now_ms)) {
+        tx_note_enqueued_locked(rt, slot->eth, total_len, now_ms);
+        awdl_unlock();
+        return 0;
+    }
+    slot->queued_ms = now_ms ? now_ms : 1ULL;
+    slot->len = (uint16_t)total_len;
+    rt->tx_tail = (rt->tx_tail + 1u) % YUDI_AWDL_DATA_TX_CAP;
+    rt->tx_count++;
+    tx_note_enqueued_locked(rt, slot->eth, total_len, now_ms);
     awdl_unlock();
     return 0;
 }
@@ -1010,9 +1406,11 @@ int yudi_awdl_tx_pending(void)
     }
     int pending = 0;
     awdl_lock();
-    if (rt->cancel_req || rt->rx_count > 0u || nw_awdl_rx_ring_count(&rt->mgmt_rx) > 0u) {
+    if (rt->cancel_req || rt->rx_count > 0u || nw_awdl_rx_ring_count(&rt->mgmt_rx) > 0u ||
+        rt->ba_rx_count > 0u || __atomic_load_n(&rt->hwdp_bmiss_pending, __ATOMIC_RELAXED)) {
         pending = 1;
-    } else if (rt->proto.enabled && rt->roc_ready && (rt->act_count > 0u || rt->tx_count > 0u)) {
+    } else if (rt->proto.enabled && (rt->roc_ready || rt->hwdp_active) &&
+               (rt->act_count > 0u || rt->tx_count > 0u)) {
         pending = 1;
     }
     awdl_unlock();
@@ -1031,12 +1429,19 @@ uint32_t nw_wifi_awdl_next_wait_us(uint32_t default_us)
         return default_us;
     }
     uint32_t cap = default_us;
+    uint64_t now_ms = awdl_now_ms();
     awdl_lock();
     if (rt->proto.enabled) {
-        if (rt->roc_active && rt->roc_ready) {
+        uint32_t dp_inf = __atomic_load_n(&rt->tx_dp_inflight, __ATOMIC_RELAXED);
+        int recent_burst = (rt->last_data_ms && now_ms >= rt->last_data_ms && (now_ms - rt->last_data_ms) <= 30ULL);
+        int recent_tail = (rt->last_data_ms && now_ms >= rt->last_data_ms && (now_ms - rt->last_data_ms) <= 250ULL);
+        if (recent_burst || rt->tx_count > 0u || rt->rx_count > 0u || dp_inf > 0u || rt->ba_rx_count > 0u) {
+            if (cap > 250u) cap = 250u;
+        } else if (recent_tail) {
+            if (cap > 1000u) cap = 1000u;
+        } else if ((rt->roc_active && rt->roc_ready) || rt->hwdp_active) {
             if (cap > 2000u) cap = 2000u;
-        } else if (rt->roc_active || rt->act_count > 0u || rt->tx_count > 0u || rt->rx_count > 0u ||
-                   nw_awdl_rx_ring_count(&rt->mgmt_rx) > 0u) {
+        } else if (rt->roc_active || rt->act_count > 0u || nw_awdl_rx_ring_count(&rt->mgmt_rx) > 0u) {
             if (cap > 4000u) cap = 4000u;
         } else if (cap > 8000u) {
             cap = 8000u;
@@ -1116,12 +1521,13 @@ int nw_wifi_awdl_diag_text(char *out, size_t cap)
              "en=%u master=%u cc=%c%c freq=%u vdev=%d rxf=%d rxcfg=%d peers=%u "
              "roc=(s=%u r=%u e=%u) psf=(t=%u r=%u) mif=(t=%u r=%u) "
              "data=(t=%u r=%u d=%u dedup=%u) wmi=(inf=%u ok=%u err=%u st=%u) "
-             "rxpath=(wmi=%u rxdma=%u wbm=%u dp=%u mon=%u/%u) reinj=%u sta_busy=%u",
+             "rxpath=(wmi=%u rxdma=%u wbm=%u dp=%u mon=%u/%u) reinj=%u sta_busy=%u "
+             "hwdp=(on=%u f=%u bw=%u tx=%u/%u c=%u/%u ba=%u/%u/%u/%u stale=%u rdedup=%u bmiss=%u)",
              rt->proto.enabled ? 1u : 0u,
              nw_awdl_proto_is_master(&rt->proto) ? 1u : 0u,
              rt->proto.country_code[0] ? rt->proto.country_code[0] : cc[0],
              rt->proto.country_code[1] ? rt->proto.country_code[1] : cc[1],
-             rt->roc_active ? rt->roc_freq : rt->proto.current_slot_freq_mhz,
+             rt->hwdp_active ? rt->hwdp_freq : (rt->roc_active ? rt->roc_freq : rt->proto.current_slot_freq_mhz),
              rt->p2p_vdev_id,
              rt->rx_filter_mode,
              __atomic_load_n(&g_awdl_rxcfg, __ATOMIC_RELAXED),
@@ -1138,9 +1544,387 @@ int nw_wifi_awdl_diag_text(char *out, size_t cap)
              rt->rx_wmi_cnt, rt->rx_rxdma_cnt, rt->rx_wbm_cnt, rt->rx_dp_cnt,
              rt->rx_mon_ppdu, rt->rx_mon_mpdu,
              __atomic_load_n(&rt->sta_reinj_cnt, __ATOMIC_RELAXED),
-             (diag_now_ms < rt->sta_busy_until_ms) ? 1u : 0u);
+             (diag_now_ms < rt->sta_busy_until_ms) ? 1u : 0u,
+             rt->hwdp_active ? 1u : 0u,
+             rt->hwdp_freq, (unsigned)rt->hwdp_bw,
+             rt->hwdp_tx_ok, rt->hwdp_tx_err,
+             __atomic_load_n(&rt->hwdp_compl_ok, __ATOMIC_RELAXED),
+             __atomic_load_n(&rt->hwdp_compl_fail, __ATOMIC_RELAXED),
+             rt->ba_req_rx, rt->ba_resp_tx, rt->ba_req_tx, rt->ba_resp_rx,
+             rt->tx_stale_drop, rt->tx_retrans_dedup,
+             __atomic_load_n(&rt->hwdp_bmiss_cnt, __ATOMIC_RELAXED));
     awdl_unlock();
     return 0;
+}
+
+static int hwdp_enabled_now(const struct yudi_awdl_runtime *rt)
+{
+    const struct yudi_awdl_hw_dp_ops *ops = __atomic_load_n(&g_hwdp_ops, __ATOMIC_ACQUIRE);
+    int rxcfg = __atomic_load_n(&g_awdl_rxcfg, __ATOMIC_RELAXED);
+    return (ops && ops->sync_vdev && ops->tx_data &&
+            (rxcfg & YUDI_AWDL_RXCFG_NO_HWDP) == 0 &&
+            rt->hwdp_fail_streak < YUDI_AWDL_HWDP_FAIL_MAX) ? 1 : 0;
+}
+
+static void hwdp_teardown_worker(struct yudi_awdl_runtime *rt)
+{
+    const struct yudi_awdl_hw_dp_ops *ops = __atomic_load_n(&g_hwdp_ops, __ATOMIC_ACQUIRE);
+    void *ctx = __atomic_load_n(&g_hwdp_ctx, __ATOMIC_ACQUIRE);
+    int was_active = __atomic_load_n(&rt->hwdp_active, __ATOMIC_ACQUIRE);
+    if (was_active) {
+        __atomic_store_n(&rt->hwdp_active, 0, __ATOMIC_RELEASE);
+        if (ops && ops->teardown) {
+            ops->teardown(ctx);
+        }
+    }
+    awdl_lock();
+    rt->hwdp_freq = 0u;
+    rt->hwdp_bw = 0u;
+    rt->proto.suppress_ch6_in_xfer = false;
+    rt->proto.hwdp_5g_lock = false;
+    memset(rt->hwdp_peers, 0, sizeof rt->hwdp_peers);
+    rt->ba_rx_head = rt->ba_rx_tail = rt->ba_rx_count = 0u;
+    __atomic_store_n(&rt->tx_dp_inflight, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&rt->hwdp_bmiss_pending, 0, __ATOMIC_RELEASE);
+    awdl_unlock();
+}
+
+static struct yudi_awdl_hwdp_peer *hwdp_find_or_alloc_peer(struct yudi_awdl_runtime *rt, const uint8_t mac[6])
+{
+    int free_idx = -1;
+    for (unsigned i = 0; i < YUDI_AWDL_HWDP_MAX_PEERS; i++) {
+        if (rt->hwdp_peers[i].used && memcmp(rt->hwdp_peers[i].mac, mac, 6) == 0) {
+            return &rt->hwdp_peers[i];
+        }
+        if (!rt->hwdp_peers[i].used && free_idx < 0) {
+            free_idx = (int)i;
+        }
+    }
+    if (free_idx < 0) {
+        return 0;
+    }
+    struct yudi_awdl_hwdp_peer *hp = &rt->hwdp_peers[free_idx];
+    memset(hp, 0, sizeof *hp);
+    hp->used = 1u;
+    memcpy(hp->mac, mac, 6);
+    hp->is_vht80 = 1u;
+    hp->nss = 2u;
+    /* Read negotiated VHT80/NSS caps from nw_awdl_proto peer table if available. */
+    awdl_lock();
+    for (unsigned i = 0; i < NW_AWDL_MAX_PEERS; i++) {
+        if (rt->proto.peers[i].in_use && memcmp(rt->proto.peers[i].mac, mac, 6) == 0) {
+            hp->is_vht80 = (rt->proto.peers[i].has_ht_caps &&
+                            !rt->proto.peers[i].has_vht_caps &&
+                            rt->proto.peers[i].chan_width_mhz < 80u) ? 0u : 1u;
+            hp->nss = rt->proto.peers[i].max_nss >= 1u ? rt->proto.peers[i].max_nss : 2u;
+            break;
+        }
+    }
+    awdl_unlock();
+    return hp;
+}
+
+static int hwdp_ensure_peer_worker(struct yudi_awdl_runtime *rt, const struct yudi_awdl_hw_dp_ops *ops,
+                                   void *ctx, const uint8_t peer_mac[6], struct yudi_awdl_hwdp_peer **out_hp)
+{
+    struct yudi_awdl_hwdp_peer *hp = hwdp_find_or_alloc_peer(rt, peer_mac);
+    if (!hp) {
+        return -ENOSPC;
+    }
+    if (out_hp) {
+        *out_hp = hp;
+    }
+    if (ops && ops->ensure_peer) {
+        return ops->ensure_peer(ctx, peer_mac, hp->is_vht80 ? 1 : 0, hp->nss);
+    }
+    return 0;
+}
+
+static void hwdp_send_addba_req(struct yudi_awdl_runtime *rt, const struct yudi_awdl_hw_dp_ops *ops,
+                                void *ctx, struct yudi_awdl_hwdp_peer *hp, uint64_t now_ms)
+{
+    if (!ops || !ops->tx_mgmt) {
+        return;
+    }
+    uint8_t frame[33];
+    uint8_t self_mac[6];
+    uint16_t seq_raw;
+    memset(frame, 0, sizeof frame);
+    awdl_lock();
+    memcpy(self_mac, rt->proto.self_mac, 6);
+    seq_raw = rt->proto.action_seq++;
+    awdl_unlock();
+    frame[0] = 0xd0u;
+    memcpy(frame + 4, hp->mac, 6);
+    memcpy(frame + 10, self_mac, 6);
+    memcpy(frame + 16, yudi_awdl_bssid, 6);
+    uint16_t seq = (uint16_t)((seq_raw & 0x0fffu) << 4);
+    frame[22] = (uint8_t)(seq & 0xffu);
+    frame[23] = (uint8_t)(seq >> 8);
+    uint8_t token = ++rt->ba_next_token;
+    if (token == 0u) token = ++rt->ba_next_token;
+    /* Category=3 (BACK), Action=0 (ADDBA_REQ), dialog token, BAP(amsdu=1, imm=1, tid=0, win=64), timeout=0, ssn=0 */
+    uint16_t bap = (uint16_t)(1u | (1u << 1) | (0u << 2) | (64u << 6));
+    frame[24] = 3u;
+    frame[25] = 0u;
+    frame[26] = token;
+    frame[27] = (uint8_t)(bap & 0xffu);
+    frame[28] = (uint8_t)(bap >> 8);
+    frame[29] = 0u;
+    frame[30] = 0u;
+    frame[31] = 0u;
+    frame[32] = 0u;
+    if (ops->tx_mgmt(ctx, frame, sizeof frame, 0) == 0) {
+        hp->ba_tx_token = token;
+        hp->ba_attempts++;
+        hp->ba_attempt_ms = now_ms ? now_ms : 1ULL;
+        awdl_lock();
+        rt->ba_req_tx++;
+        awdl_unlock();
+    }
+}
+
+static void hwdp_process_ba_worker(struct yudi_awdl_runtime *rt, const struct yudi_awdl_hw_dp_ops *ops,
+                                   void *ctx, uint64_t now_ms)
+{
+    for (unsigned n = 0; n < YUDI_AWDL_BA_RX_Q_SLOTS; n++) {
+        struct yudi_awdl_ba_rx_event ev;
+        int have = 0;
+        awdl_lock();
+        if (rt->ba_rx_count > 0u) {
+            ev = rt->ba_rx_q[rt->ba_rx_head];
+            rt->ba_rx_head = (rt->ba_rx_head + 1u) % YUDI_AWDL_BA_RX_Q_SLOTS;
+            rt->ba_rx_count--;
+            have = 1;
+        }
+        awdl_unlock();
+        if (!have) {
+            break;
+        }
+        struct yudi_awdl_hwdp_peer *hp = 0;
+        if (ev.action == 0u) {
+            /* ADDBA_REQ: ensure peer + setup hardware RX BA + reply ADDBA_RESP */
+            int rc = hwdp_ensure_peer_worker(rt, ops, ctx, ev.sa, &hp);
+            uint16_t win = (ev.win_sz == 0u || ev.win_sz > 64u) ? 64u : ev.win_sz;
+            if (rc == 0 && ops && ops->setup_rx_ba) {
+                rc = ops->setup_rx_ba(ctx, ev.sa, ev.tid & 0x0fu, win, ev.ssn);
+            }
+            if (ops && ops->tx_mgmt) {
+                uint8_t resp[33];
+                uint8_t self_mac[6];
+                uint16_t seq_raw;
+                memset(resp, 0, sizeof resp);
+                awdl_lock();
+                memcpy(self_mac, rt->proto.self_mac, 6);
+                seq_raw = rt->proto.action_seq++;
+                awdl_unlock();
+                resp[0] = 0xd0u;
+                memcpy(resp + 4, ev.sa, 6);
+                memcpy(resp + 10, self_mac, 6);
+                memcpy(resp + 16, yudi_awdl_bssid, 6);
+                uint16_t seq = (uint16_t)((seq_raw & 0x0fffu) << 4);
+                resp[22] = (uint8_t)(seq & 0xffu);
+                resp[23] = (uint8_t)(seq >> 8);
+                uint16_t status = (rc == 0) ? 0u : 37u;
+                uint16_t bap = (uint16_t)(1u | (ev.immediate ? 2u : 0u) | ((ev.tid & 0x0fu) << 2) | ((win & 0x3ffu) << 6));
+                resp[24] = 3u;
+                resp[25] = 1u;
+                resp[26] = ev.token;
+                resp[27] = (uint8_t)(status & 0xffu);
+                resp[28] = (uint8_t)(status >> 8);
+                resp[29] = (uint8_t)(bap & 0xffu);
+                resp[30] = (uint8_t)(bap >> 8);
+                resp[31] = 0u;
+                resp[32] = 0u;
+                if (ops->tx_mgmt(ctx, resp, sizeof resp, 0) == 0 && rc == 0) {
+                    awdl_lock();
+                    rt->ba_resp_tx++;
+                    awdl_unlock();
+                    if (hp) {
+                        hp->ba_rx_ok = 1u;
+                    }
+                }
+            }
+        } else if (ev.action == 1u) {
+            /* ADDBA_RESP */
+            hp = hwdp_find_or_alloc_peer(rt, ev.sa);
+            if (hp && ev.status == 0u) {
+                hp->ba_tx_ok = 1u;
+                awdl_lock();
+                rt->ba_resp_rx++;
+                awdl_unlock();
+            }
+        }
+    }
+
+    /* Proactively send ADDBA_REQ (up to 5 retries, 400 ms apart) & lock 16/16 5 GHz slots once TX+RX BA live. */
+    int both_ba_live = 0;
+    for (unsigned i = 0; i < YUDI_AWDL_HWDP_MAX_PEERS; i++) {
+        struct yudi_awdl_hwdp_peer *hp = &rt->hwdp_peers[i];
+        if (!hp->used) {
+            continue;
+        }
+        if (!hp->ba_tx_ok && hp->ba_attempts < 5u &&
+            (hp->ba_attempt_ms == 0ULL || (now_ms >= hp->ba_attempt_ms && (now_ms - hp->ba_attempt_ms) >= 400ULL))) {
+            hwdp_send_addba_req(rt, ops, ctx, hp, now_ms);
+        }
+        if (hp->ba_tx_ok && hp->ba_rx_ok) {
+            both_ba_live = 1;
+        }
+    }
+    awdl_lock();
+    rt->proto.hwdp_5g_lock = both_ba_live ? true : false;
+    awdl_unlock();
+}
+
+static void hwdp_tx_step_worker(struct yudi_awdl_runtime *rt, const struct yudi_awdl_hw_dp_ops *ops,
+                                void *ctx, uint64_t now_ms, uint64_t now_us)
+{
+    /* Ensure HTT RX filter mode 2 so HWDP receives Action + Data frames cleanly. */
+    set_rx_filter_worker(rt, 2);
+
+    /* Process incoming/outgoing BlockAck state machine. */
+    hwdp_process_ba_worker(rt, ops, ctx, now_ms);
+
+    /* Periodic Sync Frame (PSF) via HWDP tx_mgmt */
+    size_t psf_len = 0u;
+    awdl_lock();
+    if (rt->proto.sync_enabled &&
+        (rt->proto.last_psf_ms == 0ULL || now_ms >= rt->proto.last_psf_ms + NW_AWDL_PSF_PERIOD_MS)) {
+        if (nw_awdl_proto_build_psf(&rt->proto, now_us, rt->act_frame, sizeof rt->act_frame, &psf_len) == 0) {
+            rt->proto.last_psf_ms = now_ms ? now_ms : 1ULL;
+        } else {
+            psf_len = 0u;
+        }
+    }
+    awdl_unlock();
+    if (psf_len > 0u && ops->tx_mgmt) {
+        (void)ops->tx_mgmt(ctx, rt->act_frame, psf_len, 1);
+    }
+
+    /* Master Indication Frame (MIF) via HWDP tx_mgmt */
+    size_t mif_len = 0u;
+    awdl_lock();
+    uint64_t mif_period = nw_awdl_proto_is_master(&rt->proto) ? NW_AWDL_MIF_PERIOD_MS : 48ULL;
+    if (rt->proto.sync_enabled &&
+        (rt->last_mif_ms == 0ULL || now_ms >= rt->last_mif_ms + mif_period)) {
+        if (nw_awdl_proto_build_mif(&rt->proto, now_us, rt->act_frame, sizeof rt->act_frame, &mif_len) == 0) {
+            rt->last_mif_ms = now_ms ? now_ms : 1ULL;
+        } else {
+            mif_len = 0u;
+        }
+    }
+    awdl_unlock();
+    if (mif_len > 0u && ops->tx_mgmt) {
+        (void)ops->tx_mgmt(ctx, rt->act_frame, mif_len, 1);
+    }
+
+    /* Queued userspace Action frames via HWDP tx_mgmt */
+    for (unsigned n = 0; n < YUDI_AWDL_ACT_QUEUE_CAP; n++) {
+        size_t flen = 0u;
+        int no_ack = 0;
+        awdl_lock();
+        if (rt->act_count > 0u) {
+            struct yudi_awdl_act_slot *s = &rt->act_q[rt->act_head];
+            uint16_t seq = rt->proto.action_seq++;
+            no_ack = nw_p2p_mac_is_broadcast(s->dst_mac) ? 1 : 0;
+            if (nw_awdl_wrap_raw_action_frame(s->dst_mac, rt->proto.self_mac, yudi_awdl_bssid,
+                                              seq, s->body, s->len,
+                                              rt->act_frame, sizeof rt->act_frame, &flen) == 0) {
+                rt->act_head = (rt->act_head + 1u) % YUDI_AWDL_ACT_QUEUE_CAP;
+                rt->act_count--;
+            } else {
+                rt->act_head = (rt->act_head + 1u) % YUDI_AWDL_ACT_QUEUE_CAP;
+                rt->act_count--;
+                flen = 0u;
+            }
+        }
+        awdl_unlock();
+        if (flen == 0u) {
+            break;
+        }
+        if (ops->tx_mgmt) {
+            (void)ops->tx_mgmt(ctx, rt->act_frame, flen, no_ack);
+        }
+    }
+
+    /* QoS Data fast-path: drain up to 128 frames/step, tx_dp_inflight cap 512, poll every 32 frames. */
+    uint32_t dp_inf = __atomic_load_n(&rt->tx_dp_inflight, __ATOMIC_ACQUIRE);
+    if (dp_inf > 0u && rt->tx_dp_last_submit_ms &&
+        now_ms >= rt->tx_dp_last_submit_ms &&
+        (now_ms - rt->tx_dp_last_submit_ms) >= YUDI_AWDL_WMI_STALE_MS) {
+        __atomic_store_n(&rt->tx_dp_inflight, 0u, __ATOMIC_RELEASE);
+        dp_inf = 0u;
+    }
+
+    unsigned sent = 0u;
+    while (sent < YUDI_AWDL_HWDP_TX_BATCH_MAX) {
+        if (__atomic_load_n(&rt->tx_dp_inflight, __ATOMIC_ACQUIRE) >= YUDI_AWDL_HWDP_TX_INFLIGHT_CAP) {
+            break;
+        }
+        size_t dlen = 0u;
+        int is_mcast = 0;
+        uint8_t dst_mac[6];
+        awdl_lock();
+        tx_prune_stale_locked(rt, now_ms);
+        if (rt->tx_count > 0u) {
+            struct yudi_awdl_eth_slot *s = &rt->tx_q[rt->tx_head];
+            is_mcast = (s->eth[0] & 1u) ? 1 : 0;
+            memcpy(dst_mac, s->eth, 6);
+            int enc_rc = is_mcast
+                ? nw_awdl_data_encap(&rt->proto, s->eth, s->len, rt->tx_dot11, sizeof rt->tx_dot11, &dlen)
+                : nw_awdl_data_encap_qos(&rt->proto, s->eth, s->len, 0u, rt->tx_dot11, sizeof rt->tx_dot11, &dlen);
+            rt->tx_head = (rt->tx_head + 1u) % YUDI_AWDL_DATA_TX_CAP;
+            rt->tx_count--;
+            if (enc_rc != 0) {
+                dlen = 0u;
+            }
+        }
+        awdl_unlock();
+        if (dlen == 0u) {
+            break;
+        }
+        if (is_mcast) {
+            if (ops->tx_mgmt) {
+                (void)ops->tx_mgmt(ctx, rt->tx_dot11, dlen, 1);
+            }
+        } else {
+            struct yudi_awdl_hwdp_peer *hp = 0;
+            int prc = hwdp_ensure_peer_worker(rt, ops, ctx, dst_mac, &hp);
+            if (prc == 0) {
+                if (hp && !hp->ba_tx_ok && hp->ba_attempts == 0u) {
+                    hwdp_send_addba_req(rt, ops, ctx, hp, now_ms);
+                }
+                __atomic_fetch_add(&rt->tx_dp_inflight, 1u, __ATOMIC_ACQ_REL);
+                rt->tx_dp_last_submit_ms = now_ms ? now_ms : 1ULL;
+                int trc = ops->tx_data(ctx, rt->tx_dot11, dlen, 0u, 0);
+                if (trc == 0) {
+                    awdl_lock();
+                    rt->hwdp_tx_ok++;
+                    awdl_unlock();
+                } else {
+                    uint32_t c = __atomic_load_n(&rt->tx_dp_inflight, __ATOMIC_ACQUIRE);
+                    while (c > 0u) {
+                        if (__atomic_compare_exchange_n(&rt->tx_dp_inflight, &c, c - 1u, 0,
+                                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                            break;
+                        }
+                    }
+                    awdl_lock();
+                    rt->hwdp_tx_err++;
+                    awdl_unlock();
+                }
+            } else {
+                awdl_lock();
+                rt->hwdp_tx_err++;
+                awdl_unlock();
+            }
+        }
+        sent++;
+        if ((sent & 31u) == 0u && lx_plat && lx_plat->poll) {
+            lx_plat->poll();
+        }
+    }
 }
 
 void yudi_awdl_step(void)
@@ -1239,6 +2023,7 @@ void yudi_awdl_step(void)
         }
 
         /* Drain data RX queue to awdl0 rx callback (strictly outside awdl_lock). */
+        unsigned rx_delivered = 0u;
         for (unsigned n = 0; n < YUDI_AWDL_DATA_RX_CAP; n++) {
             uint16_t dlen = 0u;
             awdl_lock();
@@ -1259,6 +2044,13 @@ void yudi_awdl_step(void)
             }
             if (ev_snap.rx) {
                 ev_snap.rx(rt->rx_eth, dlen);
+                rx_delivered++;
+            }
+        }
+        if (rx_delivered > 0u) {
+            void (*flush_fn)(void) = __atomic_load_n(&g_rx_flush_fn, __ATOMIC_ACQUIRE);
+            if (flush_fn) {
+                flush_fn();
             }
         }
     }
@@ -1347,10 +2139,125 @@ void yudi_awdl_step(void)
         bt_cb(bt_val);
     }
     if (!enabled || coex_busy) {
+        if (__atomic_load_n(&rt->hwdp_active, __ATOMIC_ACQUIRE)) {
+            hwdp_teardown_worker(rt);
+        }
         if (rt->rx_filter_mode != 0) {
             set_rx_filter_worker(rt, 0);
         }
         return;
+    }
+
+    /* 4b. Sync VHT80 protocol advertisement & evaluate on-demand HWDP lifecycle. */
+    {
+        int hwdp_ok = hwdp_enabled_now(rt);
+        const struct yudi_awdl_hw_dp_ops *dp_ops = __atomic_load_n(&g_hwdp_ops, __ATOMIC_ACQUIRE);
+        void *dp_ctx = __atomic_load_n(&g_hwdp_ctx, __ATOMIC_ACQUIRE);
+        int want_hwdp = 0;
+        uint32_t want_freq = 0u;
+
+        awdl_lock();
+        nw_awdl_proto_set_vht80(&rt->proto, hwdp_ok ? true : false,
+                                (hwdp_ok && rt->hwdp_active) ? true : false);
+        if (hwdp_ok) {
+            uint8_t master_ch = nw_awdl_proto_master_channel(&rt->proto);
+            want_freq = nw_awdl_chan_to_freq(master_ch);
+            if (want_freq < 5000u) {
+                want_freq = (rt->proto.country_code[0] == 'C' && rt->proto.country_code[1] == 'N')
+                    ? YUDI_AWDL_SOCIAL_CH149 : YUDI_AWDL_SOCIAL_CH44;
+            }
+            int xfer_active = (now_ms < rt->hwdp_xfer_hold_until_ms) ? 1 : 0;
+            if (!sta_up) {
+                /* Standalone: keep HWDP up on 5 GHz master social ch (VHT80),
+                 * yielding briefly for P2P ROC discovery sweep when peer_count == 0
+                 * or periodically every 4.5 s for 180 ms while idle. */
+                if (!xfer_active && rt->proto.peer_count == 0u) {
+                    want_hwdp = 0;
+                } else if (!xfer_active && now_ms < rt->hwdp_sweep_until_ms) {
+                    want_hwdp = 0;
+                } else if (!xfer_active && rt->hwdp_last_sweep_ms != 0ULL &&
+                           now_ms >= rt->hwdp_last_sweep_ms + YUDI_AWDL_HWDP_SWEEP_PERIOD_MS) {
+                    rt->hwdp_sweep_until_ms = now_ms + YUDI_AWDL_HWDP_SWEEP_DUR_MS;
+                    rt->hwdp_last_sweep_ms = now_ms;
+                    want_hwdp = 0;
+                } else {
+                    if (rt->hwdp_last_sweep_ms == 0ULL) {
+                        rt->hwdp_last_sweep_ms = now_ms ? now_ms : 1ULL;
+                    }
+                    want_hwdp = 1;
+                }
+            } else {
+                /* Concurrent (sta_up): on-demand HWDP during active unicast transfer with peer_count > 0. */
+                if (xfer_active && rt->proto.peer_count > 0u) {
+                    want_hwdp = 1;
+                }
+            }
+        }
+        awdl_unlock();
+
+        if (!want_hwdp) {
+            if (__atomic_load_n(&rt->hwdp_active, __ATOMIC_ACQUIRE)) {
+                hwdp_teardown_worker(rt);
+            }
+        } else if (dp_ops && dp_ops->sync_vdev) {
+            /* AT-3 invariant: NEVER call sync_vdev() while a P2P ROC is active! Cancel & clear ROC first. */
+            if (roc_active) {
+                int bt_off = 0;
+                void (*roc_bt_cb)(int) = 0;
+                awdl_lock();
+                rt->roc_active = 0;
+                rt->roc_ready = 0;
+                rt->have_roc_end = 1;
+                rt->last_roc_end_ms = now_ms;
+                rt->last_roc_dwell_ms = rt->roc_dwell_ms;
+                __atomic_store_n(&g_awdl_active_roc_freq, 0u, __ATOMIC_RELEASE);
+                if (rt->bt_coex_ch6) {
+                    rt->bt_coex_ch6 = 0;
+                    bt_off = 1;
+                    roc_bt_cb = g_ev.bt_coex_changed;
+                }
+                awdl_unlock();
+                cancel_roc_worker(rt);
+                if (bt_off && roc_bt_cb) {
+                    roc_bt_cb(0);
+                }
+                roc_active = 0;
+                roc_ready = 0;
+            }
+            int need_sync = !__atomic_load_n(&rt->hwdp_active, __ATOMIC_ACQUIRE) ||
+                            rt->hwdp_freq != want_freq;
+            int bmiss_rec = __atomic_exchange_n(&rt->hwdp_bmiss_pending, 0, __ATOMIC_ACQ_REL);
+            if (need_sync || bmiss_rec) {
+                uint8_t self_mac_copy[6];
+                awdl_lock();
+                memcpy(self_mac_copy, rt->proto.self_mac, 6);
+                awdl_unlock();
+                uint8_t req_bw = (!need_sync && bmiss_rec) ? 0u : 80u;
+                int sret = dp_ops->sync_vdev(dp_ctx, self_mac_copy, want_freq, req_bw);
+                if (sret == 0) {
+                    awdl_lock();
+                    __atomic_store_n(&rt->hwdp_active, 1, __ATOMIC_RELEASE);
+                    rt->hwdp_freq = want_freq;
+                    rt->hwdp_bw = 80u;
+                    rt->hwdp_fail_streak = 0u;
+                    rt->proto.current_slot_freq_mhz = want_freq;
+                    rt->proto.suppress_ch6_in_xfer = true;
+                    awdl_unlock();
+                } else {
+                    rt->hwdp_fail_streak++;
+                    if (rt->hwdp_fail_streak >= YUDI_AWDL_HWDP_FAIL_MAX) {
+                        hwdp_teardown_worker(rt);
+                        awdl_lock();
+                        nw_awdl_proto_set_vht80(&rt->proto, false, false);
+                        awdl_unlock();
+                    }
+                }
+            }
+            if (__atomic_load_n(&rt->hwdp_active, __ATOMIC_ACQUIRE)) {
+                hwdp_tx_step_worker(rt, dp_ops, dp_ctx, now_ms, now_us);
+                return;
+            }
+        }
     }
 
     /* 5. Active on-channel ROC: engage 3-mode HTT filter, send PSF/MIF heartbeat, drain Action & Data TX. */
@@ -2268,6 +3175,67 @@ void nw_wifi_country_get(char cc[3])
     cc[0] = 'X';
     cc[1] = 'X';
     cc[2] = '\0';
+}
+
+int nw_wifi_awdl_tx_iov(const struct yudi_awdl_iov *iov, size_t iov_cnt, size_t total_len)
+{
+    if (!iov || iov_cnt == 0u || total_len < 14u || total_len > 1514u) {
+        return -EINVAL;
+    }
+    uint8_t flat[1514];
+    size_t off = 0u;
+    for (size_t i = 0; i < iov_cnt; i++) {
+        if (iov[i].len > 0u && !iov[i].base) {
+            return -EINVAL;
+        }
+        if (iov[i].len > total_len - off) {
+            return -EINVAL;
+        }
+        if (iov[i].len > 0u) {
+            memcpy(flat + off, iov[i].base, iov[i].len);
+            off += iov[i].len;
+        }
+    }
+    if (off != total_len) {
+        return -EINVAL;
+    }
+    return nw_wifi_awdl_tx(flat, total_len);
+}
+
+void nw_wifi_awdl_set_rx_flush(void (*flush_fn)(void))
+{
+    (void)flush_fn;
+}
+
+void yudi_awdl_register_hw_dp(const struct yudi_awdl_hw_dp_ops *ops, void *hw_ctx)
+{
+    (void)ops;
+    (void)hw_ctx;
+}
+
+void yudi_awdl_set_hwdp_vdev_id(int vdev_id)
+{
+    (void)vdev_id;
+}
+
+int yudi_awdl_is_hwdp_vdev(uint32_t vdev_id)
+{
+    (void)vdev_id;
+    return 0;
+}
+
+void yudi_awdl_hw_dp_tx_compl_hook(int status_code)
+{
+    (void)status_code;
+}
+
+void yudi_awdl_hw_dp_bmiss_hook(void)
+{
+}
+
+int yudi_awdl_hwdp_busy(void)
+{
+    return 0;
 }
 
 #endif /* CONFIG_ATH11K_PCI || YUDI_AWDL_FULL_PROTO */

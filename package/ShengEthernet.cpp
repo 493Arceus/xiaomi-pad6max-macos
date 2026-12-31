@@ -799,6 +799,13 @@ extern "C" unsigned sheng_receive_ethernet_batch(mbuf_t packets)
     mbuf_freem_list(packets);
     return 0;
 }
+extern "C" unsigned sheng_receive_awdl_batch(mbuf_t packets)
+{
+    ShengEthernet *controller = gAwdlController;
+    if (controller) return controller->receiveBatch(packets);
+    mbuf_freem_list(packets);
+    return 0;
+}
 extern "C" void sheng_bt_set_awdl_coex(int active)
 {
     (void)active;
