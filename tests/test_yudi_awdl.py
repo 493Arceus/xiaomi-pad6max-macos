@@ -12,12 +12,34 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LINUX_ATH11K_REF = Path(
-    os.environ.get(
-        "YUDI_LINUX_ATH11K_REF",
-        "/Users/apple/.gemini/antigravity/brain/f45193ab-1d6a-4271-abf1-5ec673141e97/scratch/linux-ath11k-ref/drivers/net/wireless/ath/ath11k",
-    )
-)
+
+
+def _has_ath11k_sources(p: Path) -> bool:
+    return p.is_dir() and all((p / f).is_file() for f in ("wmi.c", "mac.c", "dp_rx.c"))
+
+
+def resolve_linux_ath11k_ref() -> tuple[Path | None, str | None]:
+    env_val = os.environ.get("YUDI_LINUX_ATH11K_REF", "").strip()
+    if env_val:
+        cand = Path(env_val)
+        if _has_ath11k_sources(cand):
+            return cand, None
+        return None, f"YUDI_LINUX_ATH11K_REF={env_val!r} missing wmi.c/mac.c/dp_rx.c"
+
+    candidates: list[Path] = [
+        ROOT.parent / "linux-ath11k/drivers/net/wireless/ath/ath11k",
+    ]
+    ws_root = os.environ.get("WS_ROOT", "").strip()
+    if ws_root:
+        candidates.append(Path(ws_root) / "linux-ath11k/drivers/net/wireless/ath/ath11k")
+    candidates.extend([
+        ROOT.parent / "linux/drivers/net/wireless/ath/ath11k",
+        Path("/Users/apple/.gemini/antigravity/brain/f45193ab-1d6a-4271-abf1-5ec673141e97/scratch/linux-ath11k-ref/drivers/net/wireless/ath/ath11k"),
+    ])
+    for cand in candidates:
+        if _has_ath11k_sources(cand):
+            return cand, None
+    return None, None
 
 MOCK_HEADERS = {
     "lx_pci.h": "#ifndef LX_PCI_H\n#define LX_PCI_H\n#endif\n",
@@ -749,6 +771,7 @@ int main(void) {
         self.assertIn("T_COUNTRY_AND_DIAG_PASS", out)
 
     def test_t_ath11k_patch_anchors(self) -> None:
+        # 1. Unconditional build-script, BootDiagExport.c, and package/*.cpp wiring checks
         bld_path = ROOT / "scripts/build-yudi-ath11k.py"
         subprocess.run(["python3", "-m", "py_compile", str(bld_path)], check=True)
         spec = importlib.util.spec_from_file_location("build_yudi_ath11k", bld_path)
@@ -756,9 +779,38 @@ int main(void) {
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
-        self.assertTrue(LINUX_ATH11K_REF.is_dir(), f"Missing pinned Linux v7.0 ath11k ref dir: {LINUX_ATH11K_REF}")
+        stage_py = (ROOT / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
+        subprocess.run(["python3", "-m", "py_compile", str(ROOT / "scripts/stage_yudi_device.py")], check=True)
+        stage_tree = ast.parse(stage_py)
+        bde_val = None
+        for node in stage_tree.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "BOOT_DIAG_EXPORT_C":
+                        bde_val = ast.literal_eval(node.value)
+        self.assertIsInstance(bde_val, str)
+        self.assertNotIn("\x00", bde_val)
+        self.assertIn("SYSCTL_PROC(_kern, OID_AUTO, yudi_awdl,", bde_val)
+        self.assertIn("SYSCTL_PROC(_kern, OID_AUTO, yudi_awdl_rxcfg,", bde_val)
+        self.assertIn("nw_wifi_awdl_diag_text(", bde_val)
+        self.assertIn("nw_wifi_awdl_rxcfg(", bde_val)
 
-        wmi_patched = mod.patch_ath11k_wmi((LINUX_ATH11K_REF / "wmi.c").read_text(encoding="utf-8"))
+        plat = (ROOT / "package/YudiWifiPlatform.cpp").read_text(encoding="utf-8")
+        self.assertIn("nw_wifi_awdl_next_wait_us(waitUs)", plat)
+        awdl_cpp = (ROOT / "package/WifiAwdl.cpp").read_text(encoding="utf-8")
+        self.assertNotIn("SYSCTL_PROC(", awdl_cpp)
+        cdc = (ROOT / "package/YudiUsbCdc.cpp").read_text(encoding="utf-8")
+        self.assertIn('!strcmp(cmd, "awdl")', cdc)
+        self.assertIn('!strncmp(cmd, "awdl rxcfg", 10)', cdc)
+
+        # 2. Linux v7.0 ath11k patch-anchor verification
+        ref_dir, err = resolve_linux_ath11k_ref()
+        if err is not None:
+            self.fail(err)
+        if ref_dir is None:
+            self.skipTest("No Linux v7.0 ath11k checkout found in sibling/WS_ROOT/dev-scratch paths")
+
+        wmi_patched = mod.patch_ath11k_wmi((ref_dir / "wmi.c").read_text(encoding="utf-8"))
         self.assertIn("[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT]\n\t\t= { .min_len = 3 * sizeof(u32) },", wmi_patched)
         self.assertIn("WMI_OFFCHAN_DATA_TX_SEND_CMDID", wmi_patched)
         self.assertIn("WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD", wmi_patched)
@@ -772,7 +824,7 @@ int main(void) {
         self.assertNotIn("ieee80211_ready_on_channel(", foreign_fn)
         self.assertIn("if (!yudi_awdl_is_p2p_vdev(ar->scan.vdev_id))", wmi_patched)
 
-        mac_patched = mod.patch_ath11k_mac((LINUX_ATH11K_REF / "mac.c").read_text(encoding="utf-8"))
+        mac_patched = mod.patch_ath11k_mac((ref_dir / "mac.c").read_text(encoding="utf-8"))
         self.assertIn("arg->scan_f_promisc_mode = 1;", mac_patched)
         self.assertIn("arg->scan_f_offchan_mgmt_tx = 1;", mac_patched)
         self.assertIn("arg->scan_f_offchan_data_tx = 1;", mac_patched)
@@ -784,7 +836,7 @@ int main(void) {
         scan_fin_fn = mac_patched.split("void __ath11k_mac_scan_finish(")[1].split("void ath11k_mac_scan_finish(")[0]
         self.assertIn("if (!yudi_awdl_is_p2p_vdev(ar->scan.vdev_id))\n\t\t\t\tieee80211_remain_on_channel_expired(ar->hw);", scan_fin_fn)
 
-        dp_rx_patched = mod.patch_ath11k_dp_rx((LINUX_ATH11K_REF / "dp_rx.c").read_text(encoding="utf-8"))
+        dp_rx_patched = mod.patch_ath11k_dp_rx((ref_dir / "dp_rx.c").read_text(encoding="utf-8"))
         rxf_fn = dp_rx_patched.split("int yudi_ath11k_set_awdl_rx_filter(")[1].split("static u32 yudi_ath11k_rx_desc_freq_mhz")[0]
         self.assertNotIn("ATH11K_FLAG_MONITOR_STARTED", rxf_fn)
         self.assertNotIn("mon_reap_timer", rxf_fn)
@@ -811,30 +863,6 @@ int main(void) {
 
         rxdma_fn = dp_rx_patched.split("int ath11k_dp_process_rxdma_err(")[1].split("void ath11k_dp_process_reo_status(")[0]
         self.assertLess(rxdma_fn.index("spin_unlock_bh(&srng->lock);"), rxdma_fn.index("yudi_ath11k_try_rx_desc_awdl("))
-
-        # Check package/*.cpp + BootDiagExport.c (stage_yudi_device.py) wiring & nw_wifi_* export prefix invariant
-        plat = (ROOT / "package/YudiWifiPlatform.cpp").read_text(encoding="utf-8")
-        self.assertIn("nw_wifi_awdl_next_wait_us(waitUs)", plat)
-        awdl_cpp = (ROOT / "package/WifiAwdl.cpp").read_text(encoding="utf-8")
-        self.assertNotIn("SYSCTL_PROC(", awdl_cpp)
-        stage_py = (ROOT / "scripts/stage_yudi_device.py").read_text(encoding="utf-8")
-        subprocess.run(["python3", "-m", "py_compile", str(ROOT / "scripts/stage_yudi_device.py")], check=True)
-        stage_tree = ast.parse(stage_py)
-        bde_val = None
-        for node in stage_tree.body:
-            if isinstance(node, ast.Assign):
-                for tgt in node.targets:
-                    if isinstance(tgt, ast.Name) and tgt.id == "BOOT_DIAG_EXPORT_C":
-                        bde_val = ast.literal_eval(node.value)
-        self.assertIsInstance(bde_val, str)
-        self.assertNotIn("\x00", bde_val)
-        self.assertIn("SYSCTL_PROC(_kern, OID_AUTO, yudi_awdl,", bde_val)
-        self.assertIn("SYSCTL_PROC(_kern, OID_AUTO, yudi_awdl_rxcfg,", bde_val)
-        self.assertIn("nw_wifi_awdl_diag_text(", bde_val)
-        self.assertIn("nw_wifi_awdl_rxcfg(", bde_val)
-        cdc = (ROOT / "package/YudiUsbCdc.cpp").read_text(encoding="utf-8")
-        self.assertIn('!strcmp(cmd, "awdl")', cdc)
-        self.assertIn('!strncmp(cmd, "awdl rxcfg", 10)', cdc)
 
 
 if __name__ == "__main__":
