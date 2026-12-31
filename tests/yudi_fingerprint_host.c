@@ -357,6 +357,32 @@ static void test_t5_cbor_creds_and_iio_callback(void) {
     assert(strstr(big_buf, "qres=0xffffffff") != NULL);
 }
 
+static void test_t6_low_cmd_dma_dxe_carveout(void) {
+    /* Positive: 384 KiB (0x60000) and full 1 MiB (0x100000) at 0xFB300000 */
+    assert(yudi_fp_low_cmd_dma_valid(YUDI_FP_QSEE_CMD_LOW_PA, YUDI_GF_QSEE_CMD_DMA_BYTES) == 1);
+    assert(yudi_fp_low_cmd_dma_valid(YUDI_FP_QSEE_CMD_LOW_PA, YUDI_FP_QSEE_CMD_LOW_MAX_BYTES) == 1);
+    assert(yudi_fp_low_cmd_dma_valid(0xFB380000ULL, 0x80000ULL) == 1);
+
+    /* Reject sibling carveouts (CDSP 0xFA000000, below 0xFB300000) and past 0xFB400000 */
+    assert(yudi_fp_low_cmd_dma_valid(0xFA000000ULL, YUDI_GF_QSEE_CMD_DMA_BYTES) == 0);
+    assert(yudi_fp_low_cmd_dma_valid(0xFB2FC000ULL, YUDI_GF_QSEE_CMD_DMA_BYTES) == 0);
+    assert(yudi_fp_low_cmd_dma_valid(0xFB400000ULL, 0x4000ULL) == 0);
+    assert(yudi_fp_low_cmd_dma_valid(0xFB3C0000ULL, 0x60000ULL) == 0); /* crosses 0xFB400000 */
+    assert(yudi_fp_low_cmd_dma_valid(0xFFC00000ULL, 0x4000ULL) == 0);
+    assert(yudi_fp_low_cmd_dma_valid(0x100000000ULL, 0x4000ULL) == 0);
+
+    /* Reject bad sizes & non-16K alignment */
+    assert(yudi_fp_low_cmd_dma_valid(YUDI_FP_QSEE_CMD_LOW_PA, 0ULL) == 0);
+    assert(yudi_fp_low_cmd_dma_valid(YUDI_FP_QSEE_CMD_LOW_PA, YUDI_FP_QSEE_CMD_LOW_MAX_BYTES + 0x4000ULL) == 0);
+    assert(yudi_fp_low_cmd_dma_valid(YUDI_FP_QSEE_CMD_LOW_PA + 0x1000ULL, 0x60000ULL) == 0);
+    assert(yudi_fp_low_cmd_dma_valid(YUDI_FP_QSEE_CMD_LOW_PA, 0x1000ULL) == 0);
+
+    /* Reject UINT64_MAX overflow attempts */
+    assert(yudi_fp_low_cmd_dma_valid(UINT64_MAX, 0x4000ULL) == 0);
+    assert(yudi_fp_low_cmd_dma_valid(UINT64_MAX - 0x3FFFULL, 0x4000ULL) == 0);
+    assert(yudi_fp_low_cmd_dma_valid(YUDI_FP_QSEE_CMD_LOW_PA, UINT64_MAX) == 0);
+}
+
 int main(void) {
     assert(strcmp(YUDI_FP_SENSOR_NAME, "goodix") == 0);
     assert(strcmp(YUDI_FP_COMPATIBLE, "goodix,fingerprint") == 0);
@@ -491,6 +517,7 @@ int main(void) {
     test_t3_gfyudi_payload_offsets();
     test_t4_negative_ctl_and_acm_ttl();
     test_t5_cbor_creds_and_iio_callback();
+    test_t6_low_cmd_dma_dxe_carveout();
 
     puts("yudi_fingerprint_host: PASS");
     return 0;

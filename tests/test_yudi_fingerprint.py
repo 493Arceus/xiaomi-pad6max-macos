@@ -839,9 +839,11 @@ int main(void) {
         patch_03 = REPO / "patches" / "applekeystore" / "03-biometric-acm-match.patch"
         self.assertTrue(patch_03.is_file())
 
-        # Strict < 4 GiB physical mask for qseeCmd (no 64-bit fallback)
-        self.assertIn("0x00000000fffff000ULL", probe)
-        self.assertIn("allocDma(rt->qseeCmd, YUDI_GF_QSEE_CMD_DMA_BYTES, true)", probe)
+        # Strict < 4 GiB UEFI DXE Heap mapping for qseeCmd (no <4G zone_gc() mask fallback)
+        self.assertNotIn("0x00000000fffff000ULL", probe)
+        self.assertIn("mapLowCmdDma(rt->qseeCmd, YUDI_FP_QSEE_CMD_LOW_PA, YUDI_GF_QSEE_CMD_DMA_BYTES)", probe)
+        self.assertIn("yudi_fp_low_cmd_dma_valid", probe)
+        self.assertIn("kIOMapCopybackCache", probe)
         # Transient 6.25 MiB LOAD_BUF DMA wrapped in RAII ScopedDma calling QCOM_SCM_FN_SHM_DELETE
         self.assertIn("ScopedDma loadIn;", probe)
         self.assertIn("YUDI_GF_QSEE_LOAD_DMA_BYTES", probe)

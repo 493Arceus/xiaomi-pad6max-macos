@@ -103,13 +103,21 @@
 #define YUDI_FP_FTS_OP_GET         4u
 
 /* QTEE / Goodix gfyudi DMA & wire constants (disassembly-verified). */
-#define YUDI_GF_QSEE_REQ_BYTES     128u
-#define YUDI_GF_QSEE_RSP_BYTES     64u
-#define YUDI_GF_QSEE_DMA_MAX_PA    0x100000000ULL       /* strict < 4 GiB (32-bit buf_paddr) */
-#define YUDI_GF_QSEE_CMD_DMA_BYTES (384u * 1024u)       /* 0x60000 permanent <4GiB command buf */
-#define YUDI_GF_QSEE_LOAD_DMA_BYTES (6400u * 1024u)     /* 0x640000 transient 6.25 MiB LOAD_BUF */
-#define YUDI_GF_TA_MAX_FW_BYTES    (6u * 1024u * 1024u) /* 6 MiB upper bound on gfyudi.mbn */
-#define YUDI_GF_CMD_HDR_BYTES      96u
+#define YUDI_GF_QSEE_REQ_BYTES       128u
+#define YUDI_GF_QSEE_RSP_BYTES       64u
+#define YUDI_GF_QSEE_DMA_MAX_PA      0x100000000ULL       /* strict < 4 GiB (32-bit buf_paddr) */
+#define YUDI_GF_QSEE_CMD_DMA_BYTES   (384u * 1024u)       /* 0x60000 permanent <4GiB command buf */
+#define YUDI_GF_QSEE_LOAD_DMA_BYTES  (6400u * 1024u)      /* 0x640000 transient 6.25 MiB LOAD_BUF */
+#define YUDI_GF_TA_MAX_FW_BYTES      (6u * 1024u * 1024u) /* 6 MiB upper bound on gfyudi.mbn */
+#define YUDI_GF_CMD_HDR_BYTES        96u
+
+/* < 4 GiB UEFI DXE Heap carveout slot for Goodix qseeCmd (avoids XNU zone_gc() on 4-16 GiB RAM).
+ * Disjoint from sibling low-DRAM slots (CDSP 0xFA000000..0xFB000000, Audio/ADSP, etc.). */
+#define YUDI_FP_DXE_HEAP_BASE_PA       0xF8000000ULL
+#define YUDI_FP_DXE_HEAP_END_PA        0xFFC00000ULL
+#define YUDI_FP_QSEE_CMD_LOW_PA        0xFB300000ULL
+#define YUDI_FP_QSEE_CMD_LOW_MAX_BYTES 0x00100000u /* 1 MiB reserved slot [0xFB300000, 0xFB400000) */
+#define YUDI_FP_PAGE_ALIGN_16K         0x4000ULL
 
 #define YUDI_GF_TARGET_MAIN        1u
 #define YUDI_GF_TARGET_USER        2u
@@ -495,6 +503,20 @@ static inline void yudi_fp_ctl_pack_rsp_hdr(uint8_t out[YUDI_FP_CTL_RSP_HDR_BYTE
 {
     yudi_fp_put_le32(out + 0, (uint32_t)ta_status);
     yudi_fp_put_le32(out + 4, payload_len);
+}
+
+/* Overflow-safe validator for < 4 GiB UEFI DXE Heap Goodix qseeCmd mapping slot. */
+static inline int yudi_fp_low_cmd_dma_valid(uint64_t slot_pa, uint64_t map_bytes)
+{
+    const uint64_t slot_end = YUDI_FP_QSEE_CMD_LOW_PA + (uint64_t)YUDI_FP_QSEE_CMD_LOW_MAX_BYTES;
+    if (map_bytes == 0ULL || map_bytes > (uint64_t)YUDI_FP_QSEE_CMD_LOW_MAX_BYTES) return 0;
+    if ((slot_pa & (YUDI_FP_PAGE_ALIGN_16K - 1ULL)) != 0ULL) return 0;
+    if ((map_bytes & (YUDI_FP_PAGE_ALIGN_16K - 1ULL)) != 0ULL) return 0;
+    if (slot_pa < YUDI_FP_QSEE_CMD_LOW_PA) return 0;
+    if (slot_pa > YUDI_FP_DXE_HEAP_END_PA || map_bytes > YUDI_FP_DXE_HEAP_END_PA - slot_pa) return 0;
+    if (slot_pa > YUDI_GF_QSEE_DMA_MAX_PA || map_bytes > YUDI_GF_QSEE_DMA_MAX_PA - slot_pa) return 0;
+    if (slot_pa > slot_end || map_bytes > slot_end - slot_pa) return 0;
+    return 1;
 }
 
 /* Registered TZ SHM length when log_level == 0: ((payload_len + 111) & ~63u). */
