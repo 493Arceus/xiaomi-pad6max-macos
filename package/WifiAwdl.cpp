@@ -569,7 +569,15 @@ int dispatchAwdlRequest(unsigned long cmd, apple80211req_awdl *rq, void *kernelB
     logCtrlSet = true;
   }
   IOLockUnlock(gAwdlLock);
-  if (!wasSync && nowSync) sheng_ethernet_awdl_sync_ll6(1);
+  if (nowSync &&
+      (!wasSync ||
+       (isSet && rc == 0 &&
+        (rq->req_type == SHENG_A80211_AWDL_SYNC_ENABLED ||
+         rq->req_type == SHENG_A80211_AWDL_OPER_MODE ||
+         rq->req_type == SHENG_A80211_AWDL_ELECTION_PARAMS ||
+         rq->req_type == SHENG_A80211_AWDL_PEER_TRAFFIC)))) {
+    sheng_ethernet_awdl_sync_ll6(1);
+  }
   if (isSet && rq->req_type == SHENG_A80211_AWDL_PEER_PRESENCE) drainAwdlNodes();
 
   if (rc == 0 && !isSet) {
