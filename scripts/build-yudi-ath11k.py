@@ -1043,8 +1043,6 @@ struct yudi_ath11k_awdl_dp {
 	bool anchor_authorized;
 	bool is_ap;
 	bool ap_awdl_bssid;
-	bool is_ibss;
-	bool is_ndi;
 	bool is_p2p_client;
 	bool en0_ps_forced;
 	int en0_ps_vdev_id;
@@ -1469,8 +1467,6 @@ static void yudi_ath11k_awdl_dp_teardown_locked(struct ath11k *ar)
 	dp->anchor_authorized = false;
 	dp->is_ap = false;
 	dp->ap_awdl_bssid = false;
-	dp->is_ibss = false;
-	dp->is_ndi = false;
 	dp->is_p2p_client = false;
 	dp->en0_ps_forced = false;
 	dp->en0_ps_vdev_id = -1;
@@ -1672,21 +1668,11 @@ static int yudi_ath11k_awdl_dp_create_vdev_locked(struct ath11k *ar,
 	int rxcfg = yudi_awdl_hwdp_rxcfg();
 	bool want_ap = !!(rxcfg & 0x40000);
 	bool want_ap_awdl_bssid = want_ap && !!(rxcfg & 0x80000);
-	bool want_ibss = !want_ap && !!(rxcfg & 0x08000000);
-	bool want_ndi = !want_ap && !want_ibss && !!(rxcfg & 0x10000000);
-	bool want_p2p_cli = !want_ap && !want_ibss && !want_ndi && !!(rxcfg & 0x40000000);
+	bool want_p2p_cli = !want_ap && !!(rxcfg & 0x40000000);
 	const u8 *anchor_mac = want_ap ? self_mac : yudi_awdl_bss_mac;
 	const u8 *vdev_bssid = (!want_ap || want_ap_awdl_bssid) ? yudi_awdl_bss_mac : self_mac;
 	int vdev_id, ret;
 	u16 nss;
-
-	if (want_ndi &&
-	    !test_bit(WMI_TLV_SERVICE_NAN_DATA, ab->wmi_ab.svc_map) &&
-	    !test_bit(WMI_TLV_SERVICE_NDI_DBS_SUPPORT, ab->wmi_ab.svc_map) &&
-	    !test_bit(WMI_TLV_SERVICE_NDI_SAP_SUPPORT, ab->wmi_ab.svc_map)) {
-		ath11k_warn(ab, "awdl_dp: NDI unsupported by fw svc_map\n");
-		return -EOPNOTSUPP;
-	}
 
 	if (!ab->free_vdev_map || ar->num_created_vdevs >= TARGET_NUM_VDEVS(ab))
 		return -EBUSY;
@@ -1696,8 +1682,6 @@ static int yudi_ath11k_awdl_dp_create_vdev_locked(struct ath11k *ar,
 		return -ENOMEM;
 
 	vif->type = want_ap ? NL80211_IFTYPE_AP : NL80211_IFTYPE_STATION;
-	if (want_ibss || want_ndi)
-		vif->type = NL80211_IFTYPE_ADHOC;
 	ether_addr_copy(vif->addr, self_mac);
 
 	arvif = ath11k_vif_to_arvif(vif);
@@ -1705,15 +1689,9 @@ static int yudi_ath11k_awdl_dp_create_vdev_locked(struct ath11k *ar,
 	arvif->vif = vif;
 	arvif->awdl_dp = true;
 	arvif->vdev_type = want_ap ? WMI_VDEV_TYPE_AP : WMI_VDEV_TYPE_STA;
-	arvif->vdev_subtype = WMI_VDEV_SUBTYPE_NONE;
-	if (want_ibss)
-		arvif->vdev_type = WMI_VDEV_TYPE_IBSS;
-	else if (want_ndi)
-		arvif->vdev_type = 7u;
-	else if (want_p2p_cli)
-		arvif->vdev_subtype = WMI_VDEV_SUBTYPE_P2P_CLIENT;
-	arvif->beacon_interval = want_ap ? 5000 : ((want_ibss || want_ndi) ? 0 : 1000);
-	arvif->dtim_period = (want_ibss || want_ndi) ? 0 : 1;
+	arvif->vdev_subtype = want_p2p_cli ? WMI_VDEV_SUBTYPE_P2P_CLIENT : WMI_VDEV_SUBTYPE_NONE;
+	arvif->beacon_interval = want_ap ? 5000 : 1000;
+	arvif->dtim_period = 1;
 	ether_addr_copy(arvif->bssid, vdev_bssid);
 
 	vdev_id = __ffs64(ab->free_vdev_map);
@@ -1752,8 +1730,6 @@ static int yudi_ath11k_awdl_dp_create_vdev_locked(struct ath11k *ar,
 	dp->vdev_id = vdev_id;
 	dp->is_ap = want_ap;
 	dp->ap_awdl_bssid = want_ap_awdl_bssid;
-	dp->is_ibss = want_ibss;
-	dp->is_ndi = want_ndi;
 	dp->is_p2p_client = want_p2p_cli;
 	ether_addr_copy(dp->self_mac, self_mac);
 	yudi_awdl_set_hwdp_vdev_id(vdev_id);
@@ -1838,7 +1814,7 @@ static void yudi_ath11k_awdl_dp_apply_post_up_locked(struct ath11k *ar,
 {
 	u32 vdev_id = (u32)dp->vdev_id;
 
-	if (!dp->is_ap && !dp->is_ibss && !dp->is_ndi) {
+	if (!dp->is_ap) {
 		u32 bcn_tu = yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);
 
 		if (!ath11k_wmi_set_peer_param(ar, yudi_awdl_bss_mac, vdev_id,
@@ -1956,7 +1932,7 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 		}
 		if (!ret)
 			yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, !!(rxcfg & 0x20000000));
-		if (!ret && !dp->is_ap && !dp->is_ibss && !dp->is_ndi) {
+		if (!ret && !dp->is_ap) {
 			want_bcn_tu = yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);
 			if (dp->sta_bcn_tu != want_bcn_tu) {
 				ret = ath11k_wmi_vdev_set_param_cmd(ar, dp->vdev_id,
@@ -1996,10 +1972,9 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 		WRITE_ONCE(dp->tx_encap_raw, want_raw);
 	}
 
-	want_bcn_tu = dp->is_ap ? 5000u :
-		      ((dp->is_ibss || dp->is_ndi) ? 0u : yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg));
+	want_bcn_tu = dp->is_ap ? 5000u : yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);
 	sarg.vdev_id = dp->vdev_id;
-	sarg.dtim_period = (dp->is_ibss || dp->is_ndi) ? 0 : 1;
+	sarg.dtim_period = 1;
 	sarg.bcn_intval = want_bcn_tu;
 	sarg.hidden_ssid = dp->is_ap;
 	sarg.channel.freq = def.chan->center_freq;
@@ -2022,7 +1997,7 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 		synchronize_rcu();
 		yudi_ath11k_awdl_dp_scrub_mgmt_queue_locked(ar, dp->vif);
 		yudi_ath11k_awdl_dp_delete_unicast_peers_locked(ar, dp);
-		if (!dp->is_ap && !dp->is_ibss && !dp->is_ndi && dp->anchor_authorized) {
+		if (!dp->is_ap && dp->anchor_authorized) {
 			(void)ath11k_wmi_set_peer_param(ar, yudi_awdl_bss_mac, dp->vdev_id,
 							WMI_PEER_AUTHORIZE, 0);
 			dp->anchor_authorized = false;
@@ -2072,13 +2047,6 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 				mutex_unlock(&ar->conf_mutex);
 				return ret;
 			}
-		} else if (dp->is_ibss || dp->is_ndi) {
-			ret = ath11k_wmi_vdev_up(ar, dp->vdev_id, 0, yudi_awdl_bss_mac, NULL, 0, 0);
-			if (ret) {
-				yudi_ath11k_awdl_dp_teardown_locked(ar);
-				mutex_unlock(&ar->conf_mutex);
-				return ret;
-			}
 		} else {
 			/* Associate BSS anchor peer BEFORE ath11k_wmi_vdev_up() using explicit (freq_mhz, eff_bw). */
 			ret = yudi_ath11k_awdl_dp_send_peer_assoc_locked(ar, arvif, freq_mhz, eff_bw,
@@ -2110,10 +2078,10 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 	ath11k_info(ab, "awdl_dp: vdev=%d up mode=%s freq=%u center1=%u width=%uMHz phymode=%u raw=%d bcn=%u v0ps=%d anchor=(pid=%u hw=%u hash=0x%x) tdls_svc=%d nan=%d/%d ndi=%d/%d srch=0x%x\n",
 		    dp->vdev_id,
 		    dp->is_ap ? (dp->ap_awdl_bssid ? "AP-BSS" : "AP") :
-		    (dp->is_ibss ? "IBSS" : (dp->is_ndi ? "NDI" : (dp->is_p2p_client ? "STA-P2P" : "STA"))),
+		    (dp->is_p2p_client ? "STA-P2P" : "STA"),
 		    freq_mhz, def.center_freq1, dp->bw_mhz, sarg.channel.mode,
 		    dp->tx_encap_raw ? 1 : 0,
-		    dp->is_ap ? 5000u : ((dp->is_ibss || dp->is_ndi) ? 0u : dp->sta_bcn_tu),
+		    dp->is_ap ? 5000u : dp->sta_bcn_tu,
 		    dp->en0_ps_forced ? 1 : 0,
 		    dp->anchor_peer_id, dp->anchor_hw_peer_id,
 		    dp->anchor_ast_hash,
@@ -2180,12 +2148,7 @@ static int yudi_ath11k_awdl_dp_ensure_peer(void *hw_ctx, const u8 peer_mac[6],
 		u32 peer_type = dp->is_ap ? WMI_PEER_TYPE_DEFAULT : WMI_PEER_TYPE_TDLS;
 		struct ath11k_peer *peer;
 
-		if (dp->is_ibss)
-			peer_type = WMI_PEER_TYPE_DEFAULT;
-		else if (dp->is_ndi)
-			peer_type = (rxcfg & 0x0004) ? WMI_PEER_TYPE_DEFAULT : 4u;
-
-		/* STA mode: strictly TDLS peer type (zero fallback); AP/IBSS: DEFAULT; NDI: NAN_DATA(4). */
+		/* STA mode: strictly TDLS peer type (zero fallback); AP mode: standard STA client peer. */
 		ret = yudi_ath11k_awdl_dp_create_peer_locked(ar, arvif, peer_mac, peer_type);
 		if (ret) {
 			mutex_unlock(&ar->conf_mutex);
@@ -2212,13 +2175,13 @@ static int yudi_ath11k_awdl_dp_ensure_peer(void *hw_ctx, const u8 peer_mac[6],
 		WRITE_ONCE(dp->peers[free_idx].used, true);
 	}
 
-	use_tdls_wmi = !dp->is_ap && !dp->is_ibss && !dp->is_ndi &&
+	use_tdls_wmi = !dp->is_ap &&
 		       (dp->peers[free_idx].peer_type == WMI_PEER_TYPE_TDLS) &&
 		       !(rxcfg & 0x0004) &&
 		       test_bit(WMI_TLV_SERVICE_TDLS, ab->wmi_ab.svc_map);
 	{
 		bool active_tdls = !!(rxcfg & 0x0008);
-		u16 associd = (u16)((dp->is_ap || dp->is_ibss || dp->is_ndi) ? (free_idx + 1) : (free_idx + 2));
+		u16 associd = (u16)(dp->is_ap ? (free_idx + 1) : (free_idx + 2));
 		if (use_tdls_wmi) {
 			if (!dp->tdls_vdev_enabled) {
 				u32 tdls_state = active_tdls ? 3u /* ACTIVE_EXTERNAL_CONTROL */ : 1u /* PASSIVE */;
@@ -2558,8 +2521,9 @@ def patch_ath11k_dp_rx(dp_rx_source: str) -> str:
 extern struct ath11k *yudi_ath11k_primary_ar(void);
 extern const struct htt_rx_ring_tlv_filter ath11k_mac_mon_status_filter_default;
 extern int yudi_awdl_is_active(void);
+extern int yudi_awdl_is_hwdp_vdev(u32 vdev_id);
+extern int yudi_awdl_is_p2p_vdev(u32 vdev_id);
 extern int yudi_awdl_dp_rx_dot11_hook(const u8 *dot11, size_t len, s8 rssi, u32 freq_mhz, int path_tag);
-extern int yudi_awdl_dp_rx_eth_hook(const u8 *eth, size_t len, s8 rssi, u32 freq_mhz, int path_tag);
 extern void yudi_awdl_mon_status_hook(u8 rssi_comb, u32 num_mpdu_fcs_ok);
 extern int yudi_awdl_reinject_allowed(void);
 extern int yudi_awdl_sta_reinject_seen(u16 peer_id, u8 tid, u16 seq, u64 now_ns);
@@ -2718,7 +2682,9 @@ static s8 yudi_ath11k_rx_rssi(struct ath11k_base *ab, struct hal_rx_desc *desc)
  * Caller MUST copy mpdu_start and extract freq/rssi BEFORE calling this because
  * writing frame - 10 overlaps the trailing 10 bytes of hal_rx_desc when offset == desc_sz. */
 static u8 *yudi_ath11k_from_ethernet(u8 *eth, u32 len, u32 headroom,
-				     const struct rx_mpdu_start_wcn6855 *mpdu, bool first)
+				     const struct rx_mpdu_start_wcn6855 *mpdu,
+				     bool first, bool mpdu_hdr_valid,
+				     bool trust_peer, u16 seq_no)
 {
 	static const u8 snap[] = { 0xaa, 0xaa, 0x03, 0x00, 0x17, 0xf2, 0x08, 0x00 };
 	static const u8 bssid[ETH_ALEN] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
@@ -2727,13 +2693,18 @@ static u8 *yudi_ath11k_from_ethernet(u8 *eth, u32 len, u32 headroom,
 
 	if (headroom < grow || len < ETH_HLEN + sizeof(snap) ||
 	    memcmp(eth + ETH_HLEN, snap, sizeof(snap)) != 0 ||
-	    !ether_addr_equal(mpdu->addr3, bssid))
+	    (!trust_peer && !(mpdu_hdr_valid && ether_addr_equal(mpdu->addr3, bssid))))
 		return NULL;
 	hdr.frame_control = cpu_to_le16(IEEE80211_FTYPE_DATA);
-	if (first)
-		hdr.frame_control |= mpdu->frame_ctrl & cpu_to_le16(IEEE80211_FCTL_RETRY);
-	hdr.duration_id = mpdu->duration;
-	hdr.seq_ctrl = mpdu->seq_ctrl;
+	if (mpdu_hdr_valid) {
+		if (first)
+			hdr.frame_control |= mpdu->frame_ctrl & cpu_to_le16(IEEE80211_FCTL_RETRY);
+		hdr.duration_id = mpdu->duration;
+		hdr.seq_ctrl = mpdu->seq_ctrl;
+	} else {
+		hdr.duration_id = 0;
+		hdr.seq_ctrl = cpu_to_le16((u16)((seq_no & 0x0fffu) << 4));
+	}
 	ether_addr_copy(hdr.addr1, eth);
 	ether_addr_copy(hdr.addr2, eth + ETH_ALEN);
 	ether_addr_copy(hdr.addr3, bssid);
@@ -2835,7 +2806,8 @@ static enum yudi_awdl_verdict yudi_ath11k_rx_msdu(struct ath11k *ar, struct sk_b
 			frame = NULL;
 			break;
 		}
-		frame = yudi_ath11k_from_ethernet(frame, len, headroom, &mpdu_copy, in_front);
+		frame = yudi_ath11k_from_ethernet(frame, len, headroom, &mpdu_copy,
+						  in_front, true, false, 0);
 		if (frame)
 			len += grow;
 		break;
@@ -3035,8 +3007,46 @@ int yudi_ath11k_process_rxdma(struct ath11k_base *ab, int mac_id, struct napi_st
         'dp_rx.c helper insertion before ath11k_dp_rx_deliver_msdu',
     )
 
-    # 2. ath11k_dp_rx_deliver_msdu: save rxcb->rx_desc BEFORE *rx_status = *status overwrites msdu->cb,
-    #    then intercept AWDL frames (including ETHERNET2_DIX Apple-SNAP using a safe stack buffer)
+    # 2a. ath11k_dp_rx_deliver_msdu: classify peer_id strictly under base_lock so 2nd+ A-MSDU
+    #     subframes of en0/infra STA (where mpdu_start is stale/unpopulated) are NEVER hijacked!
+    dp_rx_source = _replace_once(
+        dp_rx_source,
+        '\tspin_lock_bh(&ar->ab->base_lock);\n'
+        '\tpeer = ath11k_dp_rx_h_find_peer(ar->ab, msdu);\n'
+        '\tif (peer && peer->sta)\n'
+        '\t\tpubsta = peer->sta;\n'
+        '\tspin_unlock_bh(&ar->ab->base_lock);',
+        '\tbool y_is_awdl_peer = false;\n'
+        '\tbool y_forbid_awdl = false;\n'
+        '\tspin_lock_bh(&ar->ab->base_lock);\n'
+        '\tpeer = ath11k_dp_rx_h_find_peer(ar->ab, msdu);\n'
+        '\tif (peer && peer->sta)\n'
+        '\t\tpubsta = peer->sta;\n'
+        '\tif (!(status->flag & RX_FLAG_ONLY_MONITOR)) {\n'
+        '\t\tstruct ath11k_peer *y_id_peer = (!is_mcbc && rxcb->peer_id) ?\n'
+        '\t\t\tath11k_peer_find_by_id(ar->ab, rxcb->peer_id) : NULL;\n'
+        '\t\tif (y_id_peer) {\n'
+        '\t\t\tif (y_id_peer->sta ||\n'
+        '\t\t\t    (!yudi_awdl_is_hwdp_vdev((u32)y_id_peer->vdev_id) &&\n'
+        '\t\t\t     !yudi_awdl_is_p2p_vdev((u32)y_id_peer->vdev_id)))\n'
+        '\t\t\t\ty_forbid_awdl = true;\n'
+        '\t\t\telse if (yudi_awdl_is_hwdp_vdev((u32)y_id_peer->vdev_id))\n'
+        '\t\t\t\ty_is_awdl_peer = true;\n'
+        '\t\t} else if (rxcb->is_first_msdu && peer) {\n'
+        '\t\t\tif (peer->sta ||\n'
+        '\t\t\t    (!yudi_awdl_is_hwdp_vdev((u32)peer->vdev_id) &&\n'
+        '\t\t\t     !yudi_awdl_is_p2p_vdev((u32)peer->vdev_id)))\n'
+        '\t\t\t\ty_forbid_awdl = true;\n'
+        '\t\t\telse if (yudi_awdl_is_hwdp_vdev((u32)peer->vdev_id))\n'
+        '\t\t\t\ty_is_awdl_peer = true;\n'
+        '\t\t}\n'
+        '\t}\n'
+        '\tspin_unlock_bh(&ar->ab->base_lock);',
+        'dp_rx.c ath11k_dp_rx_deliver_msdu peer_id vdev isolation',
+    )
+
+    # 2b. ath11k_dp_rx_deliver_msdu: save rxcb->rx_desc/is_first_msdu/seq_no BEFORE *rx_status = *status overwrites msdu->cb,
+    #     then intercept AWDL frames (strictly Apple-SNAP dot11 reconstruction; zero raw-eth fallback!)
     dp_rx_source = _replace_once(
         dp_rx_source,
         '\trx_status = IEEE80211_SKB_RXCB(msdu);\n'
@@ -3056,6 +3066,7 @@ int yudi_ath11k_process_rxdma(struct ath11k_base *ab, int mac_id, struct napi_st
         '\tieee80211_rx_napi(ar->hw, pubsta, msdu, napi);',
         '\tstruct hal_rx_desc *y_rx_desc = (!(status->flag & RX_FLAG_ONLY_MONITOR)) ? rxcb->rx_desc : NULL;\n'
         '\tbool y_first_msdu = (!(status->flag & RX_FLAG_ONLY_MONITOR)) ? rxcb->is_first_msdu : true;\n'
+        '\tu16 y_seq_no = (!(status->flag & RX_FLAG_ONLY_MONITOR)) ? rxcb->seq_no : 0;\n'
         '\ts8 y_rssi = y_rx_desc ? yudi_ath11k_rx_rssi(ar->ab, y_rx_desc) : (s8)YUDI_AWDL_DEFAULT_RSSI;\n'
         '\trx_status = IEEE80211_SKB_RXCB(msdu);\n'
         '\t*rx_status = *status;\n'
@@ -3071,25 +3082,23 @@ int yudi_ath11k_process_rxdma(struct ath11k_base *ab, int mac_id, struct napi_st
         '\t    !(is_mcbc && rx_status->flag & RX_FLAG_DECRYPTED))\n'
         '\t\trx_status->flag |= RX_FLAG_8023;\n'
         '\n'
-        '\tif (yudi_awdl_is_active() && !(rx_status->flag & RX_FLAG_FAILED_FCS_CRC)) {\n'
+        '\tif (yudi_awdl_is_active() && !y_forbid_awdl && !pubsta && !(rx_status->flag & RX_FLAG_FAILED_FCS_CRC)) {\n'
         '\t\tstatic const u8 y_awdl_bssid[6] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };\n'
         '\t\tu32 y_freq = rx_status->freq ? (u32)rx_status->freq : READ_ONCE(ar->scan.roc_freq);\n'
         '\t\tint y_path_tag = (y_first_msdu ? 3 : 4) |\n'
         '\t\t\t((y_rx_desc && yudi_ath11k_rx_ipv6_l4_csum_ok(ar->ab, y_rx_desc, y_rx_desc)) ? 0x100 : 0);\n'
         '\t\tif ((rx_status->flag & RX_FLAG_8023) && y_rx_desc) {\n'
         '\t\t\tif (msdu->len >= ETH_HLEN + 8u && msdu->len <= 1536u &&\n'
-        '\t\t\t    ether_addr_equal(y_rx_desc->u.wcn6855.mpdu_start.addr3, y_awdl_bssid)) {\n'
+        '\t\t\t    (y_is_awdl_peer ||\n'
+        '\t\t\t     (y_first_msdu && ether_addr_equal(y_rx_desc->u.wcn6855.mpdu_start.addr3, y_awdl_bssid)))) {\n'
         '\t\t\t\tu8 awdl_buf[1552];\n'
         '\t\t\t\tconst u32 grow = (u32)(sizeof(struct ieee80211_hdr_3addr) - ETH_HLEN);\n'
         '\t\t\t\tu8 *dot11;\n'
         '\t\t\t\tmemcpy(awdl_buf + grow, msdu->data, msdu->len);\n'
         '\t\t\t\tdot11 = yudi_ath11k_from_ethernet(awdl_buf + grow, msdu->len, grow,\n'
-        '\t\t\t\t\t\t\t\t  &y_rx_desc->u.wcn6855.mpdu_start, y_first_msdu);\n'
+        '\t\t\t\t\t\t\t\t  &y_rx_desc->u.wcn6855.mpdu_start,\n'
+        '\t\t\t\t\t\t\t\t  y_first_msdu, y_first_msdu, y_is_awdl_peer, y_seq_no);\n'
         '\t\t\t\tif (dot11 && yudi_awdl_dp_rx_dot11_hook(dot11, msdu->len + grow, y_rssi, y_freq, y_path_tag)) {\n'
-        '\t\t\t\t\tdev_kfree_skb_any(msdu);\n'
-        '\t\t\t\t\treturn;\n'
-        '\t\t\t\t}\n'
-        '\t\t\t\tif (yudi_awdl_dp_rx_eth_hook(msdu->data, msdu->len, y_rssi, y_freq, y_path_tag)) {\n'
         '\t\t\t\t\tdev_kfree_skb_any(msdu);\n'
         '\t\t\t\t\treturn;\n'
         '\t\t\t\t}\n'
@@ -3105,7 +3114,7 @@ int yudi_ath11k_process_rxdma(struct ath11k_base *ab, int mac_id, struct napi_st
         'dp_rx.c ath11k_dp_rx_deliver_msdu AWDL hook',
     )
 
-    # 3. ath11k_dp_rx_wbm_err: inspect dropped frames before freeing (outside srng->lock)
+    # 3. ath11k_dp_rx_wbm_err: inspect dropped first-MSDU frames with valid rx_desc before freeing (outside srng->lock)
     dp_rx_source = _replace_once(
         dp_rx_source,
         '\tif (drop) {\n'
@@ -3115,7 +3124,9 @@ int yudi_ath11k_process_rxdma(struct ath11k_base *ab, int mac_id, struct napi_st
         '\n'
         '\tath11k_dp_rx_deliver_msdu(ar, napi, msdu, &rxs);',
         '\tif (drop) {\n'
-        '\t\tif (yudi_awdl_is_active())\n'
+        '\t\tif (yudi_awdl_is_active() &&\n'
+        '\t\t    msdu->data == (u8 *)rxcb->rx_desc &&\n'
+        '\t\t    ath11k_dp_rx_h_msdu_end_first_msdu(ar->ab, (struct hal_rx_desc *)msdu->data))\n'
         '\t\t\t(void)yudi_ath11k_rx_msdu(ar, &msdu, 1, (struct hal_rx_desc *)msdu->data, true, 2);\n'
         '\t\tdev_kfree_skb_any(msdu);\n'
         '\t\treturn;\n'
@@ -3772,6 +3783,8 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     #     scan arrives, suppressing premature scan_done(0) until the targeted scan completes.
     scan_vars_old = 'static int g_scan_running; static int g_connect_waits; static int g_scan_directed; static u8 g_scan_ssid[32]; static u8 g_scan_ssid_len;'
     scan_vars_new = (
+        'extern int yudi_awdl_is_active(void);\n'
+        'extern int yudi_awdl_hwdp_busy(void);\n'
         '#ifndef NW_WIFI_SCAN_FREQUENCIES_MAX\n'
         '#define NW_WIFI_SCAN_FREQUENCIES_MAX 64\n'
         '#endif\n'
@@ -3812,8 +3825,8 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '      if (req_nfreqs > 0u) {\n'
         '        if (!yudi_freq_requested(sb->channels[i].center_freq, req_freqs, req_nfreqs)) continue;\n'
         '      } else {\n'
-        '        /* Fast boot scan (#1) and connected background wildcard scans skip passive/DFS channels to avoid 2.9s off-channel stalls. */\n'
-        '        if ((nw_wifi_stats.scans == 0u || (C.state == NW_STA_UP && len == 0u)) && (fl & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR))) continue;\n'
+        '        /* Fast boot scan (#1) and connected/AWDL-active background wildcard scans skip passive/DFS channels to avoid 2.9s off-channel stalls. */\n'
+        '        if ((nw_wifi_stats.scans == 0u || (C.state == NW_STA_UP && len == 0u) || (yudi_awdl_is_active() && len == 0u)) && (fl & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR))) continue;\n'
         '      }\n'
         '      rq->req.channels[k++] = &sb->channels[i];\n'
         '    } }\n'
@@ -3870,6 +3883,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     assert scan_api_old in sta, 'nw_sta.c missing nw_wifi_scan anchor'
     sta = sta.replace(scan_api_old, scan_api_new, 1)
 
+    scan_done_cached = 'nw_events.scan_done()' if 'nw_events.scan_done()' in sta else 'nw_events.scan_done(1)'
     scan_run_old = (
         '    if (kind == REQ_SCAN) do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0);\n'
         '    else if (kind == REQ_CONNECT && g_scan_running) {   /* the radio leaves the channel while it scans: the join waits for the scan\'s end */\n'
@@ -3894,6 +3908,10 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '          lx_log(6, "wifi: preempting wildcard scan for targeted scan (%u ch)", (unsigned)g_scan_pend_nfreqs);\n'
         '          g_ops->cancel_hw_scan(g_hw, g_vif);\n'
         '        }\n'
+        '      } else if (!g_scan_directed && !g_connect_waits && g_req.kind != REQ_CONNECT && g_nbss > 0 && yudi_awdl_hwdp_busy()) {\n'
+        '        g_scan_pending = 0;\n'
+        '        lx_log(6, "wifi: deferring bg scan during active AWDL HWDP transfer (cached %d networks)", g_nbss);\n'
+        f'        if (nw_events.scan_done) {scan_done_cached};\n'
         '      } else {\n'
         '        do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0);\n'
         '      }\n'
@@ -3912,7 +3930,12 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '      g_scan_nfreqs = g_scan_pend_nfreqs;\n'
         '      if (g_scan_nfreqs) memcpy(g_scan_freqs, g_scan_pend_freqs, g_scan_nfreqs * sizeof(uint32_t));\n'
         '      unlock();\n'
-        '      do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0);\n'
+        '      if (!g_scan_directed && g_req.kind != REQ_CONNECT && g_nbss > 0 && yudi_awdl_hwdp_busy()) {\n'
+        '        lx_log(6, "wifi: deferring pending bg scan during active AWDL HWDP transfer (cached %d networks)", g_nbss);\n'
+        f'        if (nw_events.scan_done) {scan_done_cached};\n'
+        '      } else {\n'
+        '        do_scan(g_scan_directed ? g_scan_ssid : 0, g_scan_directed ? g_scan_ssid_len : 0);\n'
+        '      }\n'
         '    }'
     )
     assert scan_run_old in sta, 'nw_sta.c missing nw_sta_run scan/connect anchor'
