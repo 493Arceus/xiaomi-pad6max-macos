@@ -3067,7 +3067,7 @@ int main(void) {
 
         ensure_fn = mac_c.split("static int yudi_ath11k_awdl_dp_ensure_peer(")[1].split("static int yudi_ath11k_awdl_dp_reset_peer(")[0]
         self.assertIn("use_tdls_wmi = !dp->is_ap &&", ensure_fn)
-        self.assertIn("dp->is_ap ? (free_idx + 1) : (free_idx + 2)", ensure_fn)
+        self.assertIn("(dp->is_ap || dp->is_ibss || dp->is_ndi) ? (free_idx + 1) : (free_idx + 2)", ensure_fn)
 
     def test_t_c7_awdl_mac_rotation_and_hwdp_p2p_resync(self) -> None:
         # Part A: WifiAwdlCore.h mac rotation lifecycle (ASan/UBSan)
@@ -4676,21 +4676,22 @@ int main(void) {
         ):
             self.assertIn(tok, bcn_fn)
 
-        # 3. apply_post_up_locked: dynamic BEACON_INTERVAL + DTIM_PERIOD=1 + fair ac_be txop=64 (0x8000 -> txop=0)
+        # 3. apply_post_up_locked + apply_wmm_locked: dynamic BEACON_INTERVAL + DTIM_PERIOD=1 + split ac_be EDCA
         post_up = mac_c.split("static void yudi_ath11k_awdl_dp_apply_post_up_locked(")[1].split("static int yudi_ath11k_awdl_dp_sync_vdev(")[0]
         self.assertIn("u32 bcn_tu = yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);", post_up)
         self.assertIn("WMI_VDEV_PARAM_BEACON_INTERVAL, bcn_tu", post_up)
         self.assertIn("WMI_VDEV_PARAM_DTIM_PERIOD, 1", post_up)
         self.assertIn("dp->sta_bcn_tu = bcn_tu;", post_up)
         self.assertIn("wmm.ac_be.aifs = 3; wmm.ac_be.cwmin = 15; wmm.ac_be.cwmax = 1023; wmm.ac_be.txop = 64;", post_up)
-        self.assertNotIn("wmm.ac_be.txop = 94;", post_up)
+        self.assertIn("wmm.ac_be.aifs = 2; wmm.ac_be.cwmin = 7;  wmm.ac_be.cwmax = 15;   wmm.ac_be.txop = 94;", post_up)
+        self.assertIn("else if (other_started <= 0 || dp->en0_ps_forced)", post_up)
 
         # 4. sync_vdev: fast-path live BEACON_INTERVAL update + VDEV_START want_bcn_tu + bcn=%u diag log
         sync_fn = mac_c.split("static int yudi_ath11k_awdl_dp_sync_vdev(")[1].split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
         self.assertIn("if (dp->sta_bcn_tu != want_bcn_tu)", sync_fn)
         self.assertIn("ret = ath11k_wmi_vdev_set_param_cmd(ar, dp->vdev_id,\n\t\t\t\t\t\t\t\t    WMI_VDEV_PARAM_BEACON_INTERVAL,\n\t\t\t\t\t\t\t\t    want_bcn_tu);", sync_fn)
-        self.assertIn("if (!ret)\n\t\t\t\t\tdp->sta_bcn_tu = want_bcn_tu;", sync_fn)
-        self.assertIn("want_bcn_tu = dp->is_ap ? 5000u : yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);", sync_fn)
+        self.assertIn("dp->sta_bcn_tu = want_bcn_tu;", sync_fn)
+        self.assertIn("((dp->is_ibss || dp->is_ndi) ? 0u : yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg));", sync_fn)
         self.assertIn("sarg.bcn_intval = want_bcn_tu;", sync_fn)
         self.assertIn("yudi_ath11k_awdl_dp_apply_post_up_locked(ar, dp, rxcfg);", sync_fn)
         self.assertIn("bcn=%u", sync_fn)
@@ -4910,6 +4911,415 @@ int main(void) {
 """
         out = run_full_proto_harness(body, "t_c8c_gate_b")
         self.assertIn("T_C8C_GATE_B_REARM_AMSDU_HIJACK_PASS", out)
+
+    def test_t_c9_ath11k_ibss_ndi_p2pcli_en0ps_and_split_edca_contracts(self) -> None:
+        ref_dir, err = resolve_linux_ath11k_ref()
+        if err:
+            self.fail(err)
+        if not ref_dir:
+            self.skipTest("linux ath11k reference source not present")
+
+        spec = importlib.util.spec_from_file_location("build_yudi_ath11k", ROOT / "scripts/build-yudi-ath11k.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        mac_c = mod.patch_ath11k_mac((ref_dir / "mac.c").read_text(encoding="utf-8"))
+
+        # 1. struct yudi_ath11k_awdl_dp fields & teardown reset
+        dp_struct = mac_c.split("struct yudi_ath11k_awdl_dp {")[1].split("};")[0]
+        for fld in ("bool is_ibss;", "bool is_ndi;", "bool is_p2p_client;", "bool en0_ps_forced;", "int en0_ps_vdev_id;"):
+            self.assertIn(fld, dp_struct)
+
+        # 2. yudi_ath11k_awdl_dp_sync_en0_ps_locked: NEVER sleeps under ar->data_lock, restores DISABLED cleanly
+        en0_ps_fn = mac_c.split("static void yudi_ath11k_awdl_dp_sync_en0_ps_locked(")[1].split("static int yudi_ath11k_awdl_dp_delete_one_unicast_peer_locked(")[0]
+        self.assertIn("WMI_STA_PS_PARAM_INACTIVITY_TIME, 25", en0_ps_fn)
+        self.assertIn("WMI_STA_PS_MODE_ENABLED", en0_ps_fn)
+        self.assertIn("WMI_STA_PS_MODE_DISABLED", en0_ps_fn)
+        # Every WMI call in sync_en0_ps_locked must occur strictly AFTER spin_unlock_bh(&ar->data_lock)
+        want_true_blk = en0_ps_fn.split("if (want_ps) {")[1].split("} else {")[0]
+        self.assertLess(want_true_blk.index("spin_unlock_bh(&ar->data_lock);"),
+                        want_true_blk.index("ath11k_wmi_set_sta_ps_param("))
+        # D-1: stale en0_ps_forced when !already_live must restore DISABLED via recursive sync_en0_ps_locked(ar, dp, false)
+        self.assertIn("if (dp->en0_ps_forced)\n\t\t\tyudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, false);", want_true_blk)
+        want_false_blk = en0_ps_fn.split("} else {")[1]
+        self.assertLess(want_false_blk.index("spin_unlock_bh(&ar->data_lock);"),
+                        want_false_blk.index("ath11k_wmi_pdev_set_ps_mode("))
+        # D-1: want_ps == false must NOT gate on iter->is_started (en0 disconnect clears is_started while vdev stays created)
+        self.assertNotIn("iter->is_started", want_false_blk)
+
+        # 3. teardown_locked restores en0 PS before vdev_down and clears Cycle 9 fields
+        td_fn = mac_c.split("static void yudi_ath11k_awdl_dp_teardown_locked(")[1].split("static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(")[0]
+        self.assertLess(td_fn.index("yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, false);"),
+                        td_fn.index("ath11k_wmi_vdev_down(ar, vdev_id)"))
+        for clr in ("dp->is_ibss = false;", "dp->is_ndi = false;", "dp->is_p2p_client = false;",
+                    "dp->en0_ps_forced = false;", "dp->en0_ps_vdev_id = -1;"):
+            self.assertIn(clr, td_fn)
+
+        # 4. create_vdev_locked: IBSS (0x08000000), NDI (0x10000000 + svc_map guard -> -EOPNOTSUPP), P2P_CLIENT (0x40000000)
+        create_fn = mac_c.split("static int yudi_ath11k_awdl_dp_create_vdev_locked(")[1].split("static void yudi_ath11k_awdl_dp_apply_post_up_locked(")[0]
+        for tok in (
+            "bool want_ibss = !want_ap && !!(rxcfg & 0x08000000);",
+            "bool want_ndi = !want_ap && !want_ibss && !!(rxcfg & 0x10000000);",
+            "bool want_p2p_cli = !want_ap && !want_ibss && !want_ndi && !!(rxcfg & 0x40000000);",
+            "WMI_TLV_SERVICE_NAN_DATA",
+            "WMI_TLV_SERVICE_NDI_DBS_SUPPORT",
+            "WMI_TLV_SERVICE_NDI_SAP_SUPPORT",
+            "return -EOPNOTSUPP;",
+            "WMI_VDEV_TYPE_IBSS",
+            "arvif->vdev_type = 7u;",
+            "WMI_VDEV_SUBTYPE_P2P_CLIENT",
+            "arvif->dtim_period = (want_ibss || want_ndi) ? 0 : 1;",
+        ):
+            self.assertIn(tok, create_fn)
+
+        # 5. apply_post_up_locked & apply_wmm_locked: STA-only block gated on !is_ap && !is_ibss && !is_ndi, split EDCA
+        post_up = mac_c.split("static void yudi_ath11k_awdl_dp_apply_post_up_locked(")[1].split("static int yudi_ath11k_awdl_dp_sync_vdev(")[0]
+        self.assertIn("if (!dp->is_ap && !dp->is_ibss && !dp->is_ndi)", post_up)
+        self.assertLess(post_up.index("yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, !!(rxcfg & 0x20000000));"),
+                        post_up.index("yudi_ath11k_awdl_dp_apply_wmm_locked(ar, dp, rxcfg);"))
+        self.assertIn("else if (other_started <= 0 || dp->en0_ps_forced)", post_up)
+        self.assertIn("wmm.ac_be.aifs = 2; wmm.ac_be.cwmin = 7;  wmm.ac_be.cwmax = 15;   wmm.ac_be.txop = 94;", post_up)
+        self.assertIn("wmm.ac_be.aifs = 3; wmm.ac_be.cwmin = 15; wmm.ac_be.cwmax = 1023; wmm.ac_be.txop = 64;", post_up)
+
+        # 6. sync_vdev: Zero-beacon IBSS/NDI invariant + fast-path unconditional en0_ps/WMM sync + silicon svc_map diagnostics
+        sync_fn = mac_c.split("static int yudi_ath11k_awdl_dp_sync_vdev(")[1].split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
+        for tok in (
+            "if (!ret && !dp->is_ap && !dp->is_ibss && !dp->is_ndi)",
+            "if (!ret)\n\t\t\tyudi_ath11k_awdl_dp_apply_wmm_locked(ar, dp, rxcfg);",
+            "((dp->is_ibss || dp->is_ndi) ? 0u : yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg));",
+            "sarg.dtim_period = (dp->is_ibss || dp->is_ndi) ? 0 : 1;",
+            "else if (dp->is_ibss || dp->is_ndi)",
+            "ath11k_wmi_vdev_up(ar, dp->vdev_id, 0, yudi_awdl_bss_mac, NULL, 0, 0)",
+            "v0ps=%d",
+            "nan=%d/%d ndi=%d/%d",
+            "WMI_TLV_SERVICE_NAN",
+        ):
+            self.assertIn(tok, sync_fn)
+
+        # 7. ensure_peer: peer capability upgrade delete-before-recreate + IBSS/NDI peer types + STA stays TDLS
+        ensure_fn = mac_c.split("static int yudi_ath11k_awdl_dp_ensure_peer(")[1].split("static int yudi_ath11k_awdl_dp_reset_peer(")[0]
+        self.assertLess(ensure_fn.index("yudi_ath11k_awdl_dp_delete_one_unicast_peer_locked(ar, dp, free_idx);"),
+                        ensure_fn.index("yudi_ath11k_awdl_dp_create_peer_locked(ar, arvif, peer_mac, peer_type);"))
+        self.assertIn("if (dp->is_ibss)\n\t\t\tpeer_type = WMI_PEER_TYPE_DEFAULT;", ensure_fn)
+        self.assertIn("else if (dp->is_ndi)\n\t\t\tpeer_type = (rxcfg & 0x0004) ? WMI_PEER_TYPE_DEFAULT : 4u;", ensure_fn)
+        self.assertIn("use_tdls_wmi = !dp->is_ap && !dp->is_ibss && !dp->is_ndi &&", ensure_fn)
+
+    def test_t_c9_ctrl_xfer_hold_filter_2g_psf_vht_guard_ping6_lock_and_diag_bounds(self) -> None:
+        body = r"""
+extern int yudi_awdl_dp_rx_eth_hook(const uint8_t *eth, size_t len, int8_t rssi, uint32_t freq_mhz, int path_tag);
+
+static int g_c9_sync = 0, g_c9_td = 0, g_c9_ensure = 0, g_c9_last_vht80 = -1, g_c9_last_nss = -1, g_c9_setup_ba = 0;
+static uint32_t g_c9_last_freq = 0u;
+
+static int c9_sync(void *ctx, const uint8_t self_mac[6], uint32_t freq, uint8_t bw) {
+    (void)ctx; (void)self_mac; (void)bw;
+    g_c9_sync++;
+    g_c9_last_freq = freq;
+    return 0;
+}
+static int c9_ensure(void *ctx, const uint8_t peer_mac[6], int is_vht80, uint8_t max_nss) {
+    (void)ctx; (void)peer_mac;
+    g_c9_ensure++;
+    g_c9_last_vht80 = is_vht80;
+    g_c9_last_nss = (int)max_nss;
+    return 0;
+}
+static int c9_setup_rx_ba(void *ctx, const uint8_t peer_mac[6], uint8_t tid, uint16_t win_sz, uint16_t ssn) {
+    (void)ctx; (void)peer_mac; (void)tid; (void)win_sz; (void)ssn;
+    g_c9_setup_ba++;
+    return 0;
+}
+static int c9_tx_data(void *ctx, const uint8_t *f, size_t len, uint8_t tid, int raw) {
+    (void)ctx; (void)f; (void)len; (void)tid; (void)raw;
+    yudi_awdl_hw_dp_tx_compl_hook(0);
+    return 0;
+}
+static int c9_tx_mgmt(void *ctx, const uint8_t *f, size_t len, int no_ack) {
+    (void)ctx; (void)f; (void)len; (void)no_ack;
+    return 0;
+}
+static void c9_teardown(void *ctx) { (void)ctx; g_c9_td++; }
+
+static const struct yudi_awdl_hw_dp_ops g_c9_ops = {
+    c9_sync, c9_ensure, NULL, c9_setup_rx_ba, c9_tx_data, c9_tx_mgmt, c9_teardown
+};
+
+static void downgrade_psf_ht_1ss(uint8_t *psf, size_t psf_len) {
+    /* AWDL TLVs start at 24 (802.11 hdr) + 12 (Action/OUI/AWDL hdr) = 36: [type:1][len:2][val:len] */
+    size_t off = 36u;
+    while (off + 3u <= psf_len) {
+        uint8_t t = psf[off];
+        uint16_t l = (uint16_t)(psf[off + 1u] | ((uint16_t)psf[off + 2u] << 8));
+        if (off + 3u + l > psf_len) break;
+        if (t == 0x07u && l >= 8u) {
+            psf[off + 3u + 6u] = 0u; /* 1SS HT20 only */
+        }
+        off += 3u + l;
+    }
+}
+
+static size_t build_addba_req(uint8_t out[33], const uint8_t da[6], const uint8_t sa[6], uint8_t tok) {
+    static const uint8_t bssid[6] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
+    memset(out, 0, 33);
+    out[0] = 0xd0u;
+    memcpy(out + 4, da, 6);
+    memcpy(out + 10, sa, 6);
+    memcpy(out + 16, bssid, 6);
+    out[24] = 3u; /* BACK */
+    out[25] = 0u; /* ADDBA_REQ */
+    out[26] = tok;
+    uint16_t bap = (uint16_t)(2u | (0u << 2) | (64u << 6)); /* imm=1, tid=0, win=64 */
+    out[27] = (uint8_t)(bap & 0xffu);
+    out[28] = (uint8_t)(bap >> 8);
+    return 33u;
+}
+
+static size_t build_ipv6_tcp(uint8_t *out, const uint8_t da[6], const uint8_t sa[6],
+                             uint8_t flags, uint8_t doff_words, size_t payload_len) {
+    size_t tcp_hlen = (size_t)doff_words * 4u;
+    size_t total = 54u + (tcp_hlen >= 20u ? tcp_hlen : 20u) + payload_len;
+    memset(out, 0, total);
+    memcpy(out, da, 6); memcpy(out + 6, sa, 6);
+    out[12] = 0x86u; out[13] = 0xddu;
+    out[14] = 0x60u;
+    out[20] = 6u; /* TCP */
+    out[66] = (uint8_t)((doff_words & 0x0fu) << 4);
+    out[67] = flags;
+    return total;
+}
+
+static size_t build_ipv6_udp(uint8_t *out, const uint8_t da[6], const uint8_t sa[6],
+                             uint16_t sport, uint16_t dport, size_t payload_len) {
+    size_t total = 62u + payload_len;
+    memset(out, 0, total);
+    memcpy(out, da, 6); memcpy(out + 6, sa, 6);
+    out[12] = 0x86u; out[13] = 0xddu;
+    out[14] = 0x60u;
+    out[20] = 17u; /* UDP */
+    out[54] = (uint8_t)(sport >> 8); out[55] = (uint8_t)(sport & 0xffu);
+    out[56] = (uint8_t)(dport >> 8); out[57] = (uint8_t)(dport & 0xffu);
+    return total;
+}
+
+static size_t build_ipv6_icmp(uint8_t *out, const uint8_t da[6], const uint8_t sa[6],
+                              uint8_t icmp_type, size_t extra) {
+    size_t total = 58u + extra;
+    memset(out, 0, total);
+    memcpy(out, da, 6); memcpy(out + 6, sa, 6);
+    out[12] = 0x86u; out[13] = 0xddu;
+    out[14] = 0x60u;
+    out[20] = 58u; /* ICMPv6 */
+    out[54] = icmp_type;
+    return total;
+}
+
+int main(void) {
+    const uint8_t self_mac[6] = { 0x06, 0x99, 0x11, 0x22, 0x33, 0x44 };
+    const uint8_t peer_mac[6] = { 0x02, 0x99, 0xaa, 0xbb, 0xcc, 0xdd };
+    struct nw_wifi_awdl_events ev = { 0 };
+    nw_wifi_awdl_set_events(&ev);
+    yudi_awdl_register_hw_dp(&g_c9_ops, (void *)0x1);
+    memcpy(g_mock_cc, "US", 3);
+    g_sta_state = NW_STA_UP;
+    g_sta_home_freq = 5745u; /* Ch 149 is in US idle_chanseq -> same-channel preference! */
+    g_coex_busy = 0;
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, self_mac) == 0);
+
+    /* Discover peer via 2.4 GHz (2437 MHz) HT20-only PSF (no VHT caps): MUST NOT downgrade 5 GHz VHT80! */
+    struct nw_awdl_proto *peer = (struct nw_awdl_proto *)calloc(1, sizeof *peer);
+    assert(nw_awdl_proto_init(peer, peer_mac, g_now_ms) == 0);
+    nw_awdl_proto_set_country(peer, "US");
+    nw_awdl_proto_set_vht80(peer, false, false); /* HT20 only */
+    nw_awdl_proto_set_enabled(peer, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    /* Force peer metric lower so local stays self-master (!has_master_sync) for US Ch 149 check */
+    peer->election.self_metric = 10u;
+    peer->election.master_metric = 10u;
+    uint8_t psf[1500]; size_t psf_len = 0;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    downgrade_psf_ht_1ss(psf, psf_len); /* Genuine 1SS HT20 on 2.4 GHz Ch 6 */
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 2437u, -45) == 1);
+    yudi_awdl_step();
+
+    /* 1. F2 control-packet filter under sta_up=1: NDP NS/NA, mDNS UDP 5353, 0-byte UDP, TCP RST,
+     *    0-payload TCP ACK/FIN MUST NOT trigger HWDP sync_vdev! */
+    static uint8_t pkt[1500];
+    size_t len;
+    len = build_ipv6_icmp(pkt, peer_mac, self_mac, 135u, 16u); /* NDP NS */
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    len = build_ipv6_icmp(pkt, peer_mac, self_mac, 136u, 16u); /* NDP NA */
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    len = build_ipv6_udp(pkt, peer_mac, self_mac, 5353u, 5353u, 40u); /* mDNS */
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    len = build_ipv6_udp(pkt, peer_mac, self_mac, 40000u, 8770u, 0u); /* 0-byte UDP */
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    len = build_ipv6_tcp(pkt, peer_mac, self_mac, 0x04u, 5u, 0u); /* TCP RST */
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    len = build_ipv6_tcp(pkt, peer_mac, self_mac, 0x10u, 5u, 0u); /* 0-payload TCP ACK */
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    len = build_ipv6_tcp(pkt, peer_mac, self_mac, 0x11u, 5u, 0u); /* 0-payload TCP FIN|ACK */
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    /* Bogus TCP data offset (doff=0 -> clamped to 20 B, len=74 -> 0-payload ACK; doff=15 -> 60 B, len=114 -> 0-payload ACK) */
+    len = build_ipv6_tcp(pkt, peer_mac, self_mac, 0x10u, 0u, 0u);
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    len = build_ipv6_tcp(pkt, peer_mac, self_mac, 0x10u, 15u, 0u);
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    /* Truncated IPv6 L4 frames (nh=6 len=60, nh=17 len=56, nh=58 len=55) MUST NOT arm HWDP or OOB-read! */
+    const uint8_t trunc_nh[3] = { 6u, 17u, 58u };
+    const size_t trunc_len[3] = { 60u, 56u, 55u };
+    for (int ti = 0; ti < 3; ti++) {
+        memset(pkt, 0, trunc_len[ti]);
+        memcpy(pkt, peer_mac, 6); memcpy(pkt + 6, self_mac, 6);
+        pkt[12] = 0x86u; pkt[13] = 0xddu; pkt[20] = trunc_nh[ti];
+        assert(nw_wifi_awdl_tx(pkt, trunc_len[ti]) == 0);
+        assert(yudi_awdl_dp_rx_eth_hook(pkt, trunc_len[ti], -40, 5745u, 3) == 1);
+    }
+    yudi_awdl_step();
+    assert(g_c9_sync == 0); /* None of the control or truncated L4 packets armed HWDP under sta_up=1! */
+
+    /* 2. ICMPv6 Echo Request (128, ping6) TX MUST escalate AND arm HWDP;
+     *    US self-master with STA on Ch 149 (5745) MUST prefer 5745 MHz over Ch 44 (5220);
+     *    2.4 GHz 1SS HT20-only PSF MUST NOT downgrade ensure_peer (stays is_vht80=1 && max_nss=2),
+     *    and a subsequent 5 GHz VHT80 2SS PSF MUST cause ZERO duplicate ensure_peer calls!
+     *    hwdp_5g_lock MUST be truthful immediately (!sw_addba_en)! */
+    len = build_ipv6_icmp(pkt, peer_mac, self_mac, 128u, 32u);
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    struct nw_wifi_awdl_status st;
+    nw_wifi_awdl_status_get(&st);
+    assert(st.escalated == 1u);
+    yudi_awdl_step();
+    assert(g_c9_sync == 1 && g_c9_last_freq == 5745u);
+    assert(g_c9_ensure == 1 && g_c9_last_vht80 == 1 && g_c9_last_nss == 2); /* P1-1: 2.4 GHz 1SS HT20 PSF did NOT downgrade! */
+    /* Subsequent 5 GHz VHT80 2SS PSF + TX must NOT trigger duplicate ensure_peer! */
+    nw_awdl_proto_set_vht80(peer, true, false);
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    len = build_ipv6_icmp(pkt, peer_mac, self_mac, 128u, 32u);
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    yudi_awdl_step();
+    assert(g_c9_ensure == 1);
+    nw_awdl_proto_set_vht80(peer, false, false); /* restore HT20-only for Step 4 */
+    /* Verify hwdp_5g_lock is active (slot freq stays 5745 on next step) */
+    nw_wifi_awdl_status_get(&st);
+    assert(st.current_freq_mhz == 5745u);
+
+    /* 3. Concurrent sta_up=1 hold is 2.5 s (NOT 8.0 s): ongoing mDNS/NDP/RST MUST NOT extend it,
+     *    so HWDP tears down cleanly at +2600 ms! */
+    for (int k = 0; k < 4; k++) {
+        g_now_ms += 650u;
+        assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+        assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 2437u, -45) == 1);
+        len = build_ipv6_udp(pkt, self_mac, peer_mac, 5353u, 5353u, 40u); /* mDNS RX */
+        assert(yudi_awdl_dp_rx_eth_hook(pkt, len, -40, 5745u, 3) == 1);
+        len = build_ipv6_icmp(pkt, peer_mac, self_mac, 135u, 16u); /* NDP NS TX */
+        assert(nw_wifi_awdl_tx(pkt, len) == 0);
+        len = build_ipv6_tcp(pkt, self_mac, peer_mac, 0x04u, 5u, 0u); /* closed-port RST RX */
+        assert(yudi_awdl_dp_rx_eth_hook(pkt, len, -40, 5745u, 3) == 1);
+        yudi_awdl_step();
+    }
+    assert(g_c9_td == 1);
+
+    /* 3b. D-4: sta_up=1 RX bulk gate: 7 small unicast UDP RX pkts (<= 512 B) within 250 ms MUST NOT arm HWDP,
+     *     8th small RX pkt within 250 ms DOES arm HWDP; then after teardown, a single 1500 B RX pkt arms immediately! */
+    len = build_ipv6_udp(pkt, self_mac, peer_mac, 40001u, 8770u, 64u);
+    for (int i = 0; i < 7; i++) {
+        assert(yudi_awdl_dp_rx_eth_hook(pkt, len, -40, 5745u, 3) == 1);
+    }
+    yudi_awdl_step();
+    assert(g_c9_sync == 1); /* 7 small RX pkts did NOT arm HWDP */
+    assert(yudi_awdl_dp_rx_eth_hook(pkt, len, -40, 5745u, 3) == 1); /* 8th pkt within 250 ms */
+    yudi_awdl_step();
+    assert(g_c9_sync == 2); /* 8th small RX pkt armed HWDP! */
+    g_now_ms += 2600u;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 2437u, -45) == 1);
+    yudi_awdl_step();
+    assert(g_c9_td == 2);
+    /* Single 1500 B bulk RX packet arms HWDP immediately */
+    len = build_ipv6_udp(pkt, self_mac, peer_mac, 40001u, 8770u, 1438u);
+    assert(len == 1500u);
+    assert(yudi_awdl_dp_rx_eth_hook(pkt, len, -40, 5745u, 3) == 1);
+    yudi_awdl_step();
+    assert(g_c9_sync == 3);
+    g_now_ms += 2600u;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 2437u, -45) == 1);
+    yudi_awdl_step();
+    assert(g_c9_td == 3);
+
+    /* 4. P1-1: Fresh peer2 discovered via 5 GHz (5745 MHz) HT20/1SS PSF starts at is_vht80=0 && max_nss=1;
+     *    then ADDBA_REQ sets up RX BA (+1) and 8-MSDU A-MPDU latches txr_ampdu_seen=1 (rxf=4);
+     *    upgrading via 5 GHz VHT80/2SS PSF recreates peer2 at is_vht80=1 && max_nss=2,
+     *    automatically re-invokes setup_rx_ba (+1), AND clears txr_ampdu_seen so TX-BA re-arms (rxf=0)! */
+    const uint8_t peer2_mac[6] = { 0x02, 0x99, 0xbb, 0xcc, 0xdd, 0xee };
+    struct nw_awdl_proto *peer2 = (struct nw_awdl_proto *)calloc(1, sizeof *peer2);
+    assert(nw_awdl_proto_init(peer2, peer2_mac, g_now_ms) == 0);
+    nw_awdl_proto_set_country(peer2, "US");
+    nw_awdl_proto_set_vht80(peer2, false, false);
+    nw_awdl_proto_set_enabled(peer2, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    peer2->election.self_metric = 10u;
+    peer2->election.master_metric = 10u;
+    int ensure_before_4 = g_c9_ensure;
+    assert(nw_awdl_proto_build_psf(peer2, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    downgrade_psf_ht_1ss(psf, psf_len);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    yudi_awdl_step();
+    len = build_ipv6_tcp(pkt, peer2_mac, self_mac, 0x02u, 5u, 0u); /* TCP SYN -> arms HWDP */
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    yudi_awdl_step();
+    assert(g_c9_sync == 4 && g_c9_ensure == ensure_before_4 + 1 && g_c9_last_vht80 == 0 && g_c9_last_nss == 1);
+    /* Inject ADDBA_REQ -> setup_rx_ba (+1), plus 16 unicast TX + 8-MSDU A-MPDU -> latches txr_ampdu_seen */
+    uint8_t areq[33];
+    size_t alen = build_addba_req(areq, self_mac, peer2_mac, 5u);
+    assert(yudi_awdl_dp_rx_dot11_hook(areq, alen, -40, 5745u, 1) == 1);
+    len = build_ipv6_udp(pkt, peer2_mac, self_mac, 40001u, 8770u, 64u);
+    for (int i = 0; i < 16; i++) {
+        assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    }
+    yudi_awdl_step();
+    assert(g_c9_setup_ba == 1);
+    for (int m = 0; m < 8; m++) {
+        yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x9999u, 5u, 1u, 1, 2u, 9u, 2u, 1u);
+    }
+    g_now_ms += 60u;
+    yudi_awdl_step();
+    assert(g_last_rxf_mode == 4); /* A-MPDU latched -> rxf stays 4 */
+    /* Now peer2 upgrades to 5 GHz VHT80 2SS -> recreate peer2, restore RX BA (+1), clear txr_ampdu_seen -> rxf=0! */
+    nw_awdl_proto_set_vht80(peer2, true, false);
+    assert(nw_awdl_proto_build_psf(peer2, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    assert(nw_wifi_awdl_tx(pkt, len) == 0);
+    yudi_awdl_step();
+    assert(g_c9_ensure == ensure_before_4 + 2 && g_c9_last_vht80 == 1 && g_c9_last_nss == 2);
+    assert(g_c9_setup_ba == 2); /* RX BA automatically restored on recreated peer2! */
+    yudi_awdl_step();
+    assert(g_last_rxf_mode == 0); /* txr_ampdu_seen cleared -> BA window cleanly re-armed! */
+    free(peer2);
+
+    /* 5. HWDP_SIG_MASK live-toggle teardown for Cycle 9 bits (0x08000000, 0x10000000, 0x20000000, 0x40000000) */
+    int td_before = g_c9_td;
+    int sync_before = g_c9_sync;
+    const int c9_bits[4] = { 0x08000000, 0x10000000, 0x20000000, 0x40000000 };
+    for (int b = 0; b < 4; b++) {
+        nw_wifi_awdl_rxcfg(1, c9_bits[b]);
+        yudi_awdl_step();
+        assert(g_c9_td == td_before + b + 1 && g_c9_sync == sync_before + b + 1);
+    }
+
+    /* 6. Signed 31-bit worst-case rxcfg=0x7fffffff diag_text strictly < 640 B */
+    nw_wifi_awdl_rxcfg(1, 0x7fffffff);
+    char diag[640] = {0};
+    assert(nw_wifi_awdl_diag_text(diag, sizeof diag) == 0);
+    assert(strstr(diag, "rxcfg=2147483647") != NULL);
+    assert(strlen(diag) < 640u);
+
+    free(peer);
+    puts("T_C9_CTRL_FILTER_2G_GUARD_DIAG_PASS");
+    return 0;
+}
+"""
+        out = run_full_proto_harness(body, "t_c9_runtime")
+        self.assertIn("T_C9_CTRL_FILTER_2G_GUARD_DIAG_PASS", out)
 
 
 if __name__ == "__main__":

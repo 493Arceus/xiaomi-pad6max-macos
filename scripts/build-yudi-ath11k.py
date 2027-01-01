@@ -1043,6 +1043,11 @@ struct yudi_ath11k_awdl_dp {
 	bool anchor_authorized;
 	bool is_ap;
 	bool ap_awdl_bssid;
+	bool is_ibss;
+	bool is_ndi;
+	bool is_p2p_client;
+	bool en0_ps_forced;
+	int en0_ps_vdev_id;
 	bool tx_encap_raw;
 	bool tdls_vdev_enabled;
 	u16 anchor_peer_id;
@@ -1244,6 +1249,70 @@ static int yudi_ath11k_awdl_dp_create_peer_locked(struct ath11k *ar,
 	return 0;
 }
 
+static void yudi_ath11k_awdl_dp_sync_en0_ps_locked(struct ath11k *ar,
+						   struct yudi_ath11k_awdl_dp *dp,
+						   bool want_ps)
+{
+	struct ath11k_vif *iter;
+
+	if (!ar || !dp)
+		return;
+
+	if (want_ps) {
+		int en0_id = -1;
+		bool already_live = false;
+
+		spin_lock_bh(&ar->data_lock);
+		list_for_each_entry(iter, &ar->arvifs, list) {
+			if (!iter->awdl_dp &&
+			    iter->vdev_type == WMI_VDEV_TYPE_STA &&
+			    iter->vdev_subtype == WMI_VDEV_SUBTYPE_NONE &&
+			    iter->is_up) {
+				if (dp->en0_ps_forced && (int)iter->vdev_id == dp->en0_ps_vdev_id)
+					already_live = true;
+				if (en0_id < 0)
+					en0_id = (int)iter->vdev_id;
+			}
+		}
+		spin_unlock_bh(&ar->data_lock);
+
+		if (already_live)
+			return;
+		if (dp->en0_ps_forced)
+			yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, false);
+		if (en0_id >= 0) {
+			(void)ath11k_wmi_set_sta_ps_param(ar, (u32)en0_id,
+							  WMI_STA_PS_PARAM_INACTIVITY_TIME, 25);
+			if (!ath11k_wmi_pdev_set_ps_mode(ar, (u32)en0_id, WMI_STA_PS_MODE_ENABLED)) {
+				dp->en0_ps_forced = true;
+				dp->en0_ps_vdev_id = en0_id;
+			}
+		}
+	} else {
+		int target_id;
+		bool found = false;
+
+		if (!dp->en0_ps_forced)
+			return;
+		target_id = dp->en0_ps_vdev_id;
+		spin_lock_bh(&ar->data_lock);
+		list_for_each_entry(iter, &ar->arvifs, list) {
+			if (!iter->awdl_dp &&
+			    (int)iter->vdev_id == target_id &&
+			    iter->vdev_type == WMI_VDEV_TYPE_STA &&
+			    iter->vdev_subtype == WMI_VDEV_SUBTYPE_NONE) {
+				found = true;
+				break;
+			}
+		}
+		spin_unlock_bh(&ar->data_lock);
+		if (found)
+			(void)ath11k_wmi_pdev_set_ps_mode(ar, (u32)target_id, WMI_STA_PS_MODE_DISABLED);
+		dp->en0_ps_forced = false;
+		dp->en0_ps_vdev_id = -1;
+	}
+}
+
 static int yudi_ath11k_awdl_dp_delete_one_unicast_peer_locked(struct ath11k *ar,
 							      struct yudi_ath11k_awdl_dp *dp,
 							      int slot)
@@ -1321,6 +1390,7 @@ static void yudi_ath11k_awdl_dp_teardown_locked(struct ath11k *ar)
 
 	if (!dp)
 		return;
+	yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, false);
 	WRITE_ONCE(dp->ready, false);
 	synchronize_rcu();
 
@@ -1399,6 +1469,11 @@ static void yudi_ath11k_awdl_dp_teardown_locked(struct ath11k *ar)
 	dp->anchor_authorized = false;
 	dp->is_ap = false;
 	dp->ap_awdl_bssid = false;
+	dp->is_ibss = false;
+	dp->is_ndi = false;
+	dp->is_p2p_client = false;
+	dp->en0_ps_forced = false;
+	dp->en0_ps_vdev_id = -1;
 	dp->anchor_peer_id = 0;
 	dp->anchor_hw_peer_id = 0;
 	dp->anchor_ast_hash = 0;
@@ -1597,10 +1672,21 @@ static int yudi_ath11k_awdl_dp_create_vdev_locked(struct ath11k *ar,
 	int rxcfg = yudi_awdl_hwdp_rxcfg();
 	bool want_ap = !!(rxcfg & 0x40000);
 	bool want_ap_awdl_bssid = want_ap && !!(rxcfg & 0x80000);
+	bool want_ibss = !want_ap && !!(rxcfg & 0x08000000);
+	bool want_ndi = !want_ap && !want_ibss && !!(rxcfg & 0x10000000);
+	bool want_p2p_cli = !want_ap && !want_ibss && !want_ndi && !!(rxcfg & 0x40000000);
 	const u8 *anchor_mac = want_ap ? self_mac : yudi_awdl_bss_mac;
 	const u8 *vdev_bssid = (!want_ap || want_ap_awdl_bssid) ? yudi_awdl_bss_mac : self_mac;
 	int vdev_id, ret;
 	u16 nss;
+
+	if (want_ndi &&
+	    !test_bit(WMI_TLV_SERVICE_NAN_DATA, ab->wmi_ab.svc_map) &&
+	    !test_bit(WMI_TLV_SERVICE_NDI_DBS_SUPPORT, ab->wmi_ab.svc_map) &&
+	    !test_bit(WMI_TLV_SERVICE_NDI_SAP_SUPPORT, ab->wmi_ab.svc_map)) {
+		ath11k_warn(ab, "awdl_dp: NDI unsupported by fw svc_map\n");
+		return -EOPNOTSUPP;
+	}
 
 	if (!ab->free_vdev_map || ar->num_created_vdevs >= TARGET_NUM_VDEVS(ab))
 		return -EBUSY;
@@ -1610,6 +1696,8 @@ static int yudi_ath11k_awdl_dp_create_vdev_locked(struct ath11k *ar,
 		return -ENOMEM;
 
 	vif->type = want_ap ? NL80211_IFTYPE_AP : NL80211_IFTYPE_STATION;
+	if (want_ibss || want_ndi)
+		vif->type = NL80211_IFTYPE_ADHOC;
 	ether_addr_copy(vif->addr, self_mac);
 
 	arvif = ath11k_vif_to_arvif(vif);
@@ -1618,8 +1706,14 @@ static int yudi_ath11k_awdl_dp_create_vdev_locked(struct ath11k *ar,
 	arvif->awdl_dp = true;
 	arvif->vdev_type = want_ap ? WMI_VDEV_TYPE_AP : WMI_VDEV_TYPE_STA;
 	arvif->vdev_subtype = WMI_VDEV_SUBTYPE_NONE;
-	arvif->beacon_interval = want_ap ? 5000 : 1000;
-	arvif->dtim_period = 1;
+	if (want_ibss)
+		arvif->vdev_type = WMI_VDEV_TYPE_IBSS;
+	else if (want_ndi)
+		arvif->vdev_type = 7u;
+	else if (want_p2p_cli)
+		arvif->vdev_subtype = WMI_VDEV_SUBTYPE_P2P_CLIENT;
+	arvif->beacon_interval = want_ap ? 5000 : ((want_ibss || want_ndi) ? 0 : 1000);
+	arvif->dtim_period = (want_ibss || want_ndi) ? 0 : 1;
 	ether_addr_copy(arvif->bssid, vdev_bssid);
 
 	vdev_id = __ffs64(ab->free_vdev_map);
@@ -1627,7 +1721,7 @@ static int yudi_ath11k_awdl_dp_create_vdev_locked(struct ath11k *ar,
 
 	varg.if_id = vdev_id;
 	varg.type = arvif->vdev_type;
-	varg.subtype = WMI_VDEV_SUBTYPE_NONE;
+	varg.subtype = arvif->vdev_subtype;
 	varg.pdev_id = ar->pdev->pdev_id;
 	varg.mbssid_flags = WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP;
 	if (ar->pdev->cap.supported_bands & WMI_HOST_WLAN_2G_CAP) {
@@ -1658,6 +1752,9 @@ static int yudi_ath11k_awdl_dp_create_vdev_locked(struct ath11k *ar,
 	dp->vdev_id = vdev_id;
 	dp->is_ap = want_ap;
 	dp->ap_awdl_bssid = want_ap_awdl_bssid;
+	dp->is_ibss = want_ibss;
+	dp->is_ndi = want_ndi;
+	dp->is_p2p_client = want_p2p_cli;
 	ether_addr_copy(dp->self_mac, self_mac);
 	yudi_awdl_set_hwdp_vdev_id(vdev_id);
 
@@ -1731,14 +1828,17 @@ static inline u32 yudi_ath11k_awdl_dp_sta_bcn_tu_locked(struct ath11k *ar,
 	return (other_started > 0) ? 100u : 30000u;
 }
 
+static void yudi_ath11k_awdl_dp_apply_wmm_locked(struct ath11k *ar,
+						 struct yudi_ath11k_awdl_dp *dp,
+						 int rxcfg);
+
 static void yudi_ath11k_awdl_dp_apply_post_up_locked(struct ath11k *ar,
 						     struct yudi_ath11k_awdl_dp *dp,
 						     int rxcfg)
 {
-	struct wmi_wmm_params_all_arg wmm = {};
 	u32 vdev_id = (u32)dp->vdev_id;
 
-	if (!dp->is_ap) {
+	if (!dp->is_ap && !dp->is_ibss && !dp->is_ndi) {
 		u32 bcn_tu = yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);
 
 		if (!ath11k_wmi_set_peer_param(ar, yudi_awdl_bss_mac, vdev_id,
@@ -1771,12 +1871,28 @@ static void yudi_ath11k_awdl_dp_apply_post_up_locked(struct ath11k *ar,
 		}
 	}
 
+	yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, !!(rxcfg & 0x20000000));
 	(void)ath11k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_DYNAMIC_BW, 1, ar->pdev->pdev_id);
 	(void)ath11k_wmi_vdev_set_param_cmd(ar, vdev_id, WMI_VDEV_PARAM_BA_MODE,
 					    WMI_BA_MODE_BUFFER_SIZE_256);
 	(void)ath11k_wmi_vdev_set_param_cmd(ar, vdev_id, WMI_VDEV_PARAM_FEATURE_WMM, 1);
+	yudi_ath11k_awdl_dp_apply_wmm_locked(ar, dp, rxcfg);
+	(void)ath11k_wmi_vdev_set_param_cmd(ar, vdev_id, WMI_VDEV_PARAM_AMPDU_PER_AC, 0xFu);
+	(void)yudi_ath11k_wmi_vdev_set_custom_aggr_size(ar, vdev_id, 64u, 64u, 0u);
+}
+
+static void yudi_ath11k_awdl_dp_apply_wmm_locked(struct ath11k *ar,
+						 struct yudi_ath11k_awdl_dp *dp,
+						 int rxcfg)
+{
+	struct wmi_wmm_params_all_arg wmm = {};
+	u32 vdev_id = (u32)dp->vdev_id;
+	int other_started = ar->num_started_vdevs - (dp->is_started ? 1 : 0);
+
 	if (rxcfg & 0x8000) {
 		wmm.ac_be.aifs = 3; wmm.ac_be.cwmin = 15; wmm.ac_be.cwmax = 1023; wmm.ac_be.txop = 0;
+	} else if (other_started <= 0 || dp->en0_ps_forced) {
+		wmm.ac_be.aifs = 2; wmm.ac_be.cwmin = 7;  wmm.ac_be.cwmax = 15;   wmm.ac_be.txop = 94;
 	} else {
 		wmm.ac_be.aifs = 3; wmm.ac_be.cwmin = 15; wmm.ac_be.cwmax = 1023; wmm.ac_be.txop = 64;
 	}
@@ -1784,8 +1900,6 @@ static void yudi_ath11k_awdl_dp_apply_post_up_locked(struct ath11k *ar,
 	wmm.ac_vi.aifs = 2; wmm.ac_vi.cwmin = 7;  wmm.ac_vi.cwmax = 15;   wmm.ac_vi.txop = 94;
 	wmm.ac_vo.aifs = 2; wmm.ac_vo.cwmin = 3;  wmm.ac_vo.cwmax = 7;    wmm.ac_vo.txop = 47;
 	(void)ath11k_wmi_send_wmm_update_cmd_tlv(ar, vdev_id, &wmm, WMI_WMM_PARAM_TYPE_LEGACY);
-	(void)ath11k_wmi_vdev_set_param_cmd(ar, vdev_id, WMI_VDEV_PARAM_AMPDU_PER_AC, 0xFu);
-	(void)yudi_ath11k_wmi_vdev_set_custom_aggr_size(ar, vdev_id, 64u, 64u, 0u);
 }
 
 static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
@@ -1825,6 +1939,7 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 			return -ENOMEM;
 		}
 		g_yudi_awdl_dp->vdev_id = -1;
+		g_yudi_awdl_dp->en0_ps_vdev_id = -1;
 	}
 	dp = g_yudi_awdl_dp;
 	dp->ab = ab;
@@ -1839,7 +1954,9 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 			if (!ret)
 				WRITE_ONCE(dp->tx_encap_raw, want_raw);
 		}
-		if (!ret && !dp->is_ap) {
+		if (!ret)
+			yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, !!(rxcfg & 0x20000000));
+		if (!ret && !dp->is_ap && !dp->is_ibss && !dp->is_ndi) {
 			want_bcn_tu = yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);
 			if (dp->sta_bcn_tu != want_bcn_tu) {
 				ret = ath11k_wmi_vdev_set_param_cmd(ar, dp->vdev_id,
@@ -1849,6 +1966,8 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 					dp->sta_bcn_tu = want_bcn_tu;
 			}
 		}
+		if (!ret)
+			yudi_ath11k_awdl_dp_apply_wmm_locked(ar, dp, rxcfg);
 		mutex_unlock(&ar->conf_mutex);
 		return ret;
 	}
@@ -1877,9 +1996,10 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 		WRITE_ONCE(dp->tx_encap_raw, want_raw);
 	}
 
-	want_bcn_tu = dp->is_ap ? 5000u : yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);
+	want_bcn_tu = dp->is_ap ? 5000u :
+		      ((dp->is_ibss || dp->is_ndi) ? 0u : yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg));
 	sarg.vdev_id = dp->vdev_id;
-	sarg.dtim_period = 1;
+	sarg.dtim_period = (dp->is_ibss || dp->is_ndi) ? 0 : 1;
 	sarg.bcn_intval = want_bcn_tu;
 	sarg.hidden_ssid = dp->is_ap;
 	sarg.channel.freq = def.chan->center_freq;
@@ -1897,11 +2017,12 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 	sarg.mbssid_flags = WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP;
 
 	if (dp->is_up) {
+		yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, false);
 		WRITE_ONCE(dp->ready, false);
 		synchronize_rcu();
 		yudi_ath11k_awdl_dp_scrub_mgmt_queue_locked(ar, dp->vif);
 		yudi_ath11k_awdl_dp_delete_unicast_peers_locked(ar, dp);
-		if (!dp->is_ap && dp->anchor_authorized) {
+		if (!dp->is_ap && !dp->is_ibss && !dp->is_ndi && dp->anchor_authorized) {
 			(void)ath11k_wmi_set_peer_param(ar, yudi_awdl_bss_mac, dp->vdev_id,
 							WMI_PEER_AUTHORIZE, 0);
 			dp->anchor_authorized = false;
@@ -1951,6 +2072,13 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 				mutex_unlock(&ar->conf_mutex);
 				return ret;
 			}
+		} else if (dp->is_ibss || dp->is_ndi) {
+			ret = ath11k_wmi_vdev_up(ar, dp->vdev_id, 0, yudi_awdl_bss_mac, NULL, 0, 0);
+			if (ret) {
+				yudi_ath11k_awdl_dp_teardown_locked(ar);
+				mutex_unlock(&ar->conf_mutex);
+				return ret;
+			}
 		} else {
 			/* Associate BSS anchor peer BEFORE ath11k_wmi_vdev_up() using explicit (freq_mhz, eff_bw). */
 			ret = yudi_ath11k_awdl_dp_send_peer_assoc_locked(ar, arvif, freq_mhz, eff_bw,
@@ -1979,13 +2107,21 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 	dp->freq_mhz = freq_mhz;
 	dp->bw_mhz = eff_bw;
 	WRITE_ONCE(dp->ready, true);
-	ath11k_info(ab, "awdl_dp: vdev=%d up mode=%s freq=%u center1=%u width=%uMHz phymode=%u raw=%d bcn=%u anchor=(pid=%u hw=%u hash=0x%x) tdls_svc=%d srch=0x%x\n",
-		    dp->vdev_id, dp->is_ap ? (dp->ap_awdl_bssid ? "AP-BSS" : "AP") : "STA",
+	ath11k_info(ab, "awdl_dp: vdev=%d up mode=%s freq=%u center1=%u width=%uMHz phymode=%u raw=%d bcn=%u v0ps=%d anchor=(pid=%u hw=%u hash=0x%x) tdls_svc=%d nan=%d/%d ndi=%d/%d srch=0x%x\n",
+		    dp->vdev_id,
+		    dp->is_ap ? (dp->ap_awdl_bssid ? "AP-BSS" : "AP") :
+		    (dp->is_ibss ? "IBSS" : (dp->is_ndi ? "NDI" : (dp->is_p2p_client ? "STA-P2P" : "STA"))),
 		    freq_mhz, def.center_freq1, dp->bw_mhz, sarg.channel.mode,
-		    dp->tx_encap_raw ? 1 : 0, dp->is_ap ? 5000u : dp->sta_bcn_tu,
+		    dp->tx_encap_raw ? 1 : 0,
+		    dp->is_ap ? 5000u : ((dp->is_ibss || dp->is_ndi) ? 0u : dp->sta_bcn_tu),
+		    dp->en0_ps_forced ? 1 : 0,
 		    dp->anchor_peer_id, dp->anchor_hw_peer_id,
 		    dp->anchor_ast_hash,
 		    test_bit(WMI_TLV_SERVICE_TDLS, ab->wmi_ab.svc_map) ? 1 : 0,
+		    test_bit(WMI_TLV_SERVICE_NAN, ab->wmi_ab.svc_map) ? 1 : 0,
+		    test_bit(WMI_TLV_SERVICE_NAN_DATA, ab->wmi_ab.svc_map) ? 1 : 0,
+		    test_bit(WMI_TLV_SERVICE_NDI_DBS_SUPPORT, ab->wmi_ab.svc_map) ? 1 : 0,
+		    test_bit(WMI_TLV_SERVICE_NDI_SAP_SUPPORT, ab->wmi_ab.svc_map) ? 1 : 0,
 		    arvif->hal_addr_search_flags);
 	mutex_unlock(&ar->conf_mutex);
 	return 0;
@@ -2037,11 +2173,19 @@ static int yudi_ath11k_awdl_dp_ensure_peer(void *hw_ctx, const u8 peer_mac[6],
 	}
 
 	arvif = ath11k_vif_to_arvif(dp->vif);
+	if (READ_ONCE(dp->peers[free_idx].used))
+		(void)yudi_ath11k_awdl_dp_delete_one_unicast_peer_locked(ar, dp, free_idx);
+
 	if (!READ_ONCE(dp->peers[free_idx].used)) {
 		u32 peer_type = dp->is_ap ? WMI_PEER_TYPE_DEFAULT : WMI_PEER_TYPE_TDLS;
 		struct ath11k_peer *peer;
 
-		/* STA mode: strictly TDLS peer type (zero fallback); AP mode: standard STA client peer. */
+		if (dp->is_ibss)
+			peer_type = WMI_PEER_TYPE_DEFAULT;
+		else if (dp->is_ndi)
+			peer_type = (rxcfg & 0x0004) ? WMI_PEER_TYPE_DEFAULT : 4u;
+
+		/* STA mode: strictly TDLS peer type (zero fallback); AP/IBSS: DEFAULT; NDI: NAN_DATA(4). */
 		ret = yudi_ath11k_awdl_dp_create_peer_locked(ar, arvif, peer_mac, peer_type);
 		if (ret) {
 			mutex_unlock(&ar->conf_mutex);
@@ -2068,13 +2212,13 @@ static int yudi_ath11k_awdl_dp_ensure_peer(void *hw_ctx, const u8 peer_mac[6],
 		WRITE_ONCE(dp->peers[free_idx].used, true);
 	}
 
-	use_tdls_wmi = !dp->is_ap &&
+	use_tdls_wmi = !dp->is_ap && !dp->is_ibss && !dp->is_ndi &&
 		       (dp->peers[free_idx].peer_type == WMI_PEER_TYPE_TDLS) &&
 		       !(rxcfg & 0x0004) &&
 		       test_bit(WMI_TLV_SERVICE_TDLS, ab->wmi_ab.svc_map);
 	{
 		bool active_tdls = !!(rxcfg & 0x0008);
-		u16 associd = (u16)(dp->is_ap ? (free_idx + 1) : (free_idx + 2));
+		u16 associd = (u16)((dp->is_ap || dp->is_ibss || dp->is_ndi) ? (free_idx + 1) : (free_idx + 2));
 		if (use_tdls_wmi) {
 			if (!dp->tdls_vdev_enabled) {
 				u32 tdls_state = active_tdls ? 3u /* ACTIVE_EXTERNAL_CONTROL */ : 1u /* PASSIVE */;
