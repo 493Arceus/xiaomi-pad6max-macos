@@ -15,6 +15,17 @@ struct MenuBarSnapshot: Equatable {
     let downText: String
 }
 
+enum PopoverLayout {
+    static let width: CGFloat = 344
+
+    static func contentHeight(showDetails: Bool, screen: NSScreen? = NSScreen.main) -> CGFloat {
+        let visibleHeight = screen?.visibleFrame.height ?? 766
+        let maxHeight = max(360, visibleHeight - 48)
+        let naturalHeight: CGFloat = showDetails ? 800 : 640
+        return min(naturalHeight, maxHeight)
+    }
+}
+
 // MARK: - Live Telemetry Model (v3.7: Fixed-Width Stacked MenuBar + SLPI ALS/Gravity + ultra-low idle CPU)
 
 final class SystemStatsModel: ObservableObject {
@@ -103,6 +114,8 @@ final class SystemStatsModel: ObservableObject {
     var mouseNaturalScroll: Bool = true
     var trackpadNaturalScroll: Bool = true
     var showDetails: Bool = true
+    var popoverHeight: CGFloat = PopoverLayout.contentHeight(showDetails: true)
+    var onPopoverHeightChange: ((CGFloat) -> Void)?
 
     var isPopoverVisible: Bool = false {
         didSet {
@@ -518,7 +531,9 @@ final class SystemStatsModel: ObservableObject {
 
     func toggleDetails() {
         showDetails.toggle()
+        popoverHeight = PopoverLayout.contentHeight(showDetails: showDetails)
         notifyUI()
+        onPopoverHeightChange?(popoverHeight)
     }
 
     private func runPrivilegedShell(_ command: String) {
@@ -1127,6 +1142,8 @@ struct DashboardView: View {
                 .buttonStyle(.plain)
             }
 
+            ScrollView(.vertical, showsIndicators: true) {
+              VStack(spacing: 10) {
             // Row 1: CPU + RAM
             HStack(spacing: 8) {
                 // CPU Card
@@ -1136,14 +1153,6 @@ struct DashboardView: View {
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(.secondary)
                         Spacer()
-                        if model.cpuTempC > 1.0 {
-                            Text(String(format: "%.1f°C", model.cpuTempC))
-                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
-                                .foregroundColor(model.cpuTempC >= 75 ? .red : (model.cpuTempC >= 58 ? .orange : .green))
-                                .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background((model.cpuTempC >= 75 ? Color.red : (model.cpuTempC >= 58 ? Color.orange : Color.green)).opacity(0.14))
-                                .cornerRadius(4)
-                        }
                         Text("\(Int(model.cpuPercent.rounded()))%")
                             .font(.system(size: 15, weight: .bold, design: .rounded))
                     }
@@ -1317,6 +1326,10 @@ struct DashboardView: View {
                 .cornerRadius(12)
             }
 
+              }
+            }
+            .frame(maxHeight: .infinity)
+
             Button(action: { model.toggleDetails() }) {
                 HStack(spacing: 4) {
                     Image(systemName: model.showDetails ? "chevron.up" : "chevron.down")
@@ -1350,7 +1363,7 @@ struct DashboardView: View {
             .padding(.vertical, 4)
         }
         .padding(12)
-        .frame(width: 344)
+        .frame(width: PopoverLayout.width, height: model.popoverHeight)
     }
 
     private func chargePill(_ label: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -1370,6 +1383,7 @@ struct DashboardView: View {
             Text(k).font(.system(size: 10.5)).foregroundColor(.secondary)
             Spacer()
             Text(v).font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .lineLimit(1)
         }
     }
 
@@ -1470,8 +1484,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .transient
         popover.animates = false
         popover.delegate = self
+        popover.contentSize = NSSize(width: PopoverLayout.width, height: model.popoverHeight)
         popover.contentViewController = NSHostingController(rootView: DashboardView(model: model))
 
+        model.onPopoverHeightChange = { [weak self] height in
+            DispatchQueue.main.async {
+                self?.updatePopoverHeight(height)
+            }
+        }
         model.onStatusBarUpdate = { [weak self] snap in
             DispatchQueue.main.async {
                 self?.statusItem.button?.image = Self.renderMenuBarImage(snap)
@@ -1502,12 +1522,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         model.isPopoverVisible = false
     }
 
+    private func positionPopoverWindow() {
+        guard popover.isShown,
+              let win = popover.contentViewController?.view.window,
+              let btn = statusItem.button,
+              let btnWindow = btn.window else { return }
+        let screen = btnWindow.screen ?? NSScreen.main
+        guard let screen = screen else { return }
+        let visible = screen.visibleFrame
+        let btnRect = btnWindow.convertToScreen(btn.convert(btn.bounds, to: nil))
+        win.layoutIfNeeded()
+        let outer = win.frame.size
+        let x = min(max(btnRect.midX - outer.width * 0.5, visible.minX + 8), visible.maxX - outer.width - 8)
+        let topY = min(btnRect.minY, visible.maxY + 4)
+        let y = max(visible.minY + 8, topY - outer.height)
+        win.setFrame(NSRect(x: x, y: y, width: outer.width, height: outer.height), display: true)
+    }
+
+    private func updatePopoverHeight(_ height: CGFloat) {
+        popover.contentSize = NSSize(width: PopoverLayout.width, height: height)
+        if popover.isShown {
+            positionPopoverWindow()
+            DispatchQueue.main.async { [weak self] in
+                self?.positionPopoverWindow()
+            }
+        }
+    }
+
     @objc private func togglePopover(_ sender: Any?) {
         guard let btn = statusItem.button else { return }
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            model.popoverHeight = PopoverLayout.contentHeight(showDetails: model.showDetails)
+            popover.contentSize = NSSize(width: PopoverLayout.width, height: model.popoverHeight)
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+            positionPopoverWindow()
+            DispatchQueue.main.async { [weak self] in
+                self?.positionPopoverWindow()
+            }
             popover.contentViewController?.view.window?.makeKey()
         }
     }
