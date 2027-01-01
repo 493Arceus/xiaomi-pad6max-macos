@@ -568,6 +568,7 @@ public:
                         IOLog("ShengEthernet: %s ifnet_set_eflags(0x%08x) failed (%d)\n",
                               name, static_cast<unsigned>(kAwdlEflags), static_cast<int>(err));
                     }
+                    (void)ifnet_set_mtu(ifp, 1484u);
                 }
             }
         }

@@ -80,7 +80,7 @@ enum {
     YUDI_AWDL_TX_STALE_MS = 500,
     YUDI_AWDL_TX_DEDUP_TAIL = 64,
     YUDI_AWDL_HWDP_FAIL_MAX = 3,
-    YUDI_AWDL_HWDP_SWEEP_PERIOD_MS = 4500,
+    YUDI_AWDL_HWDP_SWEEP_PERIOD_MS = 30000,
     YUDI_AWDL_HWDP_SWEEP_DUR_MS = 180,
     YUDI_AWDL_RXCFG_NO_TDLS_WMI = 0x0004,
     YUDI_AWDL_RXCFG_TDLS_ACTIVE = 0x0008,
@@ -102,10 +102,13 @@ enum {
     YUDI_AWDL_RXCFG_NO_WMI_ADDBA = 0x1000000,
     YUDI_AWDL_RXCFG_FORCE_BCN_30K = 0x2000000,
     YUDI_AWDL_RXCFG_FORCE_BCN_100 = 0x4000000,
+    YUDI_AWDL_RXCFG_EN0_SUSPEND_DOWN = 0x08000000,
+    YUDI_AWDL_RXCFG_EN0_SUSPEND_STOP = 0x10000000,
+    YUDI_AWDL_RXCFG_COEX_MODE_MASK = 0x18000000,
     YUDI_AWDL_RXCFG_EN0_PS_COEX = 0x20000000,
     YUDI_AWDL_RXCFG_P2P_CLIENT_VDEV = 0x40000000,
     YUDI_AWDL_RX_PATH_CSUM_OK = 0x100,
-    YUDI_AWDL_RXCFG_HWDP_SIG_MASK = (0x0004 | 0x0008 | 0x0040 | 0x0400 | 0x0800 | 0x8000 | 0x40000 | 0x80000 | 0x100000 | 0x2000000 | 0x4000000 | 0x20000000 | 0x40000000),
+    YUDI_AWDL_RXCFG_HWDP_SIG_MASK = (0x0004 | 0x0008 | 0x0040 | 0x0400 | 0x0800 | 0x8000 | 0x40000 | 0x80000 | 0x100000 | 0x2000000 | 0x4000000 | 0x18000000 | 0x20000000 | 0x40000000),
 };
 
 struct yudi_awdl_hwdp_peer {
@@ -1150,6 +1153,49 @@ int yudi_awdl_hwdp_wmi_addba(void)
 int yudi_awdl_hwdp_rxcfg(void)
 {
     return __atomic_load_n(&g_awdl_rxcfg, __ATOMIC_RELAXED);
+}
+
+void yudi_awdl_get_peer_phy_caps(const uint8_t mac[6], uint16_t *ht_cap_out,
+                                 uint8_t *mpdu_density_out, uint32_t *vht_cap_out)
+{
+    static const uint8_t k_dens_us[8] = { 0u, 1u, 1u, 1u, 2u, 4u, 8u, 16u };
+    uint16_t ht_cap = 0x006fu;
+    uint8_t mpdu_dens = 4u;
+    uint32_t vht_cap = 0x03800030u;
+    struct yudi_awdl_runtime *rt = __atomic_load_n(&g_awdl, __ATOMIC_ACQUIRE);
+
+    if (rt && mac) {
+        awdl_lock();
+        for (unsigned i = 0; i < NW_AWDL_MAX_PEERS; i++) {
+            const struct nw_awdl_peer *p = &rt->proto.peers[i];
+            if (!p->in_use || memcmp(p->mac, mac, 6) != 0) {
+                continue;
+            }
+            if (p->has_ht_caps) {
+                uint16_t adv_ht = (uint16_t)((uint16_t)p->ht_caps[2] | ((uint16_t)p->ht_caps[3] << 8));
+                uint8_t raw_dens = (uint8_t)((p->ht_caps[4] >> 2) & 0x7u);
+                uint8_t dens_us = k_dens_us[raw_dens];
+                mpdu_dens = (dens_us < 4u) ? 4u : dens_us;
+                ht_cap = (uint16_t)(0x006fu | (adv_ht & 0x0800u) | (adv_ht & 0x0380u));
+            }
+            if (p->has_vht_caps) {
+                uint32_t adv_vht = (uint32_t)p->vht_caps[2] |
+                                   ((uint32_t)p->vht_caps[3] << 8) |
+                                   ((uint32_t)p->vht_caps[4] << 16) |
+                                   ((uint32_t)p->vht_caps[5] << 24);
+                uint32_t max_mpdu = adv_vht & 0x3u;
+                if (max_mpdu > 2u) {
+                    max_mpdu = 2u;
+                }
+                vht_cap = 0x03800030u | max_mpdu | (adv_vht & 0x00000180u);
+            }
+            break;
+        }
+        awdl_unlock();
+    }
+    if (ht_cap_out) *ht_cap_out = ht_cap;
+    if (mpdu_density_out) *mpdu_density_out = mpdu_dens;
+    if (vht_cap_out) *vht_cap_out = vht_cap;
 }
 
 int yudi_awdl_is_dot11_data(const uint8_t *frame, size_t len)
@@ -2575,69 +2621,8 @@ static void hwdp_tx_step_worker(struct yudi_awdl_runtime *rt, const struct yudi_
     /* Process incoming/outgoing BlockAck state machine. */
     hwdp_process_ba_worker(rt, ops, ctx, now_ms);
 
-    /* Periodic Sync Frame (PSF) via HWDP tx_mgmt */
-    size_t psf_len = 0u;
-    awdl_lock();
-    if (rt->proto.sync_enabled &&
-        (rt->proto.last_psf_ms == 0ULL || now_ms >= rt->proto.last_psf_ms + NW_AWDL_PSF_PERIOD_MS)) {
-        if (nw_awdl_proto_build_psf(&rt->proto, now_us, rt->act_frame, sizeof rt->act_frame, &psf_len) == 0) {
-            rt->proto.last_psf_ms = now_ms ? now_ms : 1ULL;
-        } else {
-            psf_len = 0u;
-        }
-    }
-    awdl_unlock();
-    if (psf_len > 0u && ops->tx_mgmt) {
-        (void)ops->tx_mgmt(ctx, rt->act_frame, psf_len, 1);
-    }
-
-    /* Master Indication Frame (MIF) via HWDP tx_mgmt */
-    size_t mif_len = 0u;
-    awdl_lock();
-    uint64_t mif_period = nw_awdl_proto_is_master(&rt->proto) ? NW_AWDL_MIF_PERIOD_MS : 48ULL;
-    if (rt->proto.sync_enabled &&
-        (rt->last_mif_ms == 0ULL || now_ms >= rt->last_mif_ms + mif_period)) {
-        if (nw_awdl_proto_build_mif(&rt->proto, now_us, rt->act_frame, sizeof rt->act_frame, &mif_len) == 0) {
-            rt->last_mif_ms = now_ms ? now_ms : 1ULL;
-        } else {
-            mif_len = 0u;
-        }
-    }
-    awdl_unlock();
-    if (mif_len > 0u && ops->tx_mgmt) {
-        (void)ops->tx_mgmt(ctx, rt->act_frame, mif_len, 1);
-    }
-
-    /* Queued userspace Action frames via HWDP tx_mgmt */
-    for (unsigned n = 0; n < YUDI_AWDL_ACT_QUEUE_CAP; n++) {
-        size_t flen = 0u;
-        int no_ack = 0;
-        awdl_lock();
-        if (rt->act_count > 0u) {
-            struct yudi_awdl_act_slot *s = &rt->act_q[rt->act_head];
-            uint16_t seq = rt->proto.action_seq++;
-            no_ack = nw_p2p_mac_is_broadcast(s->dst_mac) ? 1 : 0;
-            if (nw_awdl_wrap_raw_action_frame(s->dst_mac, rt->proto.self_mac, yudi_awdl_bssid,
-                                              seq, s->body, s->len,
-                                              rt->act_frame, sizeof rt->act_frame, &flen) == 0) {
-                rt->act_head = (rt->act_head + 1u) % YUDI_AWDL_ACT_QUEUE_CAP;
-                rt->act_count--;
-            } else {
-                rt->act_head = (rt->act_head + 1u) % YUDI_AWDL_ACT_QUEUE_CAP;
-                rt->act_count--;
-                flen = 0u;
-            }
-        }
-        awdl_unlock();
-        if (flen == 0u) {
-            break;
-        }
-        if (ops->tx_mgmt) {
-            (void)ops->tx_mgmt(ctx, rt->act_frame, flen, no_ack);
-        }
-    }
-
-    /* QoS Data fast-path: drain up to 512 frames/step, tx_dp_inflight cap 512, 1500 ms progress watchdog. */
+    /* QoS Data fast-path FIRST (ahead of PSF/MIF/Action): drain up to 512 frames/step,
+     * tx_dp_inflight cap 512, 1500 ms progress watchdog. */
     uint32_t dp_inf = __atomic_load_n(&rt->tx_dp_inflight, __ATOMIC_ACQUIRE);
     uint64_t last_prog = __atomic_load_n(&rt->tx_dp_last_progress_ms, __ATOMIC_RELAXED);
     if (rt->tx_dp_last_submit_ms > last_prog) {
@@ -2784,6 +2769,70 @@ static void hwdp_tx_step_worker(struct yudi_awdl_runtime *rt, const struct yudi_
                     (void)addba_fn(ctx, burst_macs[k]);
                 }
             }
+        }
+    }
+
+    /* Periodic Sync Frame (PSF) via HWDP tx_mgmt */
+    size_t psf_len = 0u;
+    awdl_lock();
+    if (rt->proto.sync_enabled &&
+        (rt->proto.last_psf_ms == 0ULL || now_ms >= rt->proto.last_psf_ms + NW_AWDL_PSF_PERIOD_MS)) {
+        if (nw_awdl_proto_build_psf(&rt->proto, now_us, rt->act_frame, sizeof rt->act_frame, &psf_len) == 0) {
+            rt->proto.last_psf_ms = now_ms ? now_ms : 1ULL;
+        } else {
+            psf_len = 0u;
+        }
+    }
+    awdl_unlock();
+    if (psf_len > 0u && ops->tx_mgmt) {
+        (void)ops->tx_mgmt(ctx, rt->act_frame, psf_len, 1);
+    }
+
+    /* Master Indication Frame (MIF) via HWDP tx_mgmt (paced to 220 ms during active data bursts). */
+    size_t mif_len = 0u;
+    int burst_active = (sent > 0u || __atomic_load_n(&rt->tx_dp_inflight, __ATOMIC_RELAXED) > 0u) ? 1 : 0;
+    awdl_lock();
+    uint64_t mif_period = burst_active ? 220ULL :
+        (nw_awdl_proto_is_master(&rt->proto) ? NW_AWDL_MIF_PERIOD_MS : 48ULL);
+    if (rt->proto.sync_enabled &&
+        (rt->last_mif_ms == 0ULL || now_ms >= rt->last_mif_ms + mif_period)) {
+        if (nw_awdl_proto_build_mif(&rt->proto, now_us, rt->act_frame, sizeof rt->act_frame, &mif_len) == 0) {
+            rt->last_mif_ms = now_ms ? now_ms : 1ULL;
+        } else {
+            mif_len = 0u;
+        }
+    }
+    awdl_unlock();
+    if (mif_len > 0u && ops->tx_mgmt) {
+        (void)ops->tx_mgmt(ctx, rt->act_frame, mif_len, 1);
+    }
+
+    /* Queued userspace Action frames via HWDP tx_mgmt */
+    for (unsigned n = 0; n < YUDI_AWDL_ACT_QUEUE_CAP; n++) {
+        size_t flen = 0u;
+        int no_ack = 0;
+        awdl_lock();
+        if (rt->act_count > 0u) {
+            struct yudi_awdl_act_slot *s = &rt->act_q[rt->act_head];
+            uint16_t seq = rt->proto.action_seq++;
+            no_ack = nw_p2p_mac_is_broadcast(s->dst_mac) ? 1 : 0;
+            if (nw_awdl_wrap_raw_action_frame(s->dst_mac, rt->proto.self_mac, yudi_awdl_bssid,
+                                              seq, s->body, s->len,
+                                              rt->act_frame, sizeof rt->act_frame, &flen) == 0) {
+                rt->act_head = (rt->act_head + 1u) % YUDI_AWDL_ACT_QUEUE_CAP;
+                rt->act_count--;
+            } else {
+                rt->act_head = (rt->act_head + 1u) % YUDI_AWDL_ACT_QUEUE_CAP;
+                rt->act_count--;
+                flen = 0u;
+            }
+        }
+        awdl_unlock();
+        if (flen == 0u) {
+            break;
+        }
+        if (ops->tx_mgmt) {
+            (void)ops->tx_mgmt(ctx, rt->act_frame, flen, no_ack);
         }
     }
 }
@@ -3145,7 +3194,7 @@ void yudi_awdl_step(void)
             if (!sta_up) {
                 /* Standalone: keep HWDP up on 5 GHz master social ch (VHT80),
                  * yielding briefly for P2P ROC discovery sweep when peer_count == 0
-                 * or periodically every 4.5 s for 180 ms while idle. */
+                 * or periodically every 30 s of idle while peer_count > 0. */
                 if (!xfer_active && rt->proto.peer_count == 0u) {
                     want_hwdp = 0;
                 } else if (!xfer_active && now_ms < rt->hwdp_sweep_until_ms) {
@@ -3156,7 +3205,7 @@ void yudi_awdl_step(void)
                     rt->hwdp_last_sweep_ms = now_ms;
                     want_hwdp = 0;
                 } else {
-                    if (rt->hwdp_last_sweep_ms == 0ULL) {
+                    if (xfer_active || rt->hwdp_last_sweep_ms == 0ULL) {
                         rt->hwdp_last_sweep_ms = now_ms ? now_ms : 1ULL;
                     }
                     want_hwdp = 1;
@@ -4297,6 +4346,15 @@ int yudi_awdl_hwdp_wmi_addba(void)
 int yudi_awdl_hwdp_rxcfg(void)
 {
     return __atomic_load_n(&g_mock_rxcfg, __ATOMIC_RELAXED);
+}
+
+void yudi_awdl_get_peer_phy_caps(const uint8_t mac[6], uint16_t *ht_cap_out,
+                                 uint8_t *mpdu_density_out, uint32_t *vht_cap_out)
+{
+    (void)mac;
+    if (ht_cap_out) *ht_cap_out = 0x006fu;
+    if (mpdu_density_out) *mpdu_density_out = 4u;
+    if (vht_cap_out) *vht_cap_out = 0x03800030u;
 }
 
 void yudi_awdl_hw_dp_tx_compl_ext_hook(int status_code, uint32_t ppdu_id,

@@ -4104,7 +4104,7 @@ int main(void) {
         self.assertIn("cap->is_peer_responder = 1u;", tdls_up)
 
         assoc_fn = mac_c.split("static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(")[1].split("static bool yudi_ath11k_awdl_80mhz_valid(")[0]
-        self.assertIn("arg->peer_ht_caps = (band == NL80211_BAND_5GHZ) ? 0x086f : 0x082d;", assoc_fn)
+        self.assertIn("arg->peer_ht_caps = (band == NL80211_BAND_5GHZ) ? peer_ht : (peer_ht & ~0x0842u);", assoc_fn)
         self.assertIn("if (do_authorize && (yudi_awdl_hwdp_rxcfg() & 0x100000))", assoc_fn)
         self.assertIn("WMI_PEER_AMPDU, 64", assoc_fn)
 
@@ -4684,7 +4684,7 @@ int main(void) {
         self.assertIn("dp->sta_bcn_tu = bcn_tu;", post_up)
         self.assertIn("wmm.ac_be.aifs = 3; wmm.ac_be.cwmin = 15; wmm.ac_be.cwmax = 1023; wmm.ac_be.txop = 64;", post_up)
         self.assertIn("wmm.ac_be.aifs = 2; wmm.ac_be.cwmin = 7;  wmm.ac_be.cwmax = 15;   wmm.ac_be.txop = 94;", post_up)
-        self.assertIn("else if (other_started <= 0 || dp->en0_ps_forced)", post_up)
+        self.assertIn("else if (other_started <= 0 || dp->en0_ps_forced || dp->en0_susp_mode != 0)", post_up)
 
         # 4. sync_vdev: fast-path live BEACON_INTERVAL update + VDEV_START want_bcn_tu + bcn=%u diag log
         sync_fn = mac_c.split("static int yudi_ath11k_awdl_dp_sync_vdev(")[1].split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
@@ -4967,9 +4967,9 @@ int main(void) {
         # 5. apply_post_up_locked & apply_wmm_locked: STA-only block gated on !is_ap, split EDCA
         post_up = mac_c.split("static void yudi_ath11k_awdl_dp_apply_post_up_locked(")[1].split("static int yudi_ath11k_awdl_dp_sync_vdev(")[0]
         self.assertIn("if (!dp->is_ap)", post_up)
-        self.assertLess(post_up.index("yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, !!(rxcfg & 0x20000000));"),
+        self.assertLess(post_up.index("yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, !!(rxcfg & 0x20000000) && dp->en0_susp_mode == 0);"),
                         post_up.index("yudi_ath11k_awdl_dp_apply_wmm_locked(ar, dp, rxcfg);"))
-        self.assertIn("else if (other_started <= 0 || dp->en0_ps_forced)", post_up)
+        self.assertIn("else if (other_started <= 0 || dp->en0_ps_forced || dp->en0_susp_mode != 0)", post_up)
         self.assertIn("wmm.ac_be.aifs = 2; wmm.ac_be.cwmin = 7;  wmm.ac_be.cwmax = 15;   wmm.ac_be.txop = 94;", post_up)
         self.assertIn("wmm.ac_be.aifs = 3; wmm.ac_be.cwmin = 15; wmm.ac_be.cwmax = 1023; wmm.ac_be.txop = 64;", post_up)
 
@@ -4977,7 +4977,7 @@ int main(void) {
         sync_fn = mac_c.split("static int yudi_ath11k_awdl_dp_sync_vdev(")[1].split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
         for tok in (
             "if (!ret && !dp->is_ap)",
-            "if (!ret)\n\t\t\tyudi_ath11k_awdl_dp_apply_wmm_locked(ar, dp, rxcfg);",
+            "if (!ret) {\n\t\t\tyudi_ath11k_awdl_dp_apply_wmm_locked(ar, dp, rxcfg);",
             "want_bcn_tu = dp->is_ap ? 5000u : yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);",
             "v0ps=%d",
             "nan=%d/%d ndi=%d/%d",
@@ -5283,17 +5283,11 @@ int main(void) {
     assert(g_last_rxf_mode == 0); /* txr_ampdu_seen cleared -> BA window cleanly re-armed! */
     free(peer2);
 
-    /* 5. HWDP_SIG_MASK live-toggle teardown for Cycle 9 active bits (0x20000000, 0x40000000),
-     *    while retired IBSS/NDI bits (0x08000000, 0x10000000) MUST NOT bounce HWDP! */
+    /* 5. HWDP_SIG_MASK live-toggle teardown for Cycle 9/11 active bits (0x08000000, 0x10000000, 0x20000000, 0x40000000) */
     int td_before = g_c9_td;
     int sync_before = g_c9_sync;
-    nw_wifi_awdl_rxcfg(1, 0x08000000);
-    yudi_awdl_step();
-    nw_wifi_awdl_rxcfg(1, 0x10000000);
-    yudi_awdl_step();
-    assert(g_c9_td == td_before && g_c9_sync == sync_before);
-    const int c9_bits[2] = { 0x20000000, 0x40000000 };
-    for (int b = 0; b < 2; b++) {
+    const int c9_bits[4] = { 0x08000000, 0x10000000, 0x20000000, 0x40000000 };
+    for (int b = 0; b < 4; b++) {
         nw_wifi_awdl_rxcfg(1, c9_bits[b]);
         yudi_awdl_step();
         assert(g_c9_td == td_before + b + 1 && g_c9_sync == sync_before + b + 1);
@@ -5551,11 +5545,10 @@ int main(void) {
 
     def test_t_c10_standalone_scan_guard_and_ibss_ndi_retirement_contracts(self) -> None:
         # 1. IBSS / NDI completely retired from YudiAwdlRadio.c and scripts/build-yudi-ath11k.py
+        #    (0x08000000 / 0x10000000 repurposed in Cycle 11 for EN0_SUSPEND_DOWN / EN0_SUSPEND_STOP)
         radio_c = (ROOT / "drivers/YudiAth11k/YudiAwdlRadio.c").read_text(encoding="utf-8")
         self.assertNotIn("YUDI_AWDL_RXCFG_IBSS_VDEV", radio_c)
         self.assertNotIn("YUDI_AWDL_RXCFG_NDI_VDEV", radio_c)
-        self.assertNotIn("0x08000000", radio_c)
-        self.assertNotIn("0x10000000", radio_c)
 
         build_py = (ROOT / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8")
         self.assertNotIn("WMI_VDEV_TYPE_IBSS", build_py)
@@ -5763,6 +5756,642 @@ int main(void) {
             )
             res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
             self.assertIn("T_C10_NW_STA_SCAN_GUARD_PASS", res.stdout)
+
+    def test_t_c11_peer_phy_caps_30s_sweep_and_data_first_mif_pacing(self) -> None:
+        body = r"""
+extern void yudi_awdl_get_peer_phy_caps(const uint8_t mac[6], uint16_t *ht_cap_out,
+                                        uint8_t *mpdu_density_out, uint32_t *vht_cap_out);
+
+static int g_c11_sync = 0, g_c11_td = 0, g_c11_tx_data = 0, g_c11_tx_mgmt = 0, g_c11_mif_cnt = 0;
+static int g_c11_order_seq = 0, g_c11_first_data_seq = 0, g_c11_first_mgmt_seq = 0;
+
+static int c11_sync(void *ctx, const uint8_t self_mac[6], uint32_t freq, uint8_t bw) {
+    (void)ctx; (void)self_mac; (void)freq; (void)bw;
+    g_c11_sync++;
+    return 0;
+}
+static int c11_ensure(void *ctx, const uint8_t peer_mac[6], int is_vht80, uint8_t max_nss) {
+    (void)ctx; (void)peer_mac; (void)is_vht80; (void)max_nss;
+    return 0;
+}
+static int c11_tx_data(void *ctx, const uint8_t *f, size_t len, uint8_t tid, int raw) {
+    (void)ctx; (void)f; (void)len; (void)tid; (void)raw;
+    g_c11_tx_data++;
+    g_c11_order_seq++;
+    if (!g_c11_first_data_seq) g_c11_first_data_seq = g_c11_order_seq;
+    yudi_awdl_hw_dp_tx_compl_hook(0);
+    return 0;
+}
+static int c11_tx_mgmt(void *ctx, const uint8_t *f, size_t len, int no_ack) {
+    (void)ctx; (void)no_ack;
+    g_c11_tx_mgmt++;
+    g_c11_order_seq++;
+    if (!g_c11_first_mgmt_seq) g_c11_first_mgmt_seq = g_c11_order_seq;
+    /* AWDL Action subtype is at offset 24 + 6 = 30 (MIF == 3) */
+    if (len >= 36u && f[24] == 127u && f[30] == 3u) g_c11_mif_cnt++;
+    return 0;
+}
+static void c11_teardown(void *ctx) { (void)ctx; g_c11_td++; }
+
+static const struct yudi_awdl_hw_dp_ops g_c11_ops = {
+    c11_sync, c11_ensure, NULL, NULL, c11_tx_data, c11_tx_mgmt, c11_teardown
+};
+
+static void patch_psf_phy_caps(uint8_t *psf, size_t psf_len, uint16_t ht_cap, uint8_t raw_dens, uint32_t vht_cap) {
+    size_t off = 40u;
+    while (off + 3u <= psf_len) {
+        uint8_t t = psf[off];
+        uint16_t l = (uint16_t)(psf[off + 1u] | ((uint16_t)psf[off + 2u] << 8));
+        if (off + 3u + l > psf_len) break;
+        if (t == 0x07u && l >= 8u) {
+            psf[off + 3u + 2u] = (uint8_t)(ht_cap & 0xffu);
+            psf[off + 3u + 3u] = (uint8_t)(ht_cap >> 8);
+            psf[off + 3u + 4u] = (uint8_t)((psf[off + 3u + 4u] & ~0x1cu) | ((raw_dens & 0x7u) << 2));
+        } else if (t == 0x11u && l >= 14u) {
+            /* NW_AWDL_TLV_IEEE80211_CNTNR: find EID 191 (VHT Caps IE, len 12) */
+            size_t sub = 0u;
+            while (sub + 2u <= l) {
+                uint8_t eid = psf[off + 3u + sub];
+                uint8_t elen = psf[off + 3u + sub + 1u];
+                if (eid == 191u && elen == 12u && sub + 14u <= l) {
+                    psf[off + 3u + sub + 2u] = (uint8_t)(vht_cap & 0xffu);
+                    psf[off + 3u + sub + 3u] = (uint8_t)((vht_cap >> 8) & 0xffu);
+                    psf[off + 3u + sub + 4u] = (uint8_t)((vht_cap >> 16) & 0xffu);
+                    psf[off + 3u + sub + 5u] = (uint8_t)((vht_cap >> 24) & 0xffu);
+                    break;
+                }
+                sub += 2u + elen;
+            }
+        }
+        off += 3u + l;
+    }
+}
+
+int main(void) {
+    const uint8_t self_mac[6] = { 0x06, 0xc1, 0x11, 0x22, 0x33, 0x44 };
+    const uint8_t peer_mac[6] = { 0x02, 0xc1, 0xaa, 0xbb, 0xcc, 0xdd };
+    const uint8_t unk_mac[6]  = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    struct nw_wifi_awdl_events ev = { 0 };
+    nw_wifi_awdl_set_events(&ev);
+    yudi_awdl_register_hw_dp(&g_c11_ops, (void *)0x1);
+    memcpy(g_mock_cc, "CN", 3);
+    g_sta_state = NW_STA_IDLE; /* Standalone mode */
+    g_coex_busy = 0;
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, self_mac) == 0);
+
+    /* 1. Unknown peer defaults */
+    uint16_t ht = 0; uint8_t dens = 0; uint32_t vht = 0;
+    yudi_awdl_get_peer_phy_caps(unk_mac, &ht, &dens, &vht);
+    assert(ht == 0x006fu && dens == 4u && vht == 0x03800030u);
+
+    /* 2. Peer PHY caps sanitization:
+     *    - raw_dens=0 (0 us) -> floored to 4 us; raw_dens=6 -> 8 us; raw_dens=7 -> 16 us
+     *    - ht_cap without 0x0800 clears MAX_AMSDU_7935; with 0x0800 sets it; preserves STBC (0x0380)
+     *    - vht_cap with MaxMPDU=3 (reserved) + BF/160MHz bits (0x001ff80c) + TX/RXSTBC (0x180)
+     *      -> clamped to MaxMPDU=2, stripped BF/160MHz, preserved STBC: 0x038001b2! */
+    struct nw_awdl_proto *peer = (struct nw_awdl_proto *)calloc(1, sizeof *peer);
+    assert(nw_awdl_proto_init(peer, peer_mac, g_now_ms) == 0);
+    nw_awdl_proto_set_country(peer, "CN");
+    nw_awdl_proto_set_vht80(peer, true, false);
+    nw_awdl_proto_set_enabled(peer, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    peer->election.self_metric = 10u; peer->election.master_metric = 10u;
+
+    uint8_t psf[1500]; size_t psf_len = 0;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    patch_psf_phy_caps(psf, psf_len, 0x0180u /* no 0x0800, STBC=0x0180 */, 0u /* dens=0->floor 4 */,
+                       0x001ff98fu /* MaxMPDU=3->2, 160MHz+BF stripped, STBC=0x180 preserved */);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    yudi_awdl_step();
+    yudi_awdl_get_peer_phy_caps(peer_mac, &ht, &dens, &vht);
+    assert(ht == (0x006fu | 0x0180u) && dens == 4u && vht == (0x03800030u | 2u | 0x0180u));
+
+    /* Test dens=6 -> 8 us and ht_cap with 0x0800 + vht_cap with MaxMPDU=1 & no STBC */
+    g_now_ms += 100u;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    patch_psf_phy_caps(psf, psf_len, 0x0800u, 6u /* 8 us */, 0x001ff80du /* MaxMPDU=1, no STBC, BF/160MHz stripped */);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    yudi_awdl_step();
+    yudi_awdl_get_peer_phy_caps(peer_mac, &ht, &dens, &vht);
+    assert(ht == (0x006fu | 0x0800u) && dens == 8u && vht == (0x03800030u | 1u));
+
+    /* 3. Data-first ordering + 220 ms burst MIF pacing vs 16 ms idle master MIF pacing */
+    g_now_ms += 500u;
+    g_c11_order_seq = g_c11_first_data_seq = g_c11_first_mgmt_seq = 0;
+    uint8_t eth[128] = {0};
+    memcpy(eth, peer_mac, 6); memcpy(eth + 6, self_mac, 6);
+    eth[12] = 0x86u; eth[13] = 0xddu; eth[14] = 0x60u;
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_c11_first_data_seq > 0 && g_c11_first_mgmt_seq > 0 && g_c11_first_data_seq < g_c11_first_mgmt_seq);
+    /* Active burst MIF pacing: send 1 packet every 50 ms for 150 ms -> MIF MUST NOT fire until >= 220 ms! */
+    int mif_base = g_c11_mif_cnt;
+    for (int k = 0; k < 3; k++) {
+        g_now_ms += 50u;
+        eth[20] = (uint8_t)(k + 1);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+        yudi_awdl_step();
+    }
+    assert(g_c11_mif_cnt == mif_base);
+    g_now_ms += 80u; /* total 230 ms >= 220 ms */
+    eth[20] = 9u;
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_c11_mif_cnt == mif_base + 1);
+    /* Idle master MIF pacing resumes at 16 ms (NW_AWDL_MIF_PERIOD_MS) when sent==0 && inflight==0 */
+    g_now_ms += 20u;
+    yudi_awdl_step();
+    assert(g_c11_mif_cnt == mif_base + 2);
+
+    /* 4. Standalone 30 s idle sweep + post-transfer refresh + peer_count==0 immediate yield */
+    int td_base = g_c11_td;
+    /* Advance 29 s idle (refreshing peer PSF every 2 s so peer stays alive): MUST NOT sweep before 30 s! */
+    for (int s = 0; s < 14; s++) {
+        g_now_ms += 2000u; /* 28,000 ms total */
+        assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+        assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+        yudi_awdl_step();
+    }
+    assert(g_c11_td == td_base);
+    /* Send 1 data frame -> refreshes hwdp_last_sweep_ms! Even after 8s xfer_hold + 10s idle (18s < 30s), MUST NOT sweep! */
+    eth[20] = 42u;
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    for (int s = 0; s < 9; s++) {
+        g_now_ms += 2000u; /* 18,000 ms */
+        assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+        assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+        yudi_awdl_step();
+    }
+    assert(g_c11_td == td_base);
+    /* Advance another 22 s idle (total 32 s after xfer_hold ended -> >= 30 s): MUST sweep once! */
+    for (int s = 0; s < 11; s++) {
+        g_now_ms += 2000u;
+        assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+        assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+        yudi_awdl_step();
+    }
+    assert(g_c11_td == td_base + 1);
+    /* Let peer expire (> 5000 ms without PSF) -> peer_count==0 yields immediately! */
+    g_now_ms += 6000u;
+    yudi_awdl_step();
+    assert(g_c11_td == td_base + 2);
+
+    free(peer);
+    puts("T_C11_PHY_CAPS_30S_SWEEP_DATA_FIRST_PASS");
+    return 0;
+}
+"""
+        out = run_full_proto_harness(body, "t_c11_phy_sweep")
+        self.assertIn("T_C11_PHY_CAPS_30S_SWEEP_DATA_FIRST_PASS", out)
+
+    def test_t_c11_en0_suspend_resume_rollback_and_mtu_contracts(self) -> None:
+        ref_dir, err = resolve_linux_ath11k_ref()
+        if err:
+            self.fail(err)
+        if not ref_dir:
+            self.skipTest("linux ath11k reference source not present")
+
+        spec = importlib.util.spec_from_file_location("build_yudi_ath11k", ROOT / "scripts/build-yudi-ath11k.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        mac_c = mod.patch_ath11k_mac((ref_dir / "mac.c").read_text(encoding="utf-8"))
+
+        # 1. Static contracts on sync_en0_suspend_locked, sync_wmi_burst_locked, force_resume_en0, and nw_sta coex hooks
+        susp_fn = mac_c.split("static void yudi_ath11k_awdl_dp_sync_en0_suspend_locked(")[1].split("static void yudi_ath11k_awdl_dp_sync_wmi_burst_locked(")[0]
+        # Resume path restores bcn=100 strictly BEFORE ath11k_mac_vdev_start(en0_arvif, ...)
+        self.assertLess(susp_fn.index("WMI_VDEV_PARAM_BEACON_INTERVAL, 100u"),
+                        susp_fn.index("ath11k_mac_vdev_start(en0_arvif, &dp->en0_susp_chanctx)"))
+        # Suspend path never calls PEER_DELETE, PEER_ASSOC, or WMI_VDEV_INSTALL_KEY on en0
+        for forbidden in ("ath11k_peer_delete", "ath11k_wmi_send_peer_assoc_cmd", "WMI_VDEV_INSTALL_KEY"):
+            self.assertNotIn(forbidden, susp_fn)
+        # WMI calls occur strictly after spin_unlock_bh(&ar->data_lock)
+        self.assertLess(susp_fn.index("spin_unlock_bh(&ar->data_lock);"),
+                        susp_fn.index("ath11k_mac_vdev_start("))
+        self.assertIn("ath11k_mac_vdev_stop(en0_arvif)", susp_fn)
+        self.assertIn("WRITE_ONCE(g_yudi_awdl_en0_suspended, 1);", susp_fn)
+        self.assertIn("WRITE_ONCE(g_yudi_awdl_en0_suspended, 0);", susp_fn)
+
+        burst_fn = mac_c.split("static void yudi_ath11k_awdl_dp_sync_wmi_burst_locked(")[1].split("int yudi_ath11k_en0_is_suspended(")[0]
+        for tok in ("WMI_PDEV_PARAM_BURST_DUR, 8000", "WMI_PDEV_PARAM_BURST_ENABLE, 1",
+                    "WMI_VDEV_PARAM_DISABLE_DYN_BW_RTS, 1", "WMI_PDEV_PARAM_BURST_ENABLE, 0",
+                    "WMI_VDEV_PARAM_DISABLE_DYN_BW_RTS, 0"):
+            self.assertIn(tok, burst_fn)
+
+        td_fn = mac_c.split("static void yudi_ath11k_awdl_dp_teardown_locked(")[1].split("static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(")[0]
+        self.assertLess(td_fn.index("yudi_ath11k_awdl_dp_sync_en0_suspend_locked(ar, dp, 0);"),
+                        td_fn.index("ath11k_wmi_vdev_down(ar, vdev_id)"))
+        self.assertIn("yudi_ath11k_awdl_dp_sync_wmi_burst_locked(ar, dp, false);", td_fn)
+
+        build_py = (ROOT / "scripts/build-yudi-ath11k.py").read_text(encoding="utf-8")
+        for tok in (
+            "extern int yudi_ath11k_en0_is_suspended(void);",
+            "extern void yudi_ath11k_awdl_dp_force_resume_en0(void);",
+            "if (yudi_ath11k_en0_is_suspended()) yudi_ath11k_awdl_dp_force_resume_en0();",
+            "&& !yudi_ath11k_en0_is_suspended()) send_queued();",
+            "if (yudi_ath11k_en0_is_suspended()) { C.bmiss_at = 0; return; }",
+        ):
+            self.assertIn(tok, build_py)
+
+        # 2. Real nw_sta.c + build-yudi-ath11k.py: do_scan() resumes suspended en0 BEFORE g_ops->hw_scan
+        shared_sta = Path("/Users/apple/.gemini/antigravity/scratch/upstream/UniXNU-sheng/drivers/Ath12kWifi/src/nw_sta.c")
+        scan_ch_blk = build_py.split("scan_ch_new = (")[1].split("assert scan_ch_old in sta")[0]
+        self.assertIn("if (yudi_ath11k_en0_is_suspended()) yudi_ath11k_awdl_dp_force_resume_en0();", scan_ch_blk)
+        if shared_sta.exists():
+            sta_src = shared_sta.read_text(encoding="utf-8")
+            do_scan_src = sta_src.split("static void do_scan(")[1].split("void nw_sta_scan_done(")[0]
+            self.assertLess(
+                do_scan_src.index("for (int b = 0; b < NUM_NL80211_BANDS; b++)"),
+                do_scan_src.index("g_ops->hw_scan("),
+            )
+
+        # 3. ShengEthernet.cpp: ifnet_set_mtu(ifp, 1484u) strictly inside if (isAwdl) in attachToDataLinkLayer
+        sheng_cpp = (ROOT / "package/ShengEthernet.cpp").read_text(encoding="utf-8")
+        attach_fn = sheng_cpp.split("IOReturn attachToDataLinkLayer(")[1].split("OSDefineMetaClassAndStructors(ShengWifiInterface")[0]
+        awdl_blk = attach_fn.split("if (isAwdl) {")[1]
+        self.assertIn("ifnet_set_mtu(ifp, 1484u);", awdl_blk)
+        self.assertNotIn("ifnet_set_mtu", attach_fn.split("if (isAwdl) {")[0])
+
+        # 4. Extract & compile the REAL patched C functions from patch_ath11k_mac() under ASan/UBSan:
+        #    - Verifies D1 (en0_susp_mode==2 channel-change restart resumes en0 BEFORE WMI_VDEV_RESTART
+        #      and passes sarg.bcn_intval == 100u, NEVER 30000u while en0 is started)
+        #    - Verifies D2 (cold bring-up under 0x18000000 sets dp->is_up=true BEFORE apply_post_up_locked
+        #      so WMI_VDEV_PARAM_DISABLE_DYN_BW_RTS==1 AND WMI_PDEV_PARAM_BURST_ENABLE==1 are sent,
+        #      and teardown restores BURST_ENABLE==0 & DISABLE_DYN_BW_RTS==0)
+        #    - Verifies 0 -> DOWN -> STOP -> 0, bcn=100 before ath11k_mac_vdev_start(en0),
+        #      vdev_stop failure immediate rollback, and force_resume_en0()
+        struct_blk = (
+            "struct yudi_ath11k_awdl_dp_peer {"
+            + mac_c.split("struct yudi_ath11k_awdl_dp_peer {")[1].split("static const u8 yudi_awdl_bss_mac")[0]
+        )
+        en0_ps_blk = (
+            "static void yudi_ath11k_awdl_dp_sync_en0_ps_locked("
+            + mac_c.split("static void yudi_ath11k_awdl_dp_sync_en0_ps_locked(")[1]
+                   .split("static int yudi_ath11k_awdl_dp_delete_one_unicast_peer_locked(")[0]
+        )
+        susp_td_blk = (
+            "static void yudi_ath11k_awdl_dp_sync_en0_suspend_locked("
+            + mac_c.split("static void yudi_ath11k_awdl_dp_sync_en0_suspend_locked(")[1]
+                   .split("static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(")[0]
+        )
+        post_sync_blk = (
+            "static inline u32 yudi_ath11k_awdl_dp_sta_bcn_tu_locked("
+            + mac_c.split("static inline u32 yudi_ath11k_awdl_dp_sta_bcn_tu_locked(")[1]
+                   .split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
+        )
+
+        harness_prefix = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+#define ETH_ALEN 6
+#define YUDI_AWDL_HWDP_MAX_PEERS 16
+#define GFP_KERNEL 0
+#define NL80211_CHAN_WIDTH_20 0
+#define NL80211_CHAN_WIDTH_80 1
+#define IEEE80211_CHAN_RADAR 1
+#define IEEE80211_CHAN_NO_IR 2
+#define WMI_VDEV_TYPE_STA 2
+#define WMI_VDEV_SUBTYPE_NONE 0
+#define WMI_STA_PS_MODE_DISABLED 0
+#define WMI_STA_PS_MODE_ENABLED 1
+#define WMI_STA_PS_PARAM_INACTIVITY_TIME 1
+#define WMI_STA_PS_PARAM_RX_WAKE_POLICY 2
+#define WMI_STA_PS_RX_WAKE_POLICY_WAKE 0
+#define WMI_STA_PS_PARAM_TX_WAKE_THRESHOLD 3
+#define WMI_STA_PS_TX_WAKE_THRESHOLD_ALWAYS 0
+#define WMI_STA_PS_PARAM_PSPOLL_COUNT 4
+#define WMI_STA_PS_PSPOLL_COUNT_NO_MAX 0
+#define WMI_VDEV_PARAM_BEACON_INTERVAL 10
+#define WMI_VDEV_PARAM_DTIM_PERIOD 11
+#define WMI_VDEV_PARAM_EARLY_RX_ADJUST_ENABLE 12
+#define WMI_VDEV_PARAM_STA_QUICKKICKOUT 13
+#define WMI_VDEV_PARAM_ROAM_FW_OFFLOAD 14
+#define WMI_VDEV_PARAM_IS_POWER_COLLAPSE_ALLOWED 15
+#define WMI_VDEV_PARAM_IS_AWAKE_ON_TXRX_ENABLED 16
+#define WMI_VDEV_PARAM_BMISS_COUNT_MAX 17
+#define WMI_VDEV_PARAM_BMISS_FIRST_BCNT 18
+#define WMI_VDEV_PARAM_BMISS_FINAL_BCNT 19
+#define WMI_VDEV_PARAM_BA_MODE 20
+#define WMI_BA_MODE_BUFFER_SIZE_256 1
+#define WMI_VDEV_PARAM_FEATURE_WMM 21
+#define WMI_VDEV_PARAM_AMPDU_PER_AC 22
+#define WMI_VDEV_PARAM_DISABLE_DYN_BW_RTS 23
+#define WMI_VDEV_PARAM_TX_ENCAP_TYPE 24
+#define ATH11K_HW_TXRX_RAW 0
+#define ATH11K_HW_TXRX_NATIVE_WIFI 1
+#define WMI_PDEV_PARAM_DYNAMIC_BW 30
+#define WMI_PDEV_PARAM_BURST_DUR 31
+#define WMI_PDEV_PARAM_BURST_ENABLE 32
+#define WMI_WMM_PARAM_TYPE_LEGACY 0
+#define WMI_PEER_AUTHORIZE 1
+#define WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP 1
+#define WMI_TLV_SERVICE_TDLS 1
+#define WMI_TLV_SERVICE_NAN 2
+#define WMI_TLV_SERVICE_NAN_DATA 3
+#define ATH11K_FLAG_RECOVERY 0
+#define ATH11K_FLAG_CRASH_FLUSH 1
+
+#define READ_ONCE(x) (*(volatile typeof(x) *)&(x))
+#define WRITE_ONCE(x, v) do { *(volatile typeof(x) *)&(x) = (v); } while (0)
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define rcu_access_pointer(p) (p)
+
+struct list_head { struct list_head *next, *prev; };
+static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
+static inline void list_add_tail(struct list_head *n, struct list_head *h) {
+    n->next = h; n->prev = h->prev; h->prev->next = n; h->prev = n;
+}
+static inline void list_del(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; e->next = e->prev = e; }
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, typeof(*pos), member); \
+         &pos->member != (head); \
+         pos = container_of(pos->member.next, typeof(*pos), member))
+
+static inline void ether_addr_copy(u8 *dst, const u8 *src) { memcpy(dst, src, ETH_ALEN); }
+static inline bool ether_addr_equal(const u8 *a, const u8 *b) { return memcmp(a, b, ETH_ALEN) == 0; }
+static inline bool is_valid_ether_addr(const u8 *a) { return (a[0] & 1u) == 0u && (a[0]|a[1]|a[2]|a[3]|a[4]|a[5]) != 0u; }
+static inline void *kzalloc(size_t sz, int gfp) { (void)gfp; return calloc(1, sz); }
+static inline void kfree(void *p) { free(p); }
+static inline int test_bit(int nr, const unsigned long *addr) { return (int)((*addr >> nr) & 1UL); }
+static inline void spin_lock_bh(int *l) { (*l)++; }
+static inline void spin_unlock_bh(int *l) { (*l)--; }
+static inline void mutex_lock(int *l) { (*l)++; }
+static inline void mutex_unlock(int *l) { (*l)--; }
+static inline void synchronize_rcu(void) {}
+static inline void reinit_completion(int *c) { *c = 0; }
+static inline void wake_up(int *w) { (void)w; }
+#define ATH11K_VDEV_DELETE_TIMEOUT_HZ 1
+static inline void idr_for_each(int *idr, void *fn, void *data) { (void)idr; (void)fn; (void)data; }
+static inline void ath11k_mac_vif_txmgmt_idr_remove(void) {}
+static inline void ath11k_mac_vif_unref(void) {}
+static inline int wait_for_completion_timeout(int *c, int t) { (void)c; (void)t; return 1; }
+static inline void yudi_awdl_set_hwdp_vdev_id(int id) { (void)id; }
+#define ath11k_info(ab, fmt, ...) do { (void)(ab); } while (0)
+#define ath11k_warn(ab, fmt, ...) do { (void)(ab); } while (0)
+
+struct ieee80211_channel { int band; u32 center_freq; u32 flags; int max_power, max_reg_power, max_antenna_gain; };
+struct cfg80211_chan_def { struct ieee80211_channel *chan; int width; u32 center_freq1, center_freq2; };
+struct ieee80211_chanctx_conf { struct cfg80211_chan_def def; };
+struct ieee80211_bss_conf { struct ieee80211_chanctx_conf *chanctx_conf; };
+struct ieee80211_vif { struct ieee80211_bss_conf bss_conf; u8 drv_priv[256]; };
+struct ieee80211_hw { int dummy; };
+struct ath11k_pdev { u32 pdev_id; };
+struct ath11k_wmi_ab { unsigned long svc_map[1]; };
+struct ath11k_base;
+struct ath11k {
+    struct ath11k_base *ab;
+    struct ieee80211_hw *hw;
+    struct ath11k_pdev *pdev;
+    struct list_head arvifs;
+    int conf_mutex, data_lock, vdev_setup_done, vdev_delete_done, txmgmt_empty_waitq, txmgmt_idr;
+    int num_started_vdevs, num_created_vdevs, num_tx_chains, num_rx_chains;
+    u32 allocated_vdev_map;
+};
+struct ath11k_pdev_slot { struct ath11k *ar; };
+struct ath11k_hal_params { int num_tx_rings; };
+struct ath11k_hw_params { const struct ath11k_hal_params *hal_params; };
+struct ath11k_dp_tx_ring { int tx_idr_lock, txbuf_idr; };
+struct ath11k_dp { struct ath11k_dp_tx_ring tx_ring[1]; };
+struct ath11k_base {
+    int num_radios;
+    struct ath11k_pdev_slot pdevs[1];
+    unsigned long dev_flags;
+    u64 free_vdev_map;
+    struct ath11k_wmi_ab wmi_ab;
+    struct ath11k_hw_params hw_params;
+    struct ath11k_dp dp;
+};
+struct ath11k_vif {
+    struct list_head list;
+    struct ieee80211_vif *vif;
+    u32 vdev_id, vdev_type, vdev_subtype, aid;
+    u8 bssid[ETH_ALEN];
+    bool awdl_dp, is_started, is_up, ps;
+    struct ieee80211_chanctx_conf chanctx;
+};
+static inline struct ath11k_vif *ath11k_vif_to_arvif(struct ieee80211_vif *vif) {
+    return (struct ath11k_vif *)vif->drv_priv;
+}
+struct wmi_wmm_ac { u32 aifs, cwmin, cwmax, txop; };
+struct wmi_wmm_params_all_arg { struct wmi_wmm_ac ac_be, ac_bk, ac_vi, ac_vo; };
+struct wmi_vdev_start_req_arg {
+    u32 vdev_id, dtim_period, bcn_intval, pref_tx_streams, pref_rx_streams, mbssid_flags;
+    bool hidden_ssid;
+    struct { u32 freq, band_center_freq1, band_center_freq2, mode; bool chan_radar, passive; int min_power, max_power, max_reg_power, max_antenna_gain; } channel;
+};
+
+static const u32 ath11k_phymodes[2][2] = { { 1, 2 }, { 3, 4 } };
+static const u8 yudi_awdl_bss_mac[ETH_ALEN] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
+static struct ieee80211_channel g_ch_5745 = { 1, 5745, 0, 20, 20, 0 };
+static struct ieee80211_channel g_ch_5220 = { 1, 5220, 0, 20, 20, 0 };
+
+/* Test observability & fault injection */
+static struct ath11k *g_primary_ar = NULL;
+static int g_mock_rxcfg = 0;
+static int g_fail_vdev_stop = 0;
+static int g_op_seq = 0, g_bcn100_seq = 0, g_en0_start_seq = 0;
+static u32 g_last_restart_bcn = 0;
+static int g_restart_cnt = 0;
+static int g_burst_dur_val = -1, g_burst_en_val = -1, g_rts_dis_val = -1;
+static int g_en0_ps_val = -1;
+
+static struct ath11k *yudi_ath11k_primary_ar(void) { return g_primary_ar; }
+static int yudi_awdl_hwdp_rxcfg(void) { return g_mock_rxcfg; }
+static int yudi_awdl_hwdp_raw_encap(void) { return (g_mock_rxcfg & 0x20) ? 1 : 0; }
+static void yudi_ath11k_awdl_dp_scrub_mgmt_queue_locked(struct ath11k *ar, struct ieee80211_vif *vif) { (void)ar; (void)vif; }
+static void yudi_ath11k_awdl_dp_delete_unicast_peers_locked(struct ath11k *ar, void *dp) { (void)ar; (void)dp; }
+static void yudi_ath11k_awdl_dp_delete_anchor_peer_locked(struct ath11k *ar, void *dp) { (void)ar; (void)dp; }
+static void ath11k_peer_cleanup(struct ath11k *ar, u32 vdev_id) { (void)ar; (void)vdev_id; }
+static int ath11k_wmi_vdev_delete(struct ath11k *ar, u32 vdev_id) { (void)ar; (void)vdev_id; return 0; }
+static int ath11k_wmi_set_sta_ps_param(struct ath11k *ar, u32 vdev_id, u32 p, u32 v) { (void)ar; (void)vdev_id; (void)p; (void)v; return 0; }
+static int ath11k_wmi_set_peer_param(struct ath11k *ar, const u8 *m, u32 vdev_id, u32 p, u32 v) { (void)ar; (void)m; (void)vdev_id; (void)p; (void)v; return 0; }
+static int ath11k_wmi_send_wmm_update_cmd_tlv(struct ath11k *ar, u32 vdev_id, struct wmi_wmm_params_all_arg *w, int t) { (void)ar; (void)vdev_id; (void)w; (void)t; return 0; }
+static int yudi_ath11k_wmi_tdls_set_state(struct ath11k *ar, u32 vdev_id, u32 s) { (void)ar; (void)vdev_id; (void)s; return 0; }
+static int yudi_ath11k_wmi_vdev_set_custom_aggr_size(struct ath11k *ar, u32 vdev_id, u32 t, u32 r, u32 b) { (void)ar; (void)vdev_id; (void)t; (void)r; (void)b; return 0; }
+static int yudi_ath11k_awdl_dp_install_ap_bcn_locked(struct ath11k *ar, u32 vdev_id, const u8 *s, const u8 *b) { (void)ar; (void)vdev_id; (void)s; (void)b; return 0; }
+static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(struct ath11k *ar, struct ath11k_vif *av, u32 f, u8 bw, const u8 *m, u32 aid, bool n, bool v, u8 nss, bool auth) {
+    (void)ar; (void)av; (void)f; (void)bw; (void)m; (void)aid; (void)n; (void)v; (void)nss; (void)auth; return 0;
+}
+static int ath11k_mac_vdev_setup_sync(struct ath11k *ar) { (void)ar; return 0; }
+static int ath11k_wmi_pdev_set_ps_mode(struct ath11k *ar, u32 vdev_id, u32 mode) {
+    (void)ar;
+    if (vdev_id == 0) g_en0_ps_val = (int)mode;
+    return 0;
+}
+static int ath11k_wmi_pdev_set_param(struct ath11k *ar, u32 param, u32 val, u32 pdev_id) {
+    (void)ar; (void)pdev_id;
+    if (param == WMI_PDEV_PARAM_BURST_DUR) g_burst_dur_val = (int)val;
+    if (param == WMI_PDEV_PARAM_BURST_ENABLE) g_burst_en_val = (int)val;
+    return 0;
+}
+static int ath11k_wmi_vdev_set_param_cmd(struct ath11k *ar, u32 vdev_id, u32 param, u32 val) {
+    (void)ar; (void)vdev_id;
+    if (param == WMI_VDEV_PARAM_BEACON_INTERVAL && val == 100u) { g_op_seq++; g_bcn100_seq = g_op_seq; }
+    if (param == WMI_VDEV_PARAM_DISABLE_DYN_BW_RTS) g_rts_dis_val = (int)val;
+    return 0;
+}
+static int ath11k_wmi_vdev_down(struct ath11k *ar, u32 vdev_id) { (void)ar; (void)vdev_id; return 0; }
+static int ath11k_wmi_vdev_up(struct ath11k *ar, u32 vdev_id, u32 aid, const u8 *bssid, void *p1, u32 p2, u32 p3) {
+    (void)ar; (void)vdev_id; (void)aid; (void)bssid; (void)p1; (void)p2; (void)p3; return 0;
+}
+static int ath11k_wmi_vdev_stop(struct ath11k *ar, u32 vdev_id) { (void)ar; (void)vdev_id; return 0; }
+static int ath11k_wmi_vdev_start(struct ath11k *ar, struct wmi_vdev_start_req_arg *sarg, bool restart) {
+    (void)ar;
+    if (restart) {
+        g_restart_cnt++;
+        g_last_restart_bcn = sarg->bcn_intval;
+    }
+    return 0;
+}
+static int ath11k_mac_vdev_start(struct ath11k_vif *arvif, const struct ieee80211_chanctx_conf *ctx) {
+    (void)ctx;
+    g_op_seq++;
+    if (arvif->vdev_id == 0) g_en0_start_seq = g_op_seq;
+    g_primary_ar->num_started_vdevs++;
+    return 0;
+}
+static int ath11k_mac_vdev_stop(struct ath11k_vif *arvif) {
+    (void)arvif;
+    if (g_fail_vdev_stop) return -EIO;
+    if (g_primary_ar->num_started_vdevs > 0) g_primary_ar->num_started_vdevs--;
+    return 0;
+}
+static void yudi_ath11k_awdl_dp_build_chandef(struct ieee80211_hw *hw, u32 freq, u8 bw, struct cfg80211_chan_def *def) {
+    (void)hw;
+    def->chan = (freq == 5220u) ? &g_ch_5220 : &g_ch_5745;
+    def->width = (bw >= 80) ? NL80211_CHAN_WIDTH_80 : NL80211_CHAN_WIDTH_20;
+    def->center_freq1 = freq;
+    def->center_freq2 = 0;
+}
+"""
+
+        harness_mid = r"""
+static int yudi_ath11k_awdl_dp_create_vdev_locked(struct ath11k *ar, struct yudi_ath11k_awdl_dp *dp, const u8 self_mac[6]) {
+    struct ieee80211_vif *vif = kzalloc(sizeof(*vif), GFP_KERNEL);
+    struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
+    arvif->vif = vif;
+    arvif->vdev_id = 1;
+    arvif->vdev_type = WMI_VDEV_TYPE_STA;
+    arvif->vdev_subtype = WMI_VDEV_SUBTYPE_NONE;
+    arvif->awdl_dp = true;
+    list_add_tail(&arvif->list, &ar->arvifs);
+    dp->vif = vif;
+    dp->vdev_id = 1;
+    dp->is_ap = false;
+    dp->is_p2p_client = false;
+    ether_addr_copy(dp->self_mac, self_mac);
+    ar->num_created_vdevs++;
+    return 0;
+}
+static void yudi_ath11k_awdl_dp_apply_wmm_locked(struct ath11k *ar, struct yudi_ath11k_awdl_dp *dp, int rxcfg);
+"""
+
+        harness_main = r"""
+int main(void) {
+    static const struct ath11k_hal_params hal_p = { .num_tx_rings = 0 };
+    struct ath11k_base ab = {0};
+    ab.hw_params.hal_params = &hal_p;
+    struct ath11k_pdev pdev = { .pdev_id = 0 };
+    struct ieee80211_hw hw = {0};
+    struct ath11k ar = {0};
+    ar.ab = &ab; ar.hw = &hw; ar.pdev = &pdev;
+    INIT_LIST_HEAD(&ar.arvifs);
+    ab.num_radios = 1; ab.pdevs[0].ar = &ar;
+    g_primary_ar = &ar;
+
+    /* Create live en0 STA vdev (vdev_id=0) */
+    struct ieee80211_vif en0_vif = {0};
+    struct ieee80211_chanctx_conf en0_ctx = { .def = { .chan = &g_ch_5745, .width = NL80211_CHAN_WIDTH_80, .center_freq1 = 5745 } };
+    en0_vif.bss_conf.chanctx_conf = &en0_ctx;
+    struct ath11k_vif *en0 = ath11k_vif_to_arvif(&en0_vif);
+    en0->vif = &en0_vif;
+    en0->vdev_id = 0; en0->vdev_type = WMI_VDEV_TYPE_STA; en0->vdev_subtype = WMI_VDEV_SUBTYPE_NONE;
+    en0->awdl_dp = false; en0->is_started = true; en0->is_up = true; en0->ps = false; en0->aid = 1;
+    u8 ap_bssid[6] = { 0x00, 0x11, 0x22, 0x33, 0x44, 0x55 };
+    ether_addr_copy(en0->bssid, ap_bssid);
+    list_add_tail(&en0->list, &ar.arvifs);
+    ar.num_started_vdevs = 1; ar.num_created_vdevs = 1;
+
+    const u8 self_mac[6] = { 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
+
+    /* D2 REPRO: Cold bring-up under 0x18000000 (WMI_BURST_PROT):
+     * dp->is_up MUST be true BEFORE apply_post_up_locked so BOTH BURST_ENABLE=1 AND DISABLE_DYN_BW_RTS=1 fire! */
+    g_mock_rxcfg = 0x18000000;
+    assert(yudi_ath11k_awdl_dp_sync_vdev(&ab, self_mac, 5745u, 80u) == 0);
+    assert(g_yudi_awdl_dp && g_yudi_awdl_dp->is_up && g_yudi_awdl_dp->wmi_burst_on);
+    assert(g_burst_dur_val == 8000 && g_burst_en_val == 1 && g_rts_dis_val == 1);
+    assert(yudi_ath11k_en0_is_suspended() == 0 && en0->is_up && en0->is_started);
+
+    /* Teardown restores BURST_ENABLE=0 and DISABLE_DYN_BW_RTS=0 cleanly */
+    yudi_ath11k_awdl_dp_teardown_locked(&ar);
+    assert(g_burst_en_val == 0 && g_rts_dis_val == 0 && !g_yudi_awdl_dp->wmi_burst_on);
+
+    /* D1 REPRO: Cold bring-up under 0x10000000 (EN0_SUSPEND_STOP):
+     * en0 is stopped (num_started_vdevs == 1, AWDL bcn == 30000).
+     * Then channel change 5745 -> 5220 via real sync_vdev() MUST resume en0 BEFORE WMI_VDEV_RESTART
+     * AND pass sarg.bcn_intval == 100u (NEVER 30000u while en0 is started)! */
+    g_mock_rxcfg = 0x10000000;
+    g_bcn100_seq = g_en0_start_seq = g_restart_cnt = 0; g_last_restart_bcn = 0;
+    assert(yudi_ath11k_awdl_dp_sync_vdev(&ab, self_mac, 5745u, 80u) == 0);
+    assert(g_yudi_awdl_dp->en0_susp_mode == 2 && yudi_ath11k_en0_is_suspended() == 1);
+    assert(!en0->is_started && !en0->is_up && ar.num_started_vdevs == 1);
+    assert(g_yudi_awdl_dp->sta_bcn_tu == 30000u);
+
+    assert(yudi_ath11k_awdl_dp_sync_vdev(&ab, self_mac, 5220u, 80u) == 0);
+    assert(g_restart_cnt == 1);
+    assert(g_last_restart_bcn == 100u); /* D1: MUST be 100u, NOT 30000u! */
+    assert(g_bcn100_seq > 0 && g_en0_start_seq > 0 && g_bcn100_seq < g_en0_start_seq);
+    assert(g_yudi_awdl_dp->en0_susp_mode == 2 && yudi_ath11k_en0_is_suspended() == 1);
+
+    /* force_resume_en0() resumes en0 cleanly: bcn=100 strictly BEFORE vdev_start(en0), PS restored */
+    g_bcn100_seq = g_en0_start_seq = 0;
+    yudi_ath11k_awdl_dp_force_resume_en0();
+    assert(yudi_ath11k_en0_is_suspended() == 0 && g_yudi_awdl_dp->en0_susp_mode == 0);
+    assert(en0->is_started && en0->is_up && ar.num_started_vdevs == 2 && g_en0_ps_val == WMI_STA_PS_MODE_DISABLED);
+    assert(g_bcn100_seq > 0 && g_en0_start_seq > 0 && g_bcn100_seq < g_en0_start_seq);
+
+    /* Mode 1 (DOWN) -> Mode 2 (STOP) transition + vdev_stop error immediate rollback */
+    yudi_ath11k_awdl_dp_sync_en0_suspend_locked(&ar, g_yudi_awdl_dp, 1);
+    assert(g_yudi_awdl_dp->en0_susp_mode == 1 && !en0->is_up && en0->is_started && yudi_ath11k_en0_is_suspended() == 1);
+    g_fail_vdev_stop = 1;
+    yudi_ath11k_awdl_dp_sync_en0_suspend_locked(&ar, g_yudi_awdl_dp, 2);
+    assert(g_yudi_awdl_dp->en0_susp_mode == 0 && yudi_ath11k_en0_is_suspended() == 0);
+    assert(en0->is_up && en0->is_started && g_en0_ps_val == WMI_STA_PS_MODE_DISABLED);
+    g_fail_vdev_stop = 0;
+
+    yudi_ath11k_awdl_dp_teardown_locked(&ar);
+    free(g_yudi_awdl_dp);
+    g_yudi_awdl_dp = NULL;
+    puts("T_C11_REAL_MAC_SUSPEND_D1_D2_D3_PASS");
+    return 0;
+}
+"""
+        real_c = "\n".join([harness_prefix, struct_blk, en0_ps_blk, susp_td_blk, harness_mid, post_sync_blk, harness_main])
+        with tempfile.TemporaryDirectory(prefix="yudi_c11_coex_") as td:
+            tdp = Path(td)
+            src_c = tdp / "t_c11_real_mac.c"
+            exe = tdp / "t_c11_real_mac"
+            src_c.write_text(real_c, encoding="utf-8")
+            subprocess.run(
+                ["clang", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                 "-Wall", "-Wextra", "-Wno-unused-function", "-Werror", str(src_c), "-o", str(exe)],
+                check=True,
+            )
+            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+            self.assertIn("T_C11_REAL_MAC_SUSPEND_D1_D2_D3_PASS", res.stdout)
 
 
 if __name__ == "__main__":

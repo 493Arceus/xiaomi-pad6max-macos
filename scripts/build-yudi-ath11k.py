@@ -1046,6 +1046,13 @@ struct yudi_ath11k_awdl_dp {
 	bool is_p2p_client;
 	bool en0_ps_forced;
 	int en0_ps_vdev_id;
+	u8 en0_susp_mode;
+	int en0_susp_vdev_id;
+	u32 en0_susp_aid;
+	u8 en0_susp_bssid[ETH_ALEN];
+	bool en0_susp_ps;
+	struct ieee80211_chanctx_conf en0_susp_chanctx;
+	bool wmi_burst_on;
 	bool tx_encap_raw;
 	bool tdls_vdev_enabled;
 	u16 anchor_peer_id;
@@ -1060,6 +1067,7 @@ struct yudi_ath11k_awdl_dp {
 
 /* Single heap pointer keeps ath11k_mac.o .bss/.data well under 2048 B. */
 static struct yudi_ath11k_awdl_dp *g_yudi_awdl_dp;
+static int g_yudi_awdl_en0_suspended;
 static const u8 yudi_awdl_bss_mac[ETH_ALEN] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
 
 extern void yudi_awdl_register_hw_dp(const struct yudi_awdl_hw_dp_ops *ops, void *hw_ctx);
@@ -1068,6 +1076,7 @@ extern void yudi_awdl_set_hwdp_vdev_id(int vdev_id);
 extern int yudi_awdl_hwdp_raw_encap(void);
 extern int yudi_awdl_hwdp_wmi_addba(void);
 extern int yudi_awdl_hwdp_rxcfg(void);
+extern void yudi_awdl_get_peer_phy_caps(const u8 mac[6], u16 *ht_cap, u8 *mpdu_dens, u32 *vht_cap);
 extern void yudi_ath11k_awdl_dp_stop_peer_rx_ba_locked(struct ath11k *ar, int vdev_id, const u8 *mac);
 
 struct yudi_wmi_tdls_set_state_cmd {
@@ -1378,6 +1387,189 @@ static void yudi_ath11k_awdl_dp_delete_anchor_peer_locked(struct ath11k *ar,
 	(void)ath11k_peer_delete(ar, dp->vdev_id, mac);
 }
 
+static void yudi_ath11k_awdl_dp_sync_en0_suspend_locked(struct ath11k *ar,
+							struct yudi_ath11k_awdl_dp *dp,
+							u8 want_mode)
+{
+	struct ath11k_vif *iter, *en0_arvif = NULL;
+	int ret;
+
+	if (!ar || !dp)
+		return;
+
+	/* Resume first whenever suspended and target mode differs (including want_mode == 0). */
+	if (dp->en0_susp_mode != 0 && dp->en0_susp_mode != want_mode) {
+		int target_id = dp->en0_susp_vdev_id;
+
+		spin_lock_bh(&ar->data_lock);
+		list_for_each_entry(iter, &ar->arvifs, list) {
+			if (!iter->awdl_dp &&
+			    (int)iter->vdev_id == target_id &&
+			    iter->vdev_type == WMI_VDEV_TYPE_STA &&
+			    iter->vdev_subtype == WMI_VDEV_SUBTYPE_NONE) {
+				en0_arvif = iter;
+				break;
+			}
+		}
+		spin_unlock_bh(&ar->data_lock);
+
+		if (dp->en0_susp_mode == 2) {
+			/* CRITICAL Dual-VDEV bcn=30000 Guard: restore AWDL STA bcn=100 BEFORE restarting vdev=0! */
+			if (dp->vdev_id >= 0 && dp->is_up && !dp->is_ap && dp->sta_bcn_tu != 100u) {
+				(void)ath11k_wmi_vdev_set_param_cmd(ar, (u32)dp->vdev_id,
+								    WMI_VDEV_PARAM_BEACON_INTERVAL, 100u);
+				dp->sta_bcn_tu = 100u;
+			}
+			if (en0_arvif && !en0_arvif->is_started) {
+				ret = ath11k_mac_vdev_start(en0_arvif, &dp->en0_susp_chanctx);
+				if (!ret)
+					en0_arvif->is_started = true;
+			}
+		}
+		if (en0_arvif && en0_arvif->is_started && !en0_arvif->is_up) {
+			ret = ath11k_wmi_vdev_up(ar, en0_arvif->vdev_id, dp->en0_susp_aid,
+						 dp->en0_susp_bssid, NULL, 0, 0);
+			if (!ret)
+				en0_arvif->is_up = true;
+		}
+		if (en0_arvif) {
+			(void)ath11k_wmi_pdev_set_ps_mode(ar, en0_arvif->vdev_id,
+							  dp->en0_susp_ps ? WMI_STA_PS_MODE_ENABLED
+									  : WMI_STA_PS_MODE_DISABLED);
+		}
+		dp->en0_susp_mode = 0;
+		dp->en0_susp_vdev_id = -1;
+		WRITE_ONCE(g_yudi_awdl_en0_suspended, 0);
+	}
+
+	if (want_mode != 0 && dp->en0_susp_mode == 0) {
+		struct ieee80211_chanctx_conf saved_ctx = {};
+		int en0_id = -1;
+		u32 en0_aid = 0;
+		u8 en0_bssid[ETH_ALEN] = {};
+		bool en0_ps = false;
+
+		yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, false);
+
+		en0_arvif = NULL;
+		spin_lock_bh(&ar->data_lock);
+		list_for_each_entry(iter, &ar->arvifs, list) {
+			if (!iter->awdl_dp &&
+			    iter->vdev_type == WMI_VDEV_TYPE_STA &&
+			    iter->vdev_subtype == WMI_VDEV_SUBTYPE_NONE &&
+			    iter->is_started && iter->is_up &&
+			    iter->aid > 0 && is_valid_ether_addr(iter->bssid)) {
+				struct ieee80211_chanctx_conf *cptr =
+					iter->vif ? rcu_access_pointer(iter->vif->bss_conf.chanctx_conf) : NULL;
+				en0_arvif = iter;
+				en0_id = (int)iter->vdev_id;
+				en0_aid = iter->aid;
+				ether_addr_copy(en0_bssid, iter->bssid);
+				en0_ps = iter->ps;
+				if (cptr && cptr->def.chan)
+					saved_ctx = *cptr;
+				else if (iter->chanctx.def.chan)
+					saved_ctx = iter->chanctx;
+				break;
+			}
+		}
+		spin_unlock_bh(&ar->data_lock);
+
+		if (!en0_arvif || en0_id < 0)
+			return;
+		if (want_mode == 2 && !saved_ctx.def.chan)
+			return;
+		if (want_mode == 2 && en0_arvif->vif)
+			yudi_ath11k_awdl_dp_scrub_mgmt_queue_locked(ar, en0_arvif->vif);
+
+		WRITE_ONCE(g_yudi_awdl_en0_suspended, 1);
+		(void)ath11k_wmi_pdev_set_ps_mode(ar, (u32)en0_id, WMI_STA_PS_MODE_ENABLED);
+		ret = ath11k_wmi_vdev_down(ar, (u32)en0_id);
+		if (ret) {
+			(void)ath11k_wmi_pdev_set_ps_mode(ar, (u32)en0_id,
+							  en0_ps ? WMI_STA_PS_MODE_ENABLED
+								 : WMI_STA_PS_MODE_DISABLED);
+			WRITE_ONCE(g_yudi_awdl_en0_suspended, 0);
+			return;
+		}
+		en0_arvif->is_up = false;
+
+		if (want_mode == 2) {
+			ret = ath11k_mac_vdev_stop(en0_arvif);
+			if (ret) {
+				/* Immediate rollback: bring vdev=0 back UP and restore PS. */
+				if (!ath11k_wmi_vdev_up(ar, (u32)en0_id, en0_aid, en0_bssid, NULL, 0, 0))
+					en0_arvif->is_up = true;
+				(void)ath11k_wmi_pdev_set_ps_mode(ar, (u32)en0_id,
+								  en0_ps ? WMI_STA_PS_MODE_ENABLED
+									 : WMI_STA_PS_MODE_DISABLED);
+				WRITE_ONCE(g_yudi_awdl_en0_suspended, 0);
+				return;
+			}
+			en0_arvif->is_started = false;
+			dp->en0_susp_chanctx = saved_ctx;
+		}
+
+		dp->en0_susp_vdev_id = en0_id;
+		dp->en0_susp_aid = en0_aid;
+		ether_addr_copy(dp->en0_susp_bssid, en0_bssid);
+		dp->en0_susp_ps = en0_ps;
+		dp->en0_susp_mode = want_mode;
+	}
+}
+
+static void yudi_ath11k_awdl_dp_sync_wmi_burst_locked(struct ath11k *ar,
+						      struct yudi_ath11k_awdl_dp *dp,
+						      bool want_burst)
+{
+	if (!ar || !dp)
+		return;
+	if (want_burst && !dp->wmi_burst_on) {
+		(void)ath11k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_BURST_DUR, 8000, ar->pdev->pdev_id);
+		(void)ath11k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_BURST_ENABLE, 1, ar->pdev->pdev_id);
+		if (dp->vdev_id >= 0 && dp->is_up)
+			(void)ath11k_wmi_vdev_set_param_cmd(ar, (u32)dp->vdev_id,
+							    WMI_VDEV_PARAM_DISABLE_DYN_BW_RTS, 1);
+		dp->wmi_burst_on = true;
+	} else if (!want_burst && dp->wmi_burst_on) {
+		(void)ath11k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_BURST_ENABLE, 0, ar->pdev->pdev_id);
+		if (dp->vdev_id >= 0 && dp->is_up)
+			(void)ath11k_wmi_vdev_set_param_cmd(ar, (u32)dp->vdev_id,
+							    WMI_VDEV_PARAM_DISABLE_DYN_BW_RTS, 0);
+		dp->wmi_burst_on = false;
+	}
+}
+
+int yudi_ath11k_en0_is_suspended(void)
+{
+	return READ_ONCE(g_yudi_awdl_en0_suspended);
+}
+
+void yudi_ath11k_awdl_dp_force_resume_en0(void)
+{
+	struct ath11k *ar = yudi_ath11k_primary_ar();
+	struct ath11k_base *ab;
+
+	if (!READ_ONCE(g_yudi_awdl_en0_suspended))
+		return;
+	if (!ar || !ar->ab) {
+		WRITE_ONCE(g_yudi_awdl_en0_suspended, 0);
+		return;
+	}
+	ab = ar->ab;
+	if (test_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags) ||
+	    test_bit(ATH11K_FLAG_CRASH_FLUSH, &ab->dev_flags)) {
+		WRITE_ONCE(g_yudi_awdl_en0_suspended, 0);
+		return;
+	}
+	mutex_lock(&ar->conf_mutex);
+	if (g_yudi_awdl_dp)
+		yudi_ath11k_awdl_dp_sync_en0_suspend_locked(ar, g_yudi_awdl_dp, 0);
+	else
+		WRITE_ONCE(g_yudi_awdl_en0_suspended, 0);
+	mutex_unlock(&ar->conf_mutex);
+}
+
 static void yudi_ath11k_awdl_dp_teardown_locked(struct ath11k *ar)
 {
 	struct ath11k_base *ab = ar->ab;
@@ -1388,6 +1580,8 @@ static void yudi_ath11k_awdl_dp_teardown_locked(struct ath11k *ar)
 
 	if (!dp)
 		return;
+	yudi_ath11k_awdl_dp_sync_en0_suspend_locked(ar, dp, 0);
+	yudi_ath11k_awdl_dp_sync_wmi_burst_locked(ar, dp, false);
 	yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, false);
 	WRITE_ONCE(dp->ready, false);
 	synchronize_rcu();
@@ -1470,6 +1664,14 @@ static void yudi_ath11k_awdl_dp_teardown_locked(struct ath11k *ar)
 	dp->is_p2p_client = false;
 	dp->en0_ps_forced = false;
 	dp->en0_ps_vdev_id = -1;
+	dp->en0_susp_mode = 0;
+	dp->en0_susp_vdev_id = -1;
+	dp->en0_susp_aid = 0;
+	memset(dp->en0_susp_bssid, 0, sizeof(dp->en0_susp_bssid));
+	dp->en0_susp_ps = false;
+	memset(&dp->en0_susp_chanctx, 0, sizeof(dp->en0_susp_chanctx));
+	dp->wmi_burst_on = false;
+	WRITE_ONCE(g_yudi_awdl_en0_suspended, 0);
 	dp->anchor_peer_id = 0;
 	dp->anchor_hw_peer_id = 0;
 	dp->anchor_ast_hash = 0;
@@ -1490,7 +1692,13 @@ static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(struct ath11k *ar,
 	struct peer_assoc_params *arg;
 	u8 nss = max_nss >= 2 ? min_t(u8, 2, ar->num_tx_chains ? : 1) : 1;
 	bool use_vht = (band == NL80211_BAND_5GHZ) && is_vht80 && (bw_mhz >= 80);
+	u16 peer_ht = 0x086f;
+	u8 peer_dens = 0;
+	u32 peer_vht = 0x038001b2;
 	int i, ret;
+
+	if (do_authorize)
+		yudi_awdl_get_peer_phy_caps(peer_mac, &peer_ht, &peer_dens, &peer_vht);
 
 	arg = kzalloc(sizeof(*arg), GFP_KERNEL);
 	if (!arg)
@@ -1512,9 +1720,9 @@ static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(struct ath11k *ar,
 	arg->spatial_mux_flag = (nss >= 2);
 	arg->static_mimops_flag = (nss < 2);
 	arg->peer_nss = nss;
-	arg->peer_ht_caps = (band == NL80211_BAND_5GHZ) ? 0x086f : 0x082d;
+	arg->peer_ht_caps = (band == NL80211_BAND_5GHZ) ? peer_ht : (peer_ht & ~0x0842u);
 	arg->peer_max_mpdu = 65535;
-	arg->peer_mpdu_density = 0;
+	arg->peer_mpdu_density = peer_dens;
 	arg->peer_rate_caps = WMI_HOST_RC_HT_FLAG | WMI_HOST_RC_SGI_FLAG;
 	if (band == NL80211_BAND_5GHZ) {
 		arg->bw_40 = true;
@@ -1539,9 +1747,14 @@ static int yudi_ath11k_awdl_dp_send_peer_assoc_locked(struct ath11k *ar,
 		arg->vht_flag = true;
 		arg->vht_capable = 1;
 		arg->bw_80 = true;
-		arg->stbc_flag = true;
-		arg->peer_rate_caps |= WMI_HOST_RC_TX_STBC_FLAG | (1u << WMI_HOST_RC_RX_STBC_FLAG_S);
-		arg->peer_vht_caps = 0x038001b2;
+		if (peer_vht & 0x00000180u) {
+			arg->stbc_flag = true;
+			if (peer_vht & 0x00000080u)
+				arg->peer_rate_caps |= WMI_HOST_RC_TX_STBC_FLAG;
+			if (peer_vht & 0x00000100u)
+				arg->peer_rate_caps |= (1u << WMI_HOST_RC_RX_STBC_FLAG_S);
+		}
+		arg->peer_vht_caps = peer_vht;
 		arg->peer_max_mpdu = 1048575;
 		arg->rx_mcs_set = (nss >= 2) ? 0xfffa : 0xfffe;
 		arg->tx_mcs_set = (arg->rx_mcs_set & ~IEEE80211_VHT_MCS_SUPPORT_0_11_MASK) |
@@ -1813,6 +2026,11 @@ static void yudi_ath11k_awdl_dp_apply_post_up_locked(struct ath11k *ar,
 						     int rxcfg)
 {
 	u32 vdev_id = (u32)dp->vdev_id;
+	u32 coex_mode = ((u32)rxcfg & 0x18000000u) >> 27;
+	u8 want_susp = (coex_mode == 1u || coex_mode == 2u) ? (u8)coex_mode : 0u;
+	bool want_burst = (coex_mode == 3u);
+
+	yudi_ath11k_awdl_dp_sync_en0_suspend_locked(ar, dp, want_susp);
 
 	if (!dp->is_ap) {
 		u32 bcn_tu = yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);
@@ -1847,7 +2065,7 @@ static void yudi_ath11k_awdl_dp_apply_post_up_locked(struct ath11k *ar,
 		}
 	}
 
-	yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, !!(rxcfg & 0x20000000));
+	yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, !!(rxcfg & 0x20000000) && dp->en0_susp_mode == 0);
 	(void)ath11k_wmi_pdev_set_param(ar, WMI_PDEV_PARAM_DYNAMIC_BW, 1, ar->pdev->pdev_id);
 	(void)ath11k_wmi_vdev_set_param_cmd(ar, vdev_id, WMI_VDEV_PARAM_BA_MODE,
 					    WMI_BA_MODE_BUFFER_SIZE_256);
@@ -1855,6 +2073,7 @@ static void yudi_ath11k_awdl_dp_apply_post_up_locked(struct ath11k *ar,
 	yudi_ath11k_awdl_dp_apply_wmm_locked(ar, dp, rxcfg);
 	(void)ath11k_wmi_vdev_set_param_cmd(ar, vdev_id, WMI_VDEV_PARAM_AMPDU_PER_AC, 0xFu);
 	(void)yudi_ath11k_wmi_vdev_set_custom_aggr_size(ar, vdev_id, 64u, 64u, 0u);
+	yudi_ath11k_awdl_dp_sync_wmi_burst_locked(ar, dp, want_burst);
 }
 
 static void yudi_ath11k_awdl_dp_apply_wmm_locked(struct ath11k *ar,
@@ -1867,7 +2086,7 @@ static void yudi_ath11k_awdl_dp_apply_wmm_locked(struct ath11k *ar,
 
 	if (rxcfg & 0x8000) {
 		wmm.ac_be.aifs = 3; wmm.ac_be.cwmin = 15; wmm.ac_be.cwmax = 1023; wmm.ac_be.txop = 0;
-	} else if (other_started <= 0 || dp->en0_ps_forced) {
+	} else if (other_started <= 0 || dp->en0_ps_forced || dp->en0_susp_mode != 0) {
 		wmm.ac_be.aifs = 2; wmm.ac_be.cwmin = 7;  wmm.ac_be.cwmax = 15;   wmm.ac_be.txop = 94;
 	} else {
 		wmm.ac_be.aifs = 3; wmm.ac_be.cwmin = 15; wmm.ac_be.cwmax = 1023; wmm.ac_be.txop = 64;
@@ -1916,6 +2135,7 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 		}
 		g_yudi_awdl_dp->vdev_id = -1;
 		g_yudi_awdl_dp->en0_ps_vdev_id = -1;
+		g_yudi_awdl_dp->en0_susp_vdev_id = -1;
 	}
 	dp = g_yudi_awdl_dp;
 	dp->ab = ab;
@@ -1923,6 +2143,10 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 	if (dp->vdev_id >= 0 && dp->is_up &&
 	    ether_addr_equal(dp->self_mac, self_mac) &&
 	    dp->freq_mhz == freq_mhz && dp->bw_mhz == eff_bw) {
+		u32 coex_mode = ((u32)rxcfg & 0x18000000u) >> 27;
+		u8 want_susp = (coex_mode == 1u || coex_mode == 2u) ? (u8)coex_mode : 0u;
+		bool want_burst = (coex_mode == 3u);
+
 		if (READ_ONCE(dp->tx_encap_raw) != want_raw) {
 			ret = ath11k_wmi_vdev_set_param_cmd(ar, dp->vdev_id,
 							    WMI_VDEV_PARAM_TX_ENCAP_TYPE,
@@ -1930,8 +2154,10 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 			if (!ret)
 				WRITE_ONCE(dp->tx_encap_raw, want_raw);
 		}
-		if (!ret)
-			yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, !!(rxcfg & 0x20000000));
+		if (!ret) {
+			yudi_ath11k_awdl_dp_sync_en0_suspend_locked(ar, dp, want_susp);
+			yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, !!(rxcfg & 0x20000000) && dp->en0_susp_mode == 0);
+		}
 		if (!ret && !dp->is_ap) {
 			want_bcn_tu = yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);
 			if (dp->sta_bcn_tu != want_bcn_tu) {
@@ -1942,8 +2168,10 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 					dp->sta_bcn_tu = want_bcn_tu;
 			}
 		}
-		if (!ret)
+		if (!ret) {
 			yudi_ath11k_awdl_dp_apply_wmm_locked(ar, dp, rxcfg);
+			yudi_ath11k_awdl_dp_sync_wmi_burst_locked(ar, dp, want_burst);
+		}
 		mutex_unlock(&ar->conf_mutex);
 		return ret;
 	}
@@ -1992,7 +2220,12 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 	sarg.mbssid_flags = WMI_HOST_VDEV_FLAGS_NON_MBSSID_AP;
 
 	if (dp->is_up) {
+		yudi_ath11k_awdl_dp_sync_en0_suspend_locked(ar, dp, 0);
+		yudi_ath11k_awdl_dp_sync_wmi_burst_locked(ar, dp, false);
 		yudi_ath11k_awdl_dp_sync_en0_ps_locked(ar, dp, false);
+		/* Recompute bcn_intval AFTER resuming en0 so WMI_VDEV_RESTART never uses 30000 while en0 is started. */
+		want_bcn_tu = dp->is_ap ? 5000u : yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);
+		sarg.bcn_intval = want_bcn_tu;
 		WRITE_ONCE(dp->ready, false);
 		synchronize_rcu();
 		yudi_ath11k_awdl_dp_scrub_mgmt_queue_locked(ar, dp->vif);
@@ -2067,11 +2300,11 @@ static int yudi_ath11k_awdl_dp_sync_vdev(void *hw_ctx, const u8 self_mac[6],
 				return ret;
 			}
 		}
+		dp->is_up = true;
+		arvif->is_up = true;
 		yudi_ath11k_awdl_dp_apply_post_up_locked(ar, dp, rxcfg);
 	}
 
-	dp->is_up = true;
-	arvif->is_up = true;
 	dp->freq_mhz = freq_mhz;
 	dp->bw_mhz = eff_bw;
 	WRITE_ONCE(dp->ready, true);
@@ -2211,11 +2444,17 @@ static int yudi_ath11k_awdl_dp_ensure_peer(void *hw_ctx, const u8 peer_mac[6],
 			}
 			dp->peers[free_idx].is_vht80 = want_vht;
 			dp->peers[free_idx].max_nss = want_nss;
-			ath11k_info(ab, "awdl_dp: peer %02x:%02x:%02x:%02x:%02x:%02x assoc vdev=%d type=%u pid=%u hw=%u hash=0x%x vht80=%d nss=%u tdls=%d/%d\n",
-				    peer_mac[0], peer_mac[1], peer_mac[2], peer_mac[3], peer_mac[4], peer_mac[5],
-				    dp->vdev_id, dp->peers[free_idx].peer_type, dp->peers[free_idx].peer_id,
-				    dp->peers[free_idx].hw_peer_id, dp->peers[free_idx].ast_hash,
-				    want_vht ? 1 : 0, want_nss, tdls_st_rc, tdls_up_rc);
+			{
+				u16 log_ht = 0; u8 log_dens = 0; u32 log_vht = 0;
+				yudi_awdl_get_peer_phy_caps(peer_mac, &log_ht, &log_dens, &log_vht);
+				if (dp->freq_mhz < 5000)
+					log_ht &= (u16)~0x0842u;
+				ath11k_info(ab, "awdl_dp: peer %02x:%02x:%02x:%02x:%02x:%02x assoc vdev=%d type=%u pid=%u hw=%u hash=0x%x vht80=%d nss=%u dens=%u ht=0x%x vht=0x%x tdls=%d/%d\n",
+					    peer_mac[0], peer_mac[1], peer_mac[2], peer_mac[3], peer_mac[4], peer_mac[5],
+					    dp->vdev_id, dp->peers[free_idx].peer_type, dp->peers[free_idx].peer_id,
+					    dp->peers[free_idx].hw_peer_id, dp->peers[free_idx].ast_hash,
+					    want_vht ? 1 : 0, want_nss, log_dens, log_ht, log_vht, tdls_st_rc, tdls_up_rc);
+			}
 		}
 	}
 	mutex_unlock(&ar->conf_mutex);
@@ -3785,6 +4024,8 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     scan_vars_new = (
         'extern int yudi_awdl_is_active(void);\n'
         'extern int yudi_awdl_hwdp_busy(void);\n'
+        'extern int yudi_ath11k_en0_is_suspended(void);\n'
+        'extern void yudi_ath11k_awdl_dp_force_resume_en0(void);\n'
         '#ifndef NW_WIFI_SCAN_FREQUENCIES_MAX\n'
         '#define NW_WIFI_SCAN_FREQUENCIES_MAX 64\n'
         '#endif\n'
@@ -3812,6 +4053,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '  lx_log(6, "wifi: scan starts on %d channels", k);'
     )
     scan_ch_new = (
+        '  if (yudi_ath11k_en0_is_suspended()) yudi_ath11k_awdl_dp_force_resume_en0();\n'
         '  uint32_t req_freqs[NW_WIFI_SCAN_FREQUENCIES_MAX]; size_t req_nfreqs = 0;\n'
         '  lock();\n'
         '  req_nfreqs = g_scan_nfreqs;\n'
@@ -3919,8 +4161,8 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '    else if (kind == REQ_CONNECT && g_scan_running) {   /* the radio leaves the channel while it scans: the join waits for the scan\'s end */\n'
         '      g_scan_pending = 0;\n'
         '      if (!g_connect_waits) { g_connect_waits = 1; lx_log(6, "wifi: join waits for the running scan, which is cancelled"); g_ops->cancel_hw_scan(g_hw, g_vif); } }\n'
-        '    else if (kind == REQ_CONNECT) { g_scan_pending = 0; start_connect(); }\n'
-        '    if (g_connect_waits && !g_scan_running) { g_connect_waits = 0; start_connect(); }\n'
+        '    else if (kind == REQ_CONNECT) { g_scan_pending = 0; if (yudi_ath11k_en0_is_suspended()) yudi_ath11k_awdl_dp_force_resume_en0(); start_connect(); }\n'
+        '    if (g_connect_waits && !g_scan_running) { g_connect_waits = 0; if (yudi_ath11k_en0_is_suspended()) yudi_ath11k_awdl_dp_force_resume_en0(); start_connect(); }\n'
         '    else if (g_scan_pending && !g_scan_running && !g_connect_waits) {\n'
         '      lock();\n'
         '      g_scan_pending = 0;\n'
@@ -3945,6 +4187,42 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     hb_new = '  if (f || bc) { if (C.hb_quiet) lx_log(6, "wifi: frames arrive again after %u quiet seconds", C.hb_quiet); C.hb_quiet = 0; return; }'
     assert hb_old in sta, 'nw_sta.c missing heartbeat anchor'
     sta = sta.replace(hb_old, hb_new, 1)
+
+    # Cycle 11: en0 burst-suspend coex guards in nw_sta.c (teardown, REQ_DISCONNECT, send_queued, bmiss).
+    td_en0_old = 'static void teardown(int notify_lost, int reason) {\n  if (C.sta) {'
+    td_en0_new = 'static void teardown(int notify_lost, int reason) {\n  if (yudi_ath11k_en0_is_suspended()) yudi_ath11k_awdl_dp_force_resume_en0();\n  if (C.sta) {'
+    assert td_en0_old in sta, 'nw_sta.c missing teardown entry anchor'
+    sta = sta.replace(td_en0_old, td_en0_new, 1)
+
+    disc_sq_old = (
+        '    else if (kind == REQ_DISCONNECT && C.state >= NW_STA_AUTH) { teardown(0, 0); C.state = NW_STA_IDLE; }\n'
+        '    if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued(); } }'
+    )
+    disc_sq_new = (
+        '    else if (kind == REQ_DISCONNECT && C.state >= NW_STA_AUTH) { if (yudi_ath11k_en0_is_suspended()) yudi_ath11k_awdl_dp_force_resume_en0(); teardown(0, 0); C.state = NW_STA_IDLE; }\n'
+        '    if ((C.state == NW_STA_UP || C.state >= NW_STA_AUTH) && !yudi_ath11k_en0_is_suspended()) send_queued(); } }'
+    )
+    assert disc_sq_old in sta, 'nw_sta.c missing REQ_DISCONNECT / send_queued anchor'
+    sta = sta.replace(disc_sq_old, disc_sq_new, 1)
+
+    bmiss_old = (
+        'void nw_sta_link_lost(void) {\n'
+        '  if (C.state == NW_STA_UP) { if (!C.bmiss_at) { C.bmiss_at = lx_now_ms(); C.bmiss_frames = nw_wifi_stats.frames; lx_log(6, "wifi: beacon miss reported, waiting 5 s for frames"); } return; }\n'
+        '  if (C.state >= NW_STA_AUTH) teardown(1, 0); }\n'
+        'static void beacon_miss_check(u64 now) {\n'
+        '  if (!C.bmiss_at) return;'
+    )
+    bmiss_new = (
+        'void nw_sta_link_lost(void) {\n'
+        '  if (yudi_ath11k_en0_is_suspended()) { C.bmiss_at = 0; return; }\n'
+        '  if (C.state == NW_STA_UP) { if (!C.bmiss_at) { C.bmiss_at = lx_now_ms(); C.bmiss_frames = nw_wifi_stats.frames; lx_log(6, "wifi: beacon miss reported, waiting 5 s for frames"); } return; }\n'
+        '  if (C.state >= NW_STA_AUTH) teardown(1, 0); }\n'
+        'static void beacon_miss_check(u64 now) {\n'
+        '  if (yudi_ath11k_en0_is_suspended()) { C.bmiss_at = 0; return; }\n'
+        '  if (!C.bmiss_at) return;'
+    )
+    assert bmiss_old in sta, 'nw_sta.c missing link_lost / beacon_miss_check anchor'
+    sta = sta.replace(bmiss_old, bmiss_new, 1)
 
     ready_old = '  INIT_DELAYED_WORK(&g_timer, timer_fn);\n  g_req.kind = REQ_SCAN;'
     ready_new = '  (void)yudi_tx_ring_ensure();\n  INIT_DELAYED_WORK(&g_timer, timer_fn);\n  g_req.kind = REQ_SCAN;'
