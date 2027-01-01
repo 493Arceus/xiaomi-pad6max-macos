@@ -1,0 +1,65 @@
+diff --git a/NativeKeyStoreEvents.cpp b/NativeKeyStoreEvents.cpp
+--- a/NativeKeyStoreEvents.cpp
++++ b/NativeKeyStoreEvents.cpp
+@@ -420,5 +420,7 @@ IOReturn refKeyCall(IOExternalMethodArguments *args) {
+     unixnu::aks_refkey::wipeBytes(outRaw, kOutCap);
+     if (heapRaw) native_aks_keybag_free_scratch(heapRaw, kOutCap);
+     return writeRc;
+ }
++
++extern "C" int yudi_fp_consume_acm_match(const uint8_t *acm_ctx, size_t acm_len, uint32_t *uid_out) __attribute__((weak_import));
+ 
+@@ -711,7 +713,24 @@ class AppleKeyStoreUserClient final : public IOUserClient {
+                     if (scalarPass) {
+                         if (args->scalarInputCount >= 4 && args->scalarInput[3] != 0) {
+-                            // Not verified as a passcode: the bytes are an ACM handle, and a wrong guess counts toward backoff.
++                            // ACM handle: never verify as passcode (wrong guess counts toward backoff).
++                            // Authorize via Touch ID only when keybag is already unlocked (never cold-boot locked)
++                            // and a fresh one-shot Goodix TA ACM match token matches this handle.
+                             rc = kAksUnsupported;
++                            if (&yudi_fp_consume_acm_match != nullptr &&
++                                args->scalarInput[1] != 0 &&
++                                args->scalarInput[2] > 0 &&
++                                args->scalarInput[2] <= 256u) {
++                                uint8_t acmBuf[256];
++                                const size_t acmLen = static_cast<size_t>(args->scalarInput[2]);
++                                if (native_aks_keybag_copyin(args->scalarInput[1], acmBuf, acmLen) == 0) {
++                                    KeybagLockGuard guard;
++                                    if (!gKeybag.isLocked() &&
++                                        yudi_fp_consume_acm_match(acmBuf, acmLen, nullptr) == 1) {
++                                        rc = kIOReturnSuccess;
++                                    }
++                                }
++                                unixnu::aks_crypto::wipeMemory(acmBuf, sizeof acmBuf);
++                            }
+                             break;
+                         }
+                         if (args->scalarInput[1] == 0 || args->scalarInput[2] > kMaxPasscodeBytes) {
+@@ -917,9 +936,26 @@ class AppleKeyStoreUserClient final : public IOUserClient {
+                 rc = kAksNotFound;
+                 break;
+             }
+             if (args->scalarInput[4] != 0) {
+-                // Not verified as a passcode: the item is an ACM handle, and a wrong guess counts toward backoff.
++                // ACM handle: never verify as passcode (wrong guess counts toward backoff).
++                // Authorize via Touch ID only when keybag is already unlocked (never cold-boot locked)
++                // and a fresh one-shot Goodix TA ACM match token matches this handle.
+                 rc = kAksUnsupported;
++                if (&yudi_fp_consume_acm_match != nullptr &&
++                    args->scalarInput[2] != 0 &&
++                    args->scalarInput[3] > 0 &&
++                    args->scalarInput[3] <= 256u) {
++                    uint8_t acmBuf[256];
++                    const size_t acmLen = static_cast<size_t>(args->scalarInput[3]);
++                    if (native_aks_keybag_copyin(args->scalarInput[2], acmBuf, acmLen) == 0) {
++                        KeybagLockGuard guard;
++                        if (!gKeybag.isLocked() &&
++                            yudi_fp_consume_acm_match(acmBuf, acmLen, nullptr) == 1) {
++                            rc = kIOReturnSuccess;
++                        }
++                    }
++                    unixnu::aks_crypto::wipeMemory(acmBuf, sizeof acmBuf);
++                }
+                 break;
+             }
+             const uint64_t packedAddr = args->scalarInput[2];

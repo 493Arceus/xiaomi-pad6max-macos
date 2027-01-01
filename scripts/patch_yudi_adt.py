@@ -60,6 +60,14 @@ MACOS27_TEXT_FIXUPS = (
     # keep retrying WindowServer sleep-wake registration every 0.5 s instead of giving up after 10 s.
     b"loginwindow,7e53c,65050054,1f2003d5\x00"
     b"loginwindow,7e5f0,44b1ff54,8afdff17\x00"
+    # macOS 27.3 26C5035r Network.framework (nw_http1_connection_send_final_chunk Sites A/B/C/D):
+    # preserve/set final_chunk_pending (conn+804 |= 0x8000) when output_handler refuses 5-byte "0\r\n\r\n" frame under TX backpressure,
+    # and prevent nw_protocol_http1_output_available early cbz bypass when output_queue is empty but final_chunk_pending is set.
+    b"dyld_shared_cache_arm64e.01,30c2c50,e8fa4139,b9fcff17\x00"
+    b"dyld_shared_cache_arm64e.01,30bb264,a8fa413988cb0737882435b008f944f9,a84a467908011132a84a06795afeff17\x00"
+    b"dyld_shared_cache_arm64e.01,3120014,48fb4139484300376821359008f944f9,484b467908011132484b067918020014\x00"
+    b"dyld_shared_cache_arm64e.01,30b7370,48c301b4a8fa4139f57b00f988000037,680000b5a84ac67908c3f936f57b00f9\x00"
+    b"dyld_shared_cache_arm64e.01,30b7380,a82435d0,03000014\x00"
 )
 
 
@@ -180,6 +188,11 @@ def main() -> int:
         help="Ensure /defaults has insecure_hpr=1, fp-identity-scrambler-version=2, and no-effaceable-storage=1",
     )
     ap.add_argument(
+        "--identity-nvram",
+        action="store_true",
+        help="Publish MLB/ROM in a CRC-checked NVV3 /chosen/nvram-proxy-data bank for akd/identityservicesd",
+    )
+    ap.add_argument(
         "--no-effaceable-storage",
         action="store_true",
         help="Set /defaults/no-effaceable-storage=1 so apfs.kext wraps container keybags without SEP (fixes Error 92 / SecureToken)",
@@ -256,6 +269,44 @@ def main() -> int:
         defaults.set_property("fp-identity-scrambler-version", struct.pack("<I", 2))
         defaults.set_property("no-effaceable-storage", struct.pack("<I", 1))
         print("Set /defaults/insecure_hpr=1, fp-identity-scrambler-version=2, no-effaceable-storage=1")
+
+    if args.identity_nvram:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import yudi_identity
+        mlb_prop = None
+        for name, _flags, val in root.properties:
+            if name == "mlb-serial-number":
+                mlb_prop = val.split(b"\x00", 1)[0].decode("ascii", errors="strict")
+        chosen = root.find("/chosen")
+        mac = None
+        chip_id = None
+        if chosen is not None:
+            for name, _flags, val in chosen.properties:
+                if name == "mac-address-wifi0" and len(val) >= 6:
+                    mac = val[:6]
+                elif name == "unique-chip-id" and len(val) >= 8:
+                    chip_id = val[:8]
+        if mac is None:
+            if chip_id is None:
+                raise SystemExit("ERROR: --identity-nvram requires /chosen/mac-address-wifi0 or 8-byte /chosen/unique-chip-id")
+            mac = yudi_identity.wifi_mac_from_chip_id(chip_id)
+            chosen.set_property("mac-address-wifi0", mac)
+        if not mlb_prop or len(mlb_prop) != 17:
+            raise SystemExit("ERROR: --identity-nvram requires 17-char /mlb-serial-number")
+        bank = yudi_identity.nvv3_build(mlb_prop, mac)
+        chosen.set_property("nvram-proxy-data", bank)
+        chosen.set_property("nvram-bank-size", struct.pack("<I", len(bank)))
+        chosen.set_property("nvram-bank-count", struct.pack("<I", 1))
+        chosen.set_property("nvram-current-bank", struct.pack("<I", 0))
+        chosen.set_property("nvram-raw", struct.pack("<I", 0))
+        opts = root.find("/options")
+        if opts is None:
+            opts = AdtNode(properties=[("name", 0, b"options\x00")])
+            root.children.append(opts)
+        opts.set_property("ROM", mac)
+        opts.set_property("MLB", mlb_prop.encode("ascii"))
+        print("Set /chosen 5-property NVV3 nvram-proxy-data and /options/{ROM,MLB}")
 
     if args.no_effaceable_storage:
         defaults = root.find("/defaults")

@@ -1,0 +1,1006 @@
+#!/usr/bin/env python3
+"""Host gates for the yudi built-in Goodix fingerprint / Touch ID stack."""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+class TestYudiFingerprint(unittest.TestCase):
+    def test_host_c_state_machine(self) -> None:
+        src = REPO / "tests" / "yudi_fingerprint_host.c"
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "yudi_fingerprint_host"
+            subprocess.run(
+                [
+                    "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                    str(src), "-o", str(exe),
+                ],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_board_facts_and_tz_boundary(self) -> None:
+        hdr = (REPO / "package" / "YudiFingerprint.h").read_text(encoding="utf-8")
+        probe = (REPO / "package" / "YudiFingerprintProbe.cpp").read_text(encoding="utf-8")
+        dts = (REPO / "installer" / "kernel" / "sm8475-xiaomi-yudi.dts").read_text(encoding="utf-8")
+        self.assertIn('compatible = "goodix,fingerprint"', hdr)
+        self.assertIn("ldoc9", hdr)
+        self.assertIn("YUDI_FP_GPIO_IRQ        40u", hdr)
+        self.assertIn("YUDI_FP_GPIO_RESET      41u", hdr)
+        self.assertIn("gpio-reserved-ranges = <28 4>, <36 4>", dts)
+        self.assertIn("TrustZone-owned SE/FP GPIOs", dts)
+        self.assertNotIn("kFpcTaFirmware", probe)
+        self.assertNotIn("/fpcsheng.mbn", probe)
+        self.assertNotIn("0x00a80000", probe)
+        self.assertNotIn("0x00a88000", probe)
+        self.assertIn("fingerprint", probe)
+        self.assertIn("sheng_fingerprint_probe", probe)
+        self.assertIn("YUDI_FP_TA_STATUS_BLOCKED", probe)
+        self.assertIn("ENODEV", probe)
+
+    def test_p0_1_map_region_16k_page_alignment(self) -> None:
+        probe = (REPO / "package" / "YudiFingerprintProbe.cpp").read_text(encoding="utf-8")
+        self.assertIn("#include <mach/vm_param.h>", probe)
+        mr_start = probe.index("bool mapRegion(uint64_t phys, uint64_t length, Region &region)")
+        mr_end = probe.index("uint32_t rd32(", mr_start)
+        mr_body = probe[mr_start:mr_end]
+        self.assertIn("PAGE_SIZE", mr_body)
+        self.assertIn("const uint64_t off = phys & mask;", mr_body)
+        self.assertIn("const uint64_t base = phys - off;", mr_body)
+        self.assertIn("const uint64_t span = (length + off + mask) & ~mask;", mr_body)
+        self.assertIn("IODeviceMemory::withRange(base, span)", mr_body)
+        self.assertIn("getVirtualAddress() + off", mr_body)
+        self.assertNotIn("IODeviceMemory::withRange(phys, length)", mr_body)
+
+    def test_f1_tcs4_lock_retry_and_completion_poll(self) -> None:
+        probe = (REPO / "package" / "YudiFingerprintProbe.cpp").read_text(encoding="utf-8")
+        self.assertNotIn("AppsSmmuLock tcsOwner;", probe)
+        self.assertIn("sm8550_apps_smmu_lock", probe)
+        self.assertIn("sm8550_apps_smmu_unlock", probe)
+        self.assertIn("if (!tcsOwner.ready()) return -16;", probe)
+        send_start = probe.index("auto send = [&](uint32_t address, uint32_t value) -> bool {")
+        send_end = probe.index("if (enable) {", send_start)
+        send_body = probe[send_start:send_end]
+        self.assertIn("constexpr unsigned kTcs = 4u;", send_body)
+        self.assertIn("hw->layout.tcs_stride * kTcs", send_body)
+        self.assertIn("hw->layout.status", send_body)
+        self.assertIn("hw->layout.cmd_data + 4u", send_body)
+        self.assertIn("hw->layout.irq_status", send_body)
+        self.assertIn("0x10100u", send_body)
+        self.assertIn("IODelay(100)", send_body)
+        # Pre-flight TCS 4 idle check strictly before qcom_rpmh_active_request
+        pre_idle_idx = send_body.index("if (!preIdle) return false;")
+        req_idx = send_body.index("qcom_rpmh_active_request(&hw->layout, kTcs")
+        self.assertLess(pre_idle_idx, req_idx)
+        # Completion poll strictly before idle-guarded qcom_rpmh_finish
+        poll_idx = send_body.index("if (idle && (irqHit || (progressed && cmdDone)))")
+        guard_idx = send_body.index("if ((rd32(hw->rsc.va, statusOff) & 1u) != 0u) {\n            const unsigned m = qcom_rpmh_finish(")
+        self.assertLess(req_idx, poll_idx)
+        self.assertLess(poll_idx, guard_idx)
+
+    def test_f2_atomic_probe_guard_and_post_ready_mesa(self) -> None:
+        probe = (REPO / "package" / "YudiFingerprintProbe.cpp").read_text(encoding="utf-8")
+        self.assertIn("__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL)", probe)
+        self.assertIn('"fingerprint-mesa"', probe)
+        run_idx = probe.index("yudi_fp_run(&io, &nextState, steps, n)")
+        mesa_call_idx = probe.index("if (publishMesa != 0u) yudi_fingerprint_publish_mesa_node();")
+        probe_fn_idx = probe.index('extern "C" void sheng_fingerprint_probe(void)')
+        self.assertLess(run_idx, mesa_call_idx)
+        self.assertLess(mesa_call_idx, probe_fn_idx)
+        self.assertNotIn("yudi_fingerprint_publish_mesa_node();", probe[probe_fn_idx:])
+
+    def test_f3_gpio_glitch_ctl_concurrency_and_sysctl(self) -> None:
+        hdr = (REPO / "package" / "YudiFingerprint.h").read_text(encoding="utf-8")
+        probe = (REPO / "package" / "YudiFingerprintProbe.cpp").read_text(encoding="utf-8")
+        stage = (REPO / "scripts" / "stage_yudi_device.py").read_text(encoding="utf-8")
+        # Subtraction form in header
+        self.assertIn("frame_len - YUDI_FP_CTL_REQ_HDR_BYTES != (size_t)payload_len", hdr)
+        # GPIO 41 pre-rail clear strictly before OE
+        clr_idx = probe.index("wr32(gFp.rst.va, 4, 0);")
+        oe_idx = probe.index("wr32(gFp.rst.va, 0, 1u << 9);")
+        self.assertLess(clr_idx, oe_idx)
+        # fpCtlConnect / fpCtlSend / fpCtlGetOpt / yudi_fp_status_text hardening
+        self.assertIn("if (unitinfo) *unitinfo = nullptr;", probe)
+        self.assertIn("if (!m) return EINVAL;", probe)
+        getopt_start = probe.index("errno_t fpCtlGetOpt(")
+        setopt_start = probe.index("errno_t fpCtlSetOpt(")
+        getopt_body = probe[getopt_start:setopt_start]
+        self.assertIn("if (*len < sizeof(YudiFpCtlStatus)) return EMSGSIZE;", getopt_body)
+        self.assertIn("gFp.cmdLock", getopt_body)
+        self.assertIn("IOLockLock(lock)", getopt_body)
+        self.assertIn("hwIrqRead(&gFp, &lvl)", getopt_body)
+        self.assertIn("yudi_fp_observe_irq(&gFp.state", getopt_body)
+        status_start = probe.index('extern "C" int yudi_fp_status_text(')
+        status_body = probe[status_start:]
+        self.assertIn("gFp.cmdLock", status_body)
+        self.assertIn("YudiFpState snap{};", status_body)
+        # sysctl kern.yudi_fingerprint in BOOT_DIAG_EXPORT_C
+        self.assertIn("extern int yudi_fp_status_text(char *out, size_t cap) __attribute__((weak_import));", stage)
+        self.assertIn("SYSCTL_PROC(_kern, OID_AUTO, yudi_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED", stage)
+
+    def test_f6_ctl_getopt_xnu_panic_guard_and_irq_pulldown(self) -> None:
+        probe = (REPO / "package" / "YudiFingerprintProbe.cpp").read_text(encoding="utf-8")
+        getopt_start = probe.index("errno_t fpCtlGetOpt(")
+        setopt_start = probe.index("errno_t fpCtlSetOpt(")
+        getopt_body = probe[getopt_start:setopt_start]
+        # NULL-buffer size query returns 0 with *len = sizeof(YudiFpCtlStatus)
+        self.assertIn("if (!data) {\n        *len = sizeof(YudiFpCtlStatus);\n        return 0;\n    }", getopt_body)
+        # Short non-NULL buffer returns EMSGSIZE WITHOUT growing *len (prevents XNU _ctl_ctloutput panic)
+        self.assertIn("if (*len < sizeof(YudiFpCtlStatus)) return EMSGSIZE;", getopt_body)
+        self.assertNotIn("*len = sizeof(YudiFpCtlStatus);\n        return EMSGSIZE;", getopt_body)
+        # GPIO 40 uses TLMM weak pull-down (GPIO_PULL=1) rather than floating input (0)
+        self.assertIn("wr32(gFp.irq.va, 0, 1u);", probe)
+        self.assertNotIn("wr32(gFp.irq.va, 0, 0);", probe)
+        # IRQ IOLog is rate-limited
+        self.assertIn("if (edge && (edges <= 8u || (edges & 63u) == 0u)) IOLog(", probe)
+
+    def test_f4_standby_poller_coalescing(self) -> None:
+        probe = (REPO / "package" / "YudiFingerprintProbe.cpp").read_text(encoding="utf-8")
+        self.assertIn("#define YUDI_STANDBY_WITH_BOOTARG 1", probe)
+        self.assertIn('#include "YudiStandbyPolicy.h"', probe)
+        self.assertIn("native_legacy_panel_off", probe)
+        self.assertIn("yudi_standby_pick_u32", probe)
+        self.assertIn("YUDI_SB_LEGACY_TOUCH_MS", probe)
+        self.assertIn("YUDI_SB_OPT_TOUCH_MS", probe)
+
+    def test_f5_native_touchid_hygiene_and_docs(self) -> None:
+        ntid = REPO / "drivers" / "NativeTouchID"
+        self.assertFalse((ntid / "FingerprintBio.h").exists())
+        self.assertFalse((ntid / "FingerprintDb.h").exists())
+        policy = (ntid / "FingerprintPolicy.h").read_text(encoding="utf-8")
+        daemon = (ntid / "sheng_biometricd.m").read_text(encoding="utf-8")
+        readme = (ntid / "README.md").read_text(encoding="utf-8")
+        doc = (REPO / "docs" / "FINGERPRINT_UNLOCK.md").read_text(encoding="utf-8")
+
+        self.assertIn("/var/db/yudi-fp/owner_uid", policy)
+        self.assertIn("/var/run/yudi-fp-operation.lock", policy)
+        self.assertNotIn("sheng-fp", policy)
+
+        self.assertIn("/private/var/db/yudi-touchid", daemon)
+        self.assertIn("/var/db/yudi-fp/db.bin", daemon)
+        self.assertIn("/var/db/yudi-fp/owner_uid", daemon)
+        self.assertNotIn("/private/var/db/sheng-touchid", daemon)
+        self.assertNotIn("/var/db/sheng-fp/", daemon)
+        self.assertIn("info->sensor_id = 0u;", daemon)
+        self.assertNotIn("0x1020", daemon)
+
+        self.assertIn("yudi-biometricd", readme)
+        self.assertIn("yudi_goodix_bridge.c", readme)
+        self.assertNotIn("sheng_fpc_bridge.c", readme)
+        self.assertNotIn("FingerprintBio.h", readme)
+        self.assertNotIn("FingerprintDb.h", readme)
+        self.assertIn("does NOT", readme)
+
+        self.assertIn("kern.yudi_fingerprint", doc)
+        self.assertIn("fingerprint-mesa=0", doc)
+
+    def test_build_wires_probe_not_sheng_fpc(self) -> None:
+        bld = (REPO / "scripts" / "build-yudi-legacy-display-27.py").read_text(encoding="utf-8")
+        self.assertIn("YudiFingerprintProbe.cpp", bld)
+        self.assertIn("sheng_fingerprint_probe", bld)
+        self.assertIn("must not be staged on yudi", bld)
+        self.assertNotIn("compile_cpp(KITS / 'FingerprintProbe.cpp'", bld)
+        self.assertNotIn("/fpcsheng.mbn", bld)
+
+    def test_default_boot_args_keep_fingerprint_off(self) -> None:
+        deploy = (REPO / "scripts" / "deploy_yudi_kernel.py").read_text(encoding="utf-8")
+        self.assertNotIn("fingerprint=1", deploy)
+        self.assertNotIn("CONFIG_XNU_NATIVE_AES", deploy)
+
+    def test_bridge_never_sets_match(self) -> None:
+        bridge = (REPO / "drivers" / "NativeTouchID" / "yudi_goodix_bridge.c").read_text(encoding="utf-8")
+        self.assertIn("if (matched) *matched = 0;", bridge)
+        self.assertIn("never become a match", bridge)
+        self.assertNotIn("fpcsheng", bridge)
+        self.assertNotIn("*matched = 1", bridge)
+
+    def test_native_touchid_is_biometrickit_daemon(self) -> None:
+        daemon = (REPO / "drivers" / "NativeTouchID" / "sheng_biometricd.m").read_text(encoding="utf-8")
+        readme = (REPO / "drivers" / "NativeTouchID" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("BiometricKitXPCServer", daemon)
+        self.assertIn("/usr/libexec/biometrickitd", readme)
+        self.assertIn("YudiFingerprint.h", daemon)
+        build = (REPO / "scripts" / "build-yudi-fingerprint-app.py").read_text(encoding="utf-8")
+        self.assertIn("yudi_goodix_bridge.c", build)
+        self.assertNotIn("sheng_fpc_bridge.c", build)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS-only clang + 16K codesign verification")
+    def test_macos_build_yudi_fingerprint_app_arm64e_and_arm64(self) -> None:
+        script = REPO / "scripts" / "build-yudi-fingerprint-app.py"
+        for arch in ("arm64e", "arm64"):
+            with tempfile.TemporaryDirectory() as td:
+                env = os.environ.copy()
+                env["YUDI_FP_ARCH"] = arch
+                env["UNIXNU_PAGE_SIZE"] = "16384"
+                subprocess.run([sys.executable, str(script), td], env=env, check=True)
+                binary = Path(td) / "yudi-biometricd"
+                self.assertTrue(binary.is_file())
+                self.assertTrue((Path(td) / "SHA256SUMS").is_file())
+                subprocess.run(["codesign", "--verify", "--strict", str(binary)], check=True)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS kern_control headers required for yudi_goodix_bridge.c")
+    def test_goodix_bridge_live_fail_closed_harness(self) -> None:
+        bridge = REPO / "drivers" / "NativeTouchID" / "yudi_goodix_bridge.c"
+        harness_c = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "sheng_fpc_bridge.h"
+
+int main(void) {
+    sheng_fpc_client c;
+    memset(&c, 0, sizeof(c));
+    c.fd = -1;
+    c.lock_fd = -1;
+
+    int32_t ta = 0;
+    uint32_t u32 = 99u;
+    uint32_t matched_fid = 77u;
+    uint32_t matched = 1u;
+    int updated = 1;
+    int lost = 1;
+    sheng_fpc_fid fids[4];
+    sheng_fpc_acm_match acm;
+    memset(&acm, 0, sizeof(acm));
+
+    assert(sheng_fpc_open(NULL, NULL) == -1);
+    assert(sheng_fpc_save_db(&c) == -1);
+    assert(sheng_fpc_prepare_sensor(&c) == -1);
+    assert(sheng_fpc_ensure_ready(&c) == -1);
+    assert(c.ready == 0);
+
+    ta = 0;
+    assert(sheng_fpc_capture_image(&c, &ta) == -1);
+    assert(ta == -19);
+
+    ta = 0;
+    assert(sheng_fpc_wait_finger_ex(&c, 10, 5, NULL, NULL, &ta) == -1);
+    assert(sheng_fpc_wait_touch_ex(&c, 10, 5, NULL, NULL, &ta) == -1);
+    assert(sheng_fpc_wait_touch(&c, 10, &ta) == -1);
+    assert(sheng_fpc_check_lost(&c, &lost, &ta) == -1);
+    assert(lost == 0);
+    assert(sheng_fpc_wait_release(&c, 10) == 1);
+
+    ta = 0;
+    assert(sheng_fpc_prepare_enroll(&c, &ta) == -1);
+    assert(ta == -19);
+
+    ta = 0; u32 = 99u;
+    assert(sheng_fpc_enroll_step(&c, &u32, &ta) == -1);
+    assert(u32 == 0u && ta == -19);
+
+    ta = 0; u32 = 99u;
+    assert(sheng_fpc_end_enroll(&c, &u32, &ta) == -1);
+    assert(u32 == 0u && ta == -19);
+
+    ta = 0; u32 = 99u;
+    assert(sheng_fpc_begin_identify(&c, &u32, &ta) == -1);
+    assert(u32 == 0u && ta == -19);
+
+    ta = 0; matched_fid = 77u; matched = 1u;
+    assert(sheng_fpc_identify(&c, &matched_fid, &matched, &ta) == -1);
+    assert(matched_fid == 0u && matched == 0u && ta == -19);
+
+    updated = 1;
+    assert(sheng_fpc_identify_update(&c, &updated) == -1);
+    assert(updated == 0);
+
+    ta = 0; u32 = 99u;
+    assert(sheng_fpc_list(&c, fids, 4, &u32, &ta) == -1);
+    assert(u32 == 0u && ta == -19);
+
+    ta = 0;
+    assert(sheng_fpc_delete(&c, 1u, &ta) == -1);
+    assert(ta == -19);
+
+    assert(sheng_fpc_arm_bio_unlock(&c) == -1);
+    assert(sheng_fpc_add_acm_match(&c, &acm) == -1);
+
+    assert(sheng_fpc_cancel(&c) == 0);
+    sheng_fpc_unlock(&c);
+    sheng_fpc_close(&c);
+
+    puts("yudi_goodix_bridge_host: PASS");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            harness_src = Path(td) / "bridge_harness.c"
+            harness_exe = Path(td) / "bridge_harness"
+            harness_src.write_text(harness_c, encoding="utf-8")
+            subprocess.run(
+                [
+                    "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                    "-I", str(REPO / "package"),
+                    "-I", str(REPO / "drivers" / "NativeTouchID"),
+                    str(bridge), str(harness_src),
+                    "-o", str(harness_exe),
+                ],
+                check=True,
+            )
+            subprocess.run([str(harness_exe)], check=True)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS kern_control headers required for mock bridge E2E")
+    def test_t3_goodix_bridge_mock_multistep_irq_e2e(self) -> None:
+        bridge = REPO / "drivers" / "NativeTouchID" / "yudi_goodix_bridge.c"
+        harness_c = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/sys_domain.h>
+#include "sheng_fpc_bridge.h"
+#include "YudiFingerprint.h"
+
+static struct {
+    YudiFpCtlCmdMeta last_meta;
+    uint32_t last_cmd_len;
+    uint8_t *rsp_buf;
+    size_t rsp_len;
+    uint8_t auth_token_flag;
+    int test_set_config_calls;
+    int reset_calls;
+    int init_calls;
+    int active_group_calls;
+    int save_calls;
+    int post_enroll_calls;
+    int cancel_calls;
+    int bio_unlock_calls;
+    int acm_match_calls;
+    uint32_t enrolled_fid;
+    int enrolled_count;
+    int enroll_touch_num;
+    int irq_substep;
+    int auth_mode; /* 1=match, 2=non-match, 3=trigger reset_flag, 4=stuck irq_step, 5=single_pass polling(1->2->7) */
+    uint32_t single_pass_irq;
+    int polling_seen;
+    uint32_t irq_edges;
+    int fts_list_calls;
+    int fts_get_2504_ok;
+    int fts_get_zero_ok;
+    int fts_escape_attempted;
+    char fts_selected[YUDI_FP_FTS_NAME_MAX];
+} gMock;
+
+int yudi_gf_mock_getsockopt(int fd, int level, int opt, void *val, socklen_t *len) {
+    (void)fd; (void)level;
+    if (opt == YUDI_FP_CTL_GET_STATUS && val && len && *len >= sizeof(YudiFpCtlStatus)) {
+        YudiFpCtlStatus st;
+        memset(&st, 0, sizeof(st));
+        st.version = YUDI_FP_CTL_VERSION;
+        st.stage = YudiFpStageReady;
+        st.qsee_stage = YudiFpQseeSensorInit;
+        st.powered = 1u;
+        st.irq_level = 0u;
+        st.irq_edges = gMock.irq_edges;
+        st.reserved = 1u; /* ta_ready = 1 */
+        *len = sizeof(st);
+        memcpy(val, &st, sizeof(st));
+        return 0;
+    }
+    if (opt == YUDI_FP_CTL_FTS_LIST && val && len && *len >= sizeof(YudiFpFtsListRsp)) {
+        YudiFpFtsListRsp list;
+        memset(&list, 0, sizeof(list));
+        list.count = 3u;
+        list.entries[0].size = (uint32_t)sizeof(YudiFpFtsListRsp); /* 2504-byte collision test (P1-5) */
+        list.entries[0].dirty = 1u;
+        strlcpy(list.entries[0].name, "finger_1_42.so", sizeof(list.entries[0].name));
+        list.entries[1].size = 0u; /* 0-byte file test (P1-5) */
+        list.entries[1].dirty = 1u;
+        strlcpy(list.entries[1].name, "empty_1.so", sizeof(list.entries[1].name));
+        list.entries[2].size = 16u;
+        list.entries[2].dirty = 1u;
+        strlcpy(list.entries[2].name, "../escape.so", sizeof(list.entries[2].name)); /* P1-1: must be skipped */
+        memcpy(val, &list, sizeof(list));
+        *len = sizeof(list);
+        gMock.fts_list_calls++;
+        return 0;
+    }
+    if (opt == YUDI_FP_CTL_FTS_SYNC && val && len) {
+        if (strcmp(gMock.fts_selected, "finger_1_42.so") == 0) {
+            assert(*len == sizeof(YudiFpFtsListRsp));
+            memset(val, 0x5a, sizeof(YudiFpFtsListRsp));
+            *len = sizeof(YudiFpFtsListRsp);
+            gMock.fts_get_2504_ok++;
+            return 0;
+        }
+        if (strcmp(gMock.fts_selected, "empty_1.so") == 0) {
+            assert(*len >= 1u); /* must NOT pass NULL/0 */
+            *len = 0u;
+            gMock.fts_get_zero_ok++;
+            return 0;
+        }
+        return -1;
+    }
+    return -1;
+}
+
+int yudi_gf_mock_setsockopt(int fd, int level, int opt, const void *val, socklen_t len) {
+    (void)fd; (void)level;
+    if (opt == YUDI_FP_CTL_SET_CMD && val && len == sizeof(YudiFpCtlCmdMeta)) {
+        memcpy(&gMock.last_meta, val, sizeof(gMock.last_meta));
+        return 0;
+    }
+    if (opt == YUDI_FP_CTL_FTS_SYNC && val && len >= sizeof(YudiFpFtsSyncHdr)) {
+        const YudiFpFtsSyncHdr *hdr = (const YudiFpFtsSyncHdr *)val;
+        if (hdr->op == YUDI_FP_FTS_OP_GET) {
+            if (strcmp(hdr->name, "../escape.so") == 0) gMock.fts_escape_attempted++;
+            strlcpy(gMock.fts_selected, hdr->name, sizeof(gMock.fts_selected));
+            return 0;
+        }
+        return 0;
+    }
+    if (opt == YUDI_FP_CTL_WAIT_IRQ && val && len == sizeof(YudiFpCtlWaitIrq)) {
+        gMock.irq_edges++;
+        return 0;
+    }
+    if (opt == YUDI_FP_CTL_RESET) {
+        gMock.reset_calls++;
+        return 0;
+    }
+    if (opt == YUDI_FP_CTL_BIO_UNLOCKED) {
+        gMock.bio_unlock_calls++;
+        return 0;
+    }
+    if (opt == YUDI_FP_CTL_ACM_MATCH && val && len == sizeof(sheng_fpc_acm_match)) {
+        const sheng_fpc_acm_match *m = (const sheng_fpc_acm_match *)val;
+        if (m->acm_context_len == 0u || m->acm_context_len > SHENG_FP_ACM_MAX_CTX) return -1;
+        gMock.acm_match_calls++;
+        return 0;
+    }
+    return -1;
+}
+
+ssize_t yudi_gf_mock_send(int fd, const void *buf, size_t len, int flags) {
+    (void)fd; (void)flags;
+    const uint8_t *in = (const uint8_t *)buf;
+    uint32_t plen = 0;
+    assert(yudi_fp_ctl_parse_req(in, len, YUDI_FP_CTL_MAX_CMD_BYTES, &plen) == 0);
+    gMock.last_cmd_len = plen;
+    free(gMock.rsp_buf);
+    gMock.rsp_len = YUDI_FP_CTL_RSP_HDR_BYTES + plen;
+    gMock.rsp_buf = (uint8_t *)calloc(1u, gMock.rsp_len);
+    assert(gMock.rsp_buf != NULL);
+    uint8_t *p = gMock.rsp_buf + YUDI_FP_CTL_RSP_HDR_BYTES;
+    memcpy(p, in + YUDI_FP_CTL_REQ_HDR_BYTES, plen);
+    int32_t ta_rc = 0;
+
+    switch (gMock.last_meta.cmd_id) {
+    case YUDI_GF_CMD_DETECT_SENSOR:
+        assert(gMock.last_meta.target_id == YUDI_GF_TARGET_MAIN && plen == YUDI_GF_LEN_DETECT_SENSOR);
+        yudi_fp_put_le16(p + YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_ENROLL_MIN_TMPL, 3u);
+        p[YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_AUTH_TOKEN_FLAG] = gMock.auth_token_flag;
+        yudi_fp_put_le32(p + YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_SINGLE_PASS_IRQ, gMock.single_pass_irq);
+        break;
+    case YUDI_GF_CMD_TEST_SET_CONFIG:
+        assert(gMock.last_meta.target_id == YUDI_GF_TARGET_TEST && plen == YUDI_GF_LEN_TEST_SET_CONFIG);
+        gMock.auth_token_flag = p[YUDI_GF_CFG_OFFSET + YUDI_GF_CFG_AUTH_TOKEN_FLAG];
+        gMock.test_set_config_calls++;
+        break;
+    case YUDI_GF_CMD_INIT:
+        assert(plen == YUDI_GF_LEN_INIT);
+        gMock.init_calls++;
+        break;
+    case YUDI_GF_CMD_INIT_FINISHED:
+        assert(plen == YUDI_GF_LEN_INIT_FINISHED);
+        break;
+    case YUDI_GF_CMD_SET_ACTIVE_GROUP:
+        assert(plen == YUDI_GF_LEN_SET_ACTIVE_GROUP);
+        assert(yudi_fp_get_le32(p + 96) == 1u);
+        gMock.active_group_calls++;
+        break;
+    case YUDI_GF_CMD_ENUMERATE:
+        assert(plen == YUDI_GF_LEN_ENUMERATE);
+        yudi_fp_put_le32(p + 96, (uint32_t)gMock.enrolled_count);
+        if (gMock.enrolled_count > 0) {
+            yudi_fp_put_le32(p + 100, 1u);
+            yudi_fp_put_le32(p + 140, gMock.enrolled_fid);
+        }
+        break;
+    case YUDI_GF_CMD_PRE_ENROLL:
+        yudi_fp_put_le64(p + 96, 0x1122334455667788ULL);
+        break;
+    case YUDI_GF_CMD_ENROLL:
+        assert(gMock.auth_token_flag == 0u);
+        gMock.enroll_touch_num = 0;
+        gMock.irq_substep = 0;
+        break;
+    case YUDI_GF_CMD_SAVE:
+        assert(yudi_fp_get_le32(p + 100) == 42u);
+        gMock.enrolled_fid = 42u;
+        gMock.enrolled_count = 1;
+        gMock.save_calls++;
+        break;
+    case YUDI_GF_CMD_POST_ENROLL:
+        gMock.post_enroll_calls++;
+        break;
+    case YUDI_GF_CMD_AUTHENTICATE:
+        gMock.irq_substep = 0;
+        break;
+    case YUDI_GF_CMD_CANCEL:
+        gMock.cancel_calls++;
+        break;
+    case YUDI_GF_CMD_REMOVE:
+        assert(yudi_fp_get_le32(p + 100) == 42u);
+        gMock.enrolled_count = 0;
+        gMock.enrolled_fid = 0;
+        yudi_fp_put_le32(p + 104, 1u);
+        break;
+    case YUDI_GF_CMD_IRQ: {
+        assert(plen == YUDI_GF_LEN_IRQ);
+        uint32_t step = yudi_fp_get_le32(p + YUDI_GF_IRQ_OFF_STEP);
+        if (gMock.auth_mode == 4) {
+            /* P2-4: stuck in step 4 forever -> loop must fail after 16 iterations */
+            yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_STEP, YUDI_GF_IRQ_STEP_GET_IMAGE);
+            break;
+        }
+        if (gMock.auth_mode == 5) {
+            /* P1-S5-2: single_pass_irq=1 with Milan POLLING step 1 (DOWN) -> 2 (POLLING) -> 7 (IMAGE) */
+            if (step == YUDI_GF_IRQ_STEP_GET_TYPE) {
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_TYPE, YUDI_GF_IRQ_DOWN);
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_STEP, YUDI_GF_IRQ_STEP_POLLING);
+            } else if (step == YUDI_GF_IRQ_STEP_POLLING) {
+                gMock.polling_seen++;
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_TYPE, YUDI_GF_IRQ_IMAGE);
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_OPERATION, YUDI_GF_OP_AUTH_IMAGE);
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_GROUP_ID, 1u);
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_FINGER_ID, 42u);
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_STEP, YUDI_GF_IRQ_STEP_PROCESS);
+            } else {
+                assert(0 && "unexpected polling step");
+            }
+            break;
+        }
+        if (step == YUDI_GF_IRQ_STEP_GET_TYPE) {
+            /* Step 1 -> 4 -> 5 -> 7 multi-step state machine */
+            yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_STEP, YUDI_GF_IRQ_STEP_PRE_PROC);
+            gMock.irq_substep = 1;
+        } else if (step == YUDI_GF_IRQ_STEP_PRE_PROC) {
+            yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_STEP, YUDI_GF_IRQ_STEP_RAW_IMAGE);
+            gMock.irq_substep = 2;
+        } else if (step == YUDI_GF_IRQ_STEP_RAW_IMAGE) {
+            yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_STEP, YUDI_GF_IRQ_STEP_PROCESS);
+            yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_TYPE, YUDI_GF_IRQ_IMAGE);
+            if (gMock.auth_mode == 0) {
+                gMock.enroll_touch_num++;
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_OPERATION, YUDI_GF_OP_ENROLL);
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_GROUP_ID, 1u);
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_FINGER_ID, 42u);
+                uint16_t rem = (gMock.enroll_touch_num < 3) ? (uint16_t)(3 - gMock.enroll_touch_num) : 0u;
+                yudi_fp_put_le16(p + YUDI_GF_IRQ_OFF_SAMPLES_REM, rem);
+            } else {
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_OPERATION, YUDI_GF_OP_AUTH_IMAGE);
+                yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_GROUP_ID, 1u);
+                if (gMock.auth_mode == 1) {
+                    yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_FINGER_ID, 42u);
+                    p[YUDI_GF_IRQ_OFF_UPDATE_STITCH] = 1u;
+                } else if (gMock.auth_mode == 2) {
+                    yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_FINGER_ID, 0u);
+                } else if (gMock.auth_mode == 3) {
+                    p[0] = 1u; /* reset_flag = 1 */
+                    yudi_fp_put_le32(p + YUDI_GF_IRQ_OFF_FINGER_ID, 0u);
+                }
+            }
+            gMock.irq_substep = 3;
+        } else {
+            assert(0 && "unexpected irq step");
+        }
+        break;
+    }
+    default:
+        ta_rc = -1;
+        break;
+    }
+    yudi_fp_ctl_pack_rsp_hdr(gMock.rsp_buf, ta_rc, plen);
+    return (ssize_t)len;
+}
+
+ssize_t yudi_gf_mock_recv(int fd, void *buf, size_t len, int flags) {
+    (void)fd; (void)flags;
+    assert(gMock.rsp_buf != NULL && len >= gMock.rsp_len);
+    memcpy(buf, gMock.rsp_buf, gMock.rsp_len);
+    return (ssize_t)gMock.rsp_len;
+}
+
+int main(void) {
+    memset(&gMock, 0, sizeof(gMock));
+    gMock.auth_token_flag = 1u; /* Start with HAT check enabled -> bridge must clear via TEST_SET_CONFIG */
+
+    sheng_fpc_client c;
+    memset(&c, 0, sizeof(c));
+    c.fd = 7; /* mock fd */
+    c.lock_fd = -1;
+
+    int32_t ta = -1;
+    sheng_fpc_fid fids[5];
+    uint32_t cnt = 99u;
+    assert(sheng_fpc_list(&c, fids, 5, &cnt, &ta) == 0);
+    assert(ta == 0 && cnt == 0u);
+    assert(gMock.test_set_config_calls == 1 && gMock.auth_token_flag == 0u);
+    assert(gMock.init_calls == 1 && gMock.active_group_calls == 1);
+
+    /* Enroll 3 touches with 4-step GF_CMD_IRQ loop */
+    assert(sheng_fpc_prepare_enroll(&c, &ta) == 0 && ta == 0);
+    for (uint32_t step = 0; step < 3; ++step) {
+        uint32_t rem = 99u;
+        assert(sheng_fpc_wait_touch(&c, 100u, &ta) == 0);
+        assert(gMock.irq_substep == 3); /* verified 1 -> 4 -> 5 -> 7 multi-step loop */
+        assert(sheng_fpc_enroll_step(&c, &rem, &ta) == 0 && ta == 0);
+        assert(rem == (2u - step));
+    }
+    uint32_t new_fid = 0;
+    assert(sheng_fpc_end_enroll(&c, &new_fid, &ta) == 0 && ta == 0 && new_fid == 42u);
+    assert(gMock.save_calls == 1 && gMock.post_enroll_calls == 1);
+
+    /* Verify list now returns fid 42 */
+    assert(sheng_fpc_list(&c, fids, 5, &cnt, &ta) == 0 && cnt == 1u && fids[0].fid == 42u);
+
+    /* Authenticate: match */
+    gMock.auth_mode = 1;
+    uint32_t enrolled = 0;
+    assert(sheng_fpc_begin_identify(&c, &enrolled, &ta) == 0 && enrolled == 1u);
+    assert(sheng_fpc_wait_touch(&c, 100u, &ta) == 0);
+    uint32_t mfid = 0, matched = 0;
+    assert(sheng_fpc_identify(&c, &mfid, &matched, &ta) == 0 && ta == 0);
+    assert(matched == 1u && mfid == 42u && gMock.cancel_calls >= 1);
+    int updated = 0;
+    assert(sheng_fpc_identify_update(&c, &updated) == 0 && updated == 1);
+
+    /* Authenticate: non-match */
+    gMock.auth_mode = 2;
+    assert(sheng_fpc_begin_identify(&c, &enrolled, &ta) == 0);
+    assert(sheng_fpc_wait_touch(&c, 100u, &ta) == 0);
+    mfid = 99u; matched = 99u;
+    assert(sheng_fpc_identify(&c, &mfid, &matched, &ta) == 0);
+    assert(matched == 0u && mfid == 0u);
+
+    /* reset_flag=1 recovery -> triggers YUDI_FP_CTL_RESET & re-init on next call */
+    gMock.auth_mode = 3;
+    assert(sheng_fpc_begin_identify(&c, &enrolled, &ta) == 0);
+    assert(sheng_fpc_wait_touch(&c, 100u, &ta) == 0);
+    assert(gMock.reset_calls == 1 && c.ready == 0);
+
+    /* Delete finger (auto re-bootstraps after reset_flag!) */
+    assert(sheng_fpc_delete(&c, 42u, &ta) == 0 && ta == 0);
+    assert(gMock.init_calls == 2);
+    assert(sheng_fpc_list(&c, fids, 5, &cnt, &ta) == 0 && cnt == 0u);
+
+    /* P1-5 & P1-1: verify 2504-byte (sizeof(YudiFpFtsListRsp)) and 0-byte FTS sync + traversal skip */
+    assert(sheng_fpc_save_db(&c) == 0);
+    assert(gMock.fts_list_calls >= 1 && gMock.fts_get_2504_ok >= 1 && gMock.fts_get_zero_ok >= 1);
+    assert(gMock.fts_escape_attempted == 0);
+
+    /* P1-S5-2: single_pass_irq=1 with Milan POLLING (step 1 -> 2 -> 7) must NOT exit early on step 2 */
+    gMock.single_pass_irq = 1u;
+    gMock.auth_mode = 3; /* trigger reset_flag=1 to force re-bootstrap picking up single_pass_irq=1 */
+    assert(sheng_fpc_begin_identify(&c, &enrolled, &ta) == 0);
+    assert(sheng_fpc_wait_touch(&c, 100u, &ta) == 0);
+    assert(c.ready == 0);
+    gMock.auth_mode = 5;
+    assert(sheng_fpc_begin_identify(&c, &enrolled, &ta) == 0);
+    assert(sheng_fpc_wait_touch(&c, 100u, &ta) == 0);
+    mfid = 0u; matched = 0u;
+    assert(sheng_fpc_identify(&c, &mfid, &matched, &ta) == 0 && ta == 0);
+    assert(gMock.polling_seen == 1 && matched == 1u && mfid == 42u);
+
+    /* P2-4: stuck IRQ loop must return -1 */
+    gMock.auth_mode = 4;
+    assert(sheng_fpc_capture_image(&c, &ta) == -1);
+
+    /* BIO_UNLOCKED and ACM_MATCH */
+    assert(sheng_fpc_arm_bio_unlock(&c) == 0 && gMock.bio_unlock_calls == 1);
+    sheng_fpc_acm_match acm;
+    memset(&acm, 0, sizeof(acm));
+    assert(sheng_fpc_add_acm_match(&c, &acm) == -1); /* empty handle rejected */
+    acm.user_id = 501u;
+    acm.acm_context_len = 16u;
+    memset(acm.acm_context, 0x5a, 16u);
+    assert(sheng_fpc_add_acm_match(&c, &acm) == 0 && gMock.acm_match_calls == 1);
+
+    free(gMock.rsp_buf);
+    puts("yudi_goodix_bridge_mock_e2e: PASS");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            harness_src = Path(td) / "bridge_mock_e2e.c"
+            harness_exe = Path(td) / "bridge_mock_e2e"
+            harness_src.write_text(harness_c, encoding="utf-8")
+            subprocess.run(
+                [
+                    "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-DYUDI_GF_BRIDGE_MOCK_IO=1",
+                    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                    "-I", str(REPO / "package"),
+                    "-I", str(REPO / "drivers" / "NativeTouchID"),
+                    str(bridge), str(harness_src),
+                    "-o", str(harness_exe),
+                ],
+                check=True,
+            )
+            subprocess.run([str(harness_exe)], check=True)
+
+    def test_t1_split_elf64_mdt_reassembly_and_bounds(self) -> None:
+        upstream_mdt_c = REPO.parent / "upstream" / "UniXNU-sheng" / "package" / "QcomMdt.c"
+        if not upstream_mdt_c.is_file():
+            self.skipTest("upstream UniXNU-sheng/package/QcomMdt.c not present locally")
+        mdt_harness_c = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "QcomMdt.h"
+
+static void put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_le32(uint8_t *p, uint32_t v) { put_le16(p, (uint16_t)v); put_le16(p + 2, (uint16_t)(v >> 16)); }
+static void put_le64(uint8_t *p, uint64_t v) { put_le32(p, (uint32_t)v); put_le32(p + 4, (uint32_t)(v >> 32)); }
+
+struct MemPieces {
+    const uint8_t *ptr[8];
+    size_t len[8];
+};
+
+static int mem_piece_read(void *ctx, unsigned piece, uint64_t off, void *to, size_t len) {
+    struct MemPieces *m = (struct MemPieces *)ctx;
+    if (piece >= 8 || !m->ptr[piece] || off > m->len[piece] || len > m->len[piece] - off) return -1;
+    memcpy(to, m->ptr[piece] + off, len);
+    return 0;
+}
+
+int main(void) {
+    /* Synthetic ELF64 split MDT with 4 phdrs:
+     * phdr[0]: headers @ 0, filesz=288
+     * phdr[1]: hash @ 0x1000, filesz=64
+     * phdr[2]: PT_LOAD @ 0x2000, filesz=128
+     * phdr[3]: overlapping PT_DYNAMIC inside phdr[2] @ 0x2020, filesz=32 */
+    uint8_t b00[512];
+    memset(b00, 0xaa, sizeof(b00)); /* non-zero trailing garbage after phdrs */
+    memset(b00, 0, 288);
+    b00[0] = 0x7f; b00[1] = 'E'; b00[2] = 'L'; b00[3] = 'F';
+    b00[4] = 2; /* ELF64 */
+    b00[5] = 1; /* LE */
+    put_le64(b00 + 32, 64); /* e_phoff */
+    put_le16(b00 + 54, 56); /* e_phentsize */
+    put_le16(b00 + 56, 4);  /* e_phnum */
+    /* phdr[0] */
+    put_le64(b00 + 64 + 0 * 56 + 8, 0);
+    put_le64(b00 + 64 + 0 * 56 + 32, 288);
+    /* phdr[1] */
+    put_le64(b00 + 64 + 1 * 56 + 8, 0x1000);
+    put_le64(b00 + 64 + 1 * 56 + 32, 64);
+    /* phdr[2] */
+    put_le32(b00 + 64 + 2 * 56 + 0, 1u);
+    put_le64(b00 + 64 + 2 * 56 + 8, 0x2000);
+    put_le64(b00 + 64 + 2 * 56 + 32, 128);
+    /* phdr[3] overlapping */
+    put_le32(b00 + 64 + 3 * 56 + 0, 2u);
+    put_le64(b00 + 64 + 3 * 56 + 8, 0x2020);
+    put_le64(b00 + 64 + 3 * 56 + 32, 32);
+
+    QcomMdtSplit sp;
+    assert(qcom_mdt_split(&sp, b00, sizeof(b00)) == QcomMdtOk);
+    assert(sp.count == 4u && sp.size == 0x2080u);
+
+    uint8_t b01[64], b02[128], b03[32];
+    memset(b01, 0x11, sizeof(b01));
+    memset(b02, 0x22, sizeof(b02));
+    memset(b03, 0x33, sizeof(b03));
+    struct MemPieces mp = { .ptr = {b00, b01, b02, b03}, .len = {288, 64, 128, 32} };
+    uint8_t joined[0x2080];
+    memset(joined, 0xff, sizeof(joined));
+    assert(qcom_mdt_split_read(&sp, mem_piece_read, &mp, 0, joined, sp.size) == QcomMdtOk);
+    /* Gap between 288 and 0x1000 MUST be zero-filled (no 0xaa garbage) */
+    for (size_t i = 288; i < 0x1000; ++i) assert(joined[i] == 0u);
+    for (size_t i = 0x1000; i < 0x1040; ++i) assert(joined[i] == 0x11u);
+    for (size_t i = 0x1040; i < 0x2000; ++i) assert(joined[i] == 0u);
+    for (size_t i = 0x2000; i < 0x2080; ++i) assert(joined[i] == 0x22u);
+
+    /* Reject truncated .b02 */
+    mp.len[2] = 64;
+    assert(qcom_mdt_split_read(&sp, mem_piece_read, &mp, 0, joined, sp.size) != QcomMdtOk);
+
+    /* Reject integer-overflow p_offset + p_filesz */
+    put_le64(b00 + 64 + 1 * 56 + 8, UINT64_MAX - 16u);
+    put_le64(b00 + 64 + 1 * 56 + 32, 64u);
+    assert(qcom_mdt_split(&sp, b00, sizeof(b00)) == QcomMdtBadHeaders);
+
+    puts("yudi_mdt_split_host: PASS");
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "mdt_host.c"
+            exe = Path(td) / "mdt_host"
+            src.write_text(mdt_harness_c, encoding="utf-8")
+            subprocess.run(
+                [
+                    "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                    "-I", str(upstream_mdt_c.parent),
+                    str(upstream_mdt_c), str(src), "-o", str(exe),
+                ],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_t5_qtee_safety_invariants_and_aks_patch(self) -> None:
+        probe = (REPO / "package" / "YudiFingerprintProbe.cpp").read_text(encoding="utf-8")
+        bld = (REPO / "scripts" / "build-yudi-legacy-display-27.py").read_text(encoding="utf-8")
+        patch_03 = REPO / "patches" / "applekeystore" / "03-biometric-acm-match.patch"
+        self.assertTrue(patch_03.is_file())
+
+        # Strict < 4 GiB UEFI DXE Heap mapping for qseeCmd (no <4G zone_gc() mask fallback)
+        self.assertNotIn("0x00000000fffff000ULL", probe)
+        self.assertIn("mapLowCmdDma(rt->qseeCmd, YUDI_FP_QSEE_CMD_LOW_PA, YUDI_GF_QSEE_CMD_DMA_BYTES)", probe)
+        self.assertIn("yudi_fp_low_cmd_dma_valid", probe)
+        self.assertIn("kIOMapCopybackCache", probe)
+        # Transient 6.25 MiB LOAD_BUF DMA wrapped in RAII ScopedDma calling QCOM_SCM_FN_SHM_DELETE
+        self.assertIn("ScopedDma loadIn;", probe)
+        self.assertIn("YUDI_GF_QSEE_LOAD_DMA_BYTES", probe)
+        self.assertIn("QCOM_SCM_FN_SHM_DELETE", probe)
+        # Privileged kern_ctl + one-shot ACM match + ShengScm lock
+        self.assertIn("CTL_FLAG_PRIVILEGED", probe)
+        self.assertIn("yudi_fp_consume_acm_match", probe)
+        self.assertIn('#include "ShengScm.h"', probe)
+        self.assertIn("sheng_scm_lock();", probe)
+        # Build script wires ShengScm.c, AdspFirmware.c IOLock, and 0 < fp_data_bss < 2048 gate
+        self.assertIn("ShengScm.c", bld)
+        self.assertIn("fwModemLock()", bld)
+        self.assertIn("0 < fp_data_bss < 2048", bld)
+        self.assertIn("YUDI_FP_CTL_FTS_LIST", probe)
+        self.assertIn("yudi_fp_rpmb_validate_blocks", probe)
+        self.assertIn("yudi_fp_fts_valid_name", probe)
+        self.assertIn("kFpQseeOutBytes = 4096u;", probe)
+        self.assertIn("kFpCredCboId", probe)
+        self.assertIn("yudi_fp_pack_cbor_creds", probe)
+        self.assertIn("yudi_fp_iio_handle_cred_cb", probe)
+        bridge = (REPO / "drivers" / "NativeTouchID" / "yudi_goodix_bridge.c").read_text(encoding="utf-8")
+        self.assertIn("g_gf_cmd_mu", bridge)
+        self.assertIn("yudi_fp_fts_valid_name", bridge)
+
+        # P1-2: Verify parse_macho_data_bss_bytes against real xcrun size -m output on compiled .o files
+        if sys.platform == "darwin":
+            # Extract parse_macho_data_bss_bytes from build-yudi-legacy-display-27.py
+            ns: dict[str, object] = {}
+            fn_start = bld.index("def parse_macho_data_bss_bytes(")
+            fn_end = bld.index("\n\ncompile_cpp(", fn_start)
+            exec(bld[fn_start:fn_end], ns)
+            parse_fn = ns["parse_macho_data_bss_bytes"]
+            with tempfile.TemporaryDirectory() as td:
+                small_o = Path(td) / "small.o"
+                big_o = Path(td) / "big.o"
+                subprocess.run(
+                    ["xcrun", "clang", "-x", "c", "-fno-common", "-c", "-", "-o", str(small_o)],
+                    input=b"int g_init = 1; static int g_bss[16]; int g_common[8];\n",
+                    check=True,
+                )
+                small_out = subprocess.check_output(["xcrun", "size", "-m", str(small_o)], text=True)
+                small_sz = parse_fn(small_out)
+                self.assertGreater(small_sz, 0)
+                self.assertLess(small_sz, 2048)
+
+                subprocess.run(
+                    ["xcrun", "clang", "-x", "c", "-fno-common", "-c", "-", "-o", str(big_o)],
+                    input=b"char g_huge[2048] = {1};\n",
+                    check=True,
+                )
+                big_out = subprocess.check_output(["xcrun", "size", "-m", str(big_o)], text=True)
+                big_sz = parse_fn(big_out)
+                self.assertGreaterEqual(big_sz, 2048)
+
+        # Verify 03-biometric-acm-match.patch applies cleanly & idempotently on post-01/02 NativeKeyStoreEvents.cpp
+        sys.path.insert(0, str(REPO / "scripts"))
+        import patch_unixnu_sm8475 as PATCH
+
+        ev_post02 = (
+            "IOReturn refKeyCall(IOExternalMethodArguments *args) {\n"
+            "    uint8_t *heapRaw = static_cast<uint8_t *>(native_aks_keybag_alloc_scratch(kOutCap));\n"
+            "    unixnu::aks_refkey::wipeBytes(outRaw, kOutCap);\n"
+            "    if (heapRaw) native_aks_keybag_free_scratch(heapRaw, kOutCap);\n"
+            "    return writeRc;\n"
+            "}\n\n"
+            "class AppleKeyStoreUserClient final : public IOUserClient {\n"
+            "    void m() {\n"
+            "                    if (scalarPass) {\n"
+            "                        if (args->scalarInputCount >= 4 && args->scalarInput[3] != 0) {\n"
+            "                            // Not verified as a passcode: the bytes are an ACM handle, and a wrong guess counts toward backoff.\n"
+            "                            rc = kAksUnsupported;\n"
+            "                            break;\n"
+            "                        }\n"
+            "                        if (args->scalarInput[1] == 0 || args->scalarInput[2] > kMaxPasscodeBytes) {\n"
+            "                        }\n"
+            "                    }\n"
+            "                rc = kAksNotFound;\n"
+            "                break;\n"
+            "            }\n"
+            "            if (args->scalarInput[4] != 0) {\n"
+            "                // Not verified as a passcode: the item is an ACM handle, and a wrong guess counts toward backoff.\n"
+            "                rc = kAksUnsupported;\n"
+            "                break;\n"
+            "            }\n"
+            "            const uint64_t packedAddr = args->scalarInput[2];\n"
+            "    }\n"
+            "};\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            u = Path(td) / "UniXNU"
+            aks = u / "drivers" / "AppleKeyStoreState"
+            aks.mkdir(parents=True)
+            (aks / "NativeKeyStoreKeybag.h").write_text(
+                "// AfterFirstUnlock (3, 7, 10)\n// cb.allocScratch(cb.ctx, kSlotSize)\n", encoding="utf-8"
+            )
+            (aks / "NativeKeyStoreKeybagFile.h").write_text(
+                "// IOMallocData(unixnu::aks_keybag::kSlotSize)\n", encoding="utf-8"
+            )
+            (aks / "NativeKeyStoreEvents.cpp").write_text(ev_post02, encoding="utf-8")
+            subprocess.run(["git", "-C", str(aks), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(aks), "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(aks), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "post02"],
+                check=True,
+            )
+            PATCH.patch_apple_keystore_pr10(u)
+            patched = (aks / "NativeKeyStoreEvents.cpp").read_text(encoding="utf-8")
+            self.assertIn("yudi_fp_consume_acm_match", patched)
+            self.assertIn("!gKeybag.isLocked()", patched)
+            # Idempotent 2nd call
+            PATCH.patch_apple_keystore_pr10(u)
+
+        # Verify addon builder stages libexec/biometrickitd with 0o755 when --biometricd is given
+        import build_yudi_v15_addon as ADDON
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            base = tdp / "base.bin"
+            extras = tdp / "extras.bin"
+            out = tdp / "out.bin"
+            fake_bio = tdp / "yudi-biometricd"
+            fake_bio.write_bytes(b"\xcf\xfa\xed\xfeBIOD")
+            ADDON.write_addon(base, [("bin/sample", 0o755, b"ok")])
+            ADDON.write_addon(extras, [("lib/extra", 0o644, b"ex")])
+            stats = ADDON.assemble(base, extras, out, biometricd=fake_bio)
+            self.assertEqual(stats["biometricd_staged"], 1)
+            entries = {n: (m, b) for n, m, b in ADDON.read_addon(out)}
+            self.assertIn("libexec/biometrickitd", entries)
+            self.assertEqual(entries["libexec/biometrickitd"][0], 0o755)
+            self.assertEqual(entries["libexec/biometrickitd"][1], b"\xcf\xfa\xed\xfeBIOD")
+
+    def test_s5_addon_libexec_bind_patch(self) -> None:
+        sys.path.insert(0, str(REPO / "scripts"))
+        import patch_unixnu_sm8475 as PATCH
+
+        old_line = '\tstatic const char *const binds[][2] = {{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}};\n'
+        with tempfile.TemporaryDirectory() as td:
+            u = Path(td) / "UniXNU"
+            pfile = u / "profiles" / "os" / "macos-27.3-26C5035r" / "patches" / "xnu-12377" / "macos-addon-sbin.patch"
+            pfile.parent.mkdir(parents=True)
+            pfile.write_text("+" + old_line, encoding="utf-8")
+
+            kexec = u / "out" / "yudi" / "tree" / "xnu" / "bsd" / "kern" / "kern_exec.c"
+            kexec.parent.mkdir(parents=True)
+            kexec.write_text(old_line, encoding="utf-8")
+
+            PATCH.patch_addon_libexec_bind(u)
+            p_after = pfile.read_text(encoding="utf-8")
+            k_after = kexec.read_text(encoding="utf-8")
+            self.assertIn('{"/private/var/ngpu/libexec", "/usr/libexec"}', p_after)
+            self.assertIn('{"/private/var/ngpu/libexec", "/usr/libexec"}', k_after)
+
+            # Idempotent 2nd call
+            PATCH.patch_addon_libexec_bind(u)
+            self.assertEqual(pfile.read_text(encoding="utf-8"), p_after)
+            self.assertEqual(kexec.read_text(encoding="utf-8"), k_after)
+            self.assertEqual(p_after.count("/private/var/ngpu/libexec"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

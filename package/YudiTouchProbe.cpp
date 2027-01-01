@@ -17,6 +17,8 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#define YUDI_STANDBY_WITH_BOOTARG 1
+#include "YudiStandbyPolicy.h"
 
 extern "C" {
 extern const uint8_t native_touch_firmware[];
@@ -849,16 +851,37 @@ void touchThread(void *, wait_result_t) {
         if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) {
             if (prevDown) { publishFingers(0, nullptr, nullptr, nullptr); prevDown = false; lastPubCount = 0; }
             idleLoops = 300u;
-            IOSleep(200);
+            const uint32_t touchSleepMs = yudi_standby_pick_u32(yudi_standby_optimized(),
+                YUDI_SB_LEGACY_TOUCH_MS, YUDI_SB_OPT_TOUCH_MS);
+            const uint32_t standbySeenIrq = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(touchSleepMs, NSEC_PER_MSEC, &deadline);
+            assert_wait_deadline((event_t)&gTouchIrqEvents, THREAD_UNINT, deadline);
+            if (__atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE) != standbySeenIrq ||
+                __atomic_load_n(&gTouchReloadReq, __ATOMIC_ACQUIRE) != 0u ||
+                __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) == 0) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            } else {
+                thread_block(THREAD_CONTINUE_NULL);
+            }
+            if (__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0 &&
+                __atomic_load_n(&gTouchAliveCheckReq, __ATOMIC_ACQUIRE) == 0u) {
+                seenIrq = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
+            }
             continue;
         }
         if (irqArmed) {
             uint64_t deadline = 0;
             clock_interval_to_deadline(200, NSEC_PER_MSEC, &deadline);
             assert_wait_deadline((event_t)&gTouchIrqEvents, THREAD_UNINT, deadline);
-            if (gTouchIrqEvents != seenIrq) clear_wait(current_thread(), THREAD_AWAKENED);
-            else thread_block(THREAD_CONTINUE_NULL);
-            seenIrq = gTouchIrqEvents;
+            if (__atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE) != seenIrq ||
+                __atomic_load_n(&gTouchAliveCheckReq, __ATOMIC_ACQUIRE) != 0u ||
+                __atomic_load_n(&gTouchReloadReq, __ATOMIC_ACQUIRE) != 0u) {
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            } else {
+                thread_block(THREAD_CONTINUE_NULL);
+            }
+            seenIrq = __atomic_load_n(&gTouchIrqEvents, __ATOMIC_ACQUIRE);
         } else {
             // Adaptive polling: default 8 ms (~125 Hz) while active or within ~2.4 s of last touch, 14 ms when idle.
             IOSleep((prevDown || idleLoops < 300u) ? gPollMs : gIdleMs);

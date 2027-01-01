@@ -7,6 +7,7 @@ and self-hosted M1 Pro (`build-yudi-selfhosted.yml`) workflows.
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -342,6 +343,25 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
             '{\n'
             '    thread_set_thread_name(current_thread(),"gpu-mailbox");\n'
             '    uint32_t last=0;\n'
+            '    unsigned yudiStandby=1u; (void)PE_parse_boot_argn("yudi-standby",&yudiStandby,sizeof yudiStandby);\n'
+            '    const uint32_t standbyMs=yudiStandby?250u:100u;\n'
+            '    for(;;) {\n'
+            '        /* A request is a store into the shared page, so nothing can signal it; the page being mapped can. */\n'
+            '        if(!gMailboxMapped) {\n'
+            '            IOLockLock(g.lock);\n'
+            '            while(!gMailboxMapped)IOLockSleep(g.lock,&gMailboxMapped,THREAD_UNINT);\n'
+            '            IOLockUnlock(g.lock);\n'
+            '        }\n'
+            '        const bool panelOff=(&native_legacy_panel_off &&\n'
+            '            __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0u);\n'
+            '        IOSleep(panelOff?standbyMs:1u);'
+        )
+        legacy_mb = (
+            'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
+            'void nativeAdrenoMailboxPoller(void *,wait_result_t)\n'
+            '{\n'
+            '    thread_set_thread_name(current_thread(),"gpu-mailbox");\n'
+            '    uint32_t last=0;\n'
             '    for(;;) {\n'
             '        /* A request is a store into the shared page, so nothing can signal it; the page being mapped can. */\n'
             '        if(!gMailboxMapped) {\n'
@@ -353,9 +373,14 @@ def patch_adreno_and_gmu(unixnu: Path) -> None:
             '            __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0u);\n'
             '        IOSleep(panelOff?100u:1u);'
         )
-        if old_mb in ptxt and "native_legacy_panel_off" not in ptxt:
+        if "const uint32_t standbyMs=" in ptxt:
+            pass
+        elif old_mb in ptxt and "native_legacy_panel_off" not in ptxt:
             pub_cpp.write_text(ptxt.replace(old_mb, new_mb, 1), encoding="utf-8")
-            print(f"Patched {pub_cpp} (gpu-mailbox panel_off 25 ms throttle)")
+            print(f"Patched {pub_cpp} (gpu-mailbox panel_off standby throttle)")
+        elif legacy_mb in ptxt:
+            pub_cpp.write_text(ptxt.replace(legacy_mb, new_mb, 1), encoding="utf-8")
+            print(f"Upgraded {pub_cpp} (gpu-mailbox panel_off 100 ms -> standbyMs)")
 
     # Dual-backend Metal dispatch: when gpu-turnip=1 is active, route AGXAccelerator::newUserClient
     # to TurnipMetal's TurnipDeviceUserClient / GpuWindowClient instead of NativeAdrenoMetal.
@@ -547,6 +572,15 @@ def patch_apple_keystore_pr10(unixnu: Path) -> None:
         subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_02)], check=True)
         applied_any = True
         print(f"Patched {aks_dir} with off-stack keybag slot I/O (02-keybag-offstack-slot-io.patch)")
+
+    ev_txt = ev_cpp.read_text(encoding="utf-8") if ev_cpp.is_file() else ""
+    if (ev_cpp.is_file() and "args->scalarInput[3] != 0" in ev_txt and
+            "yudi_fp_consume_acm_match" not in ev_txt):
+        patch_03 = patch_dir / "03-biometric-acm-match.patch"
+        assert patch_03.is_file(), f"Missing AKS biometric ACM match patch: {patch_03}"
+        subprocess.run(["git", "-C", str(aks_dir), "apply", str(patch_03)], check=True)
+        applied_any = True
+        print(f"Patched {aks_dir} with Goodix Touch ID ACM match hook (03-biometric-acm-match.patch)")
 
     if applied_any:
         # Invalidate cached AppleKeyStoreState archive and KeyStoreProbe/NativeKeyStoreEvents objects under out/.
@@ -868,6 +902,101 @@ def patch_launchd_removable_view(unixnu: Path) -> None:
             print(f"Patched cached {vfs_c} (UniXNU-sheng#296 launchd removable view)")
 
 
+def patch_armdt_platform_nvram_options(unixnu: Path) -> bool:
+    """Exclude /options from IODTPlatformExpert generic nub creation so XNU's
+    IONVRAMV3Handler publishes /options (MLB/ROM) without collision.
+
+    CRLF-safe, idempotent, fail-closed on upstream drift, and invalidates cached
+    libArmDTPlatform.a archives only on an actual state transition.
+    """
+    src = unixnu / "drivers" / "ArmDTPlatform" / "ArmDTPlatform.cpp"
+    if not src.is_file():
+        return False
+    raw = src.read_bytes()
+    eol = b"\r\n" if b"\r\n" in raw else b"\n"
+    norm = raw.decode("utf-8").replace("\r\n", "\n")
+
+    del_pat = re.compile(
+        r'const\s+char\s*\*\s*ArmDTPlatform::deleteList\s*\(\s*(?:void)?\s*\)\s*\{\s*return\s+"([^"]*)"\s*;\s*\}'
+    )
+    del_m = del_pat.search(norm)
+    if del_m is None or del_m.group(1) != "()":
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) deleteList() unexpected or missing; refusing to patch"
+        )
+
+    excl_pat = re.compile(
+        r'(const\s+char\s*\*\s*ArmDTPlatform::excludeList\s*\(\s*(?:void)?\s*\)\s*\{\s*return\s+)"([^"]*)"(\s*;\s*\})'
+    )
+    excl_m = excl_pat.search(norm)
+    if excl_m is None:
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) excludeList() not found; refusing to patch"
+        )
+    if excl_m.group(2) == "('options')":
+        return False
+    if excl_m.group(2) != "()":
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) excludeList() drifted to {excl_m.group(2)!r}; refusing to patch"
+        )
+
+    updated = (
+        norm[: excl_m.start()]
+        + excl_m.group(1)
+        + "\"('options')\""
+        + excl_m.group(3)
+        + norm[excl_m.end() :]
+    )
+    del_after = del_pat.search(updated)
+    if del_after is None or del_after.group(1) != "()":
+        raise RuntimeError(f"ArmDTPlatform.cpp ({src}) deleteList() invariant violated")
+
+    out_bytes = updated.encode("utf-8")
+    if eol == b"\r\n":
+        out_bytes = out_bytes.replace(b"\n", b"\r\n")
+    src.write_bytes(out_bytes)
+
+    out_dir = unixnu / "out"
+    if out_dir.is_dir():
+        for arc in list(out_dir.rglob("libArmDTPlatform.a")):
+            shutil.rmtree(arc.parent, ignore_errors=True)
+    print(f"Patched {src}: ArmDTPlatform::excludeList() -> \"('options')\"")
+    return True
+
+
+def patch_addon_libexec_bind(unixnu: Path) -> None:
+    """Bind /private/var/ngpu/libexec -> /usr/libexec alongside lib/sbin so launchd spawns yudi-biometricd."""
+    old_binds = '{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}};'
+    new_binds = (
+        '{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}, '
+        '{"/private/var/ngpu/libexec", "/usr/libexec"}};'
+    )
+    pfile = (
+        unixnu
+        / "profiles"
+        / "os"
+        / "macos-27.3-26C5035r"
+        / "patches"
+        / "xnu-12377"
+        / "macos-addon-sbin.patch"
+    )
+    if pfile.is_file():
+        txt = pfile.read_text(encoding="utf-8")
+        if old_binds in txt and "/private/var/ngpu/libexec" not in txt:
+            pfile.write_text(txt.replace(old_binds, new_binds, 1), encoding="utf-8")
+            print(f"Patched {pfile} (+/private/var/ngpu/libexec -> /usr/libexec)")
+
+    out_dir = unixnu / "out"
+    if out_dir.is_dir():
+        for kexec in list(out_dir.rglob("bsd/kern/kern_exec.c")):
+            if not kexec.is_file():
+                continue
+            txt = kexec.read_text(encoding="utf-8", errors="replace")
+            if old_binds in txt and "/private/var/ngpu/libexec" not in txt:
+                kexec.write_text(txt.replace(old_binds, new_binds, 1), encoding="utf-8")
+                print(f"Patched cached {kexec} (+/private/var/ngpu/libexec -> /usr/libexec)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--unixnu", type=Path, default=Path.cwd())
@@ -881,6 +1010,8 @@ def main() -> int:
         patch_apple_keystore_pr10(unixnu)
         patch_ramblock_internal_ufs(unixnu)
         patch_vmm_hide_1024_and_plus_space(unixnu)
+        patch_addon_libexec_bind(unixnu)
+        patch_armdt_platform_nvram_options(unixnu)
     if args.mode in ("post-fetch", "all"):
         patch_native_ufs_and_smmu(unixnu)
         patch_adreno_and_gmu(unixnu)
@@ -889,8 +1020,10 @@ def main() -> int:
         patch_apple_keystore_pr10(unixnu)
         patch_ramblock_internal_ufs(unixnu)
         patch_vmm_hide_1024_and_plus_space(unixnu)
+        patch_addon_libexec_bind(unixnu)
         patch_launchd_removable_view(unixnu)
         patch_prepare_xnu_source_mirrors(unixnu)
+        patch_armdt_platform_nvram_options(unixnu)
     print(f"SM8475 UniXNU patches ({args.mode}) complete.")
     return 0
 

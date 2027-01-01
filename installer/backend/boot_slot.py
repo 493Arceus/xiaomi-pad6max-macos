@@ -57,6 +57,7 @@ Entry = namedtuple("Entry", "kind guid first last attributes name")
 SLOT = 48 + 6
 MARKED = 0x7F
 ACTIVE = 1 << 50
+UNBOOTABLE = 1 << 55
 
 WARNING = (
     "WARNING {part} is not marked as started successfully: {err}.\n"
@@ -150,24 +151,17 @@ class Copy:
     def slot_offset(self, number: int) -> int:
         return (number - 1) * self.fields.entry_size + SLOT
 
-    def with_slot(self, number: int, value: int) -> "Copy":
-        entries = bytearray(self.entries)
-        entries[self.slot_offset(number)] = value & 0xFF
+    def with_entries(self, entries: bytes) -> "Copy":
+        need(len(entries) == len(self.entries), "GPT entry array length mismatch")
         header = bytearray(self.header)
         struct.pack_into("<I", header, 88, zlib.crc32(entries[: self.fields.count * self.fields.entry_size]) & 0xFFFFFFFF)
         struct.pack_into("<I", header, 16, header_crc(header, self.fields.size))
         return Copy(bytes(header), bytes(entries))
 
-    def others(self, number: int) -> tuple[bytes, bytes, bytes, bytes, bytes]:
-        """Every byte except the two CRCs and partition NUMBER's A/B slot attribute byte."""
-        at = self.slot_offset(number)
-        return (
-            self.header[:16],
-            self.header[20:88],
-            self.header[92:],
-            self.entries[:at],
-            self.entries[at + 1 :],
-        )
+    def with_slot(self, number: int, value: int) -> "Copy":
+        entries = bytearray(self.entries)
+        entries[self.slot_offset(number)] = value & 0xFF
+        return self.with_entries(bytes(entries))
 
 
 def header_crc(header: bytes | bytearray, size: int) -> int:
@@ -187,23 +181,89 @@ def read_copy(disk: Disk, lba: int) -> Copy:
         f"the GPT header at sector {lba} is damaged",
     )
     size = h.count * h.entry_size
+    need(size <= (1 << 20), "oversized yudi GPT entry array")
     entries = disk.read(h.entries, -(-size // disk.sector))
     need(h.entries_crc == (zlib.crc32(entries[:size]) & 0xFFFFFFFF), f"the GPT entries at sector {h.entries} are damaged")
     return Copy(header, entries)
 
 
-def write_copy(disk: Disk, copy: Copy, number: int) -> None:
-    """Write ONLY the single entry sector containing partition NUMBER's slot byte and the header sector."""
-    at = copy.slot_offset(number) // disk.sector
-    disk.write(copy.fields.entries + at, copy.entries[at * disk.sector : (at + 1) * disk.sector])
+def check_entries_compatible(primary: Copy, backup: Copy) -> list[int]:
+    """Verify Primary and Backup GPT entry arrays are identical except optional ABL SLOT-byte drift on *_a/*_b partitions.
+
+    Returns 1-based partition numbers of *_a/*_b entries whose SLOT byte differs between primary and backup.
+    Raises ValueError("the two copies of the GPT differ") on any non-slot diff, non-A/B diff, or padding diff.
+    """
+    need(len(primary.entries) == len(backup.entries), "the two copies of the GPT differ")
+    h = primary.fields
+    used = h.count * h.entry_size
+    need(primary.entries[used:] == backup.entries[used:], "the two copies of the GPT differ")
+    drifted: list[int] = []
+    for i in range(h.count):
+        start = i * h.entry_size
+        end = start + h.entry_size
+        p_ent = primary.entries[start:end]
+        b_ent = backup.entries[start:end]
+        if p_ent == b_ent:
+            continue
+        need(
+            p_ent[:SLOT] == b_ent[:SLOT] and p_ent[SLOT + 1 :] == b_ent[SLOT + 1 :],
+            "the two copies of the GPT differ",
+        )
+        need(p_ent[:16] != b"\x00" * 16, "the two copies of the GPT differ")
+        name = p_ent[56:128].decode("utf-16-le", "replace").split("\0", 1)[0]
+        need(len(name) > 2 and (name.endswith("_a") or name.endswith("_b")), "the two copies of the GPT differ")
+        drifted.append(i + 1)
+    return drifted
+
+
+def read_pair(disk: Disk) -> tuple[Copy, Copy]:
+    primary = read_copy(disk, 1)
+    h = primary.fields
+    disk_bytes = os.lseek(disk.fd, 0, os.SEEK_END)
+    need(disk_bytes >= disk.sector * 2, "disk too small for GPT")
+    last_lba = disk_bytes // disk.sector - 1
+    need(h.other == last_lba, "backup GPT is not at the end of the disk")
+    backup = read_copy(disk, last_lba)
+    b = backup.fields
+    need(b.other == 1, "the two GPT headers do not point at each other")
+    need(
+        (h.guid, h.first, h.last, h.count, h.entry_size)
+        == (b.guid, b.first, b.last, b.count, b.entry_size),
+        "the two GPT headers disagree",
+    )
+    blocks = len(primary.entries) // disk.sector
+    need(
+        2 <= h.entries
+        and h.entries + blocks <= h.first <= h.last < b.entries
+        and b.entries + blocks <= last_lba,
+        "the GPT copies overlap usable space or each other",
+    )
+    check_entries_compatible(primary, backup)
+    return primary, backup
+
+
+def dirty_entry_sectors(old: Copy, new: Copy, sector: int) -> list[int]:
+    """Return sorted 0-based entry-array sector indices whose bytes differ between OLD and NEW."""
+    return [
+        idx
+        for idx in range(len(old.entries) // sector)
+        if old.entries[idx * sector : (idx + 1) * sector]
+        != new.entries[idx * sector : (idx + 1) * sector]
+    ]
+
+
+def write_copy(disk: Disk, copy: Copy, entry_sectors: list[int] | tuple[int, ...]) -> None:
+    """Write ONLY the specified entry sectors and the header sector, then fsync."""
+    for at in sorted(set(entry_sectors)):
+        disk.write(copy.fields.entries + at, copy.entries[at * disk.sector : (at + 1) * disk.sector])
     disk.write(copy.fields.lba, copy.header)
     disk.flush()
 
 
-def put_back(disk: Disk, copies: list[Copy], number: int) -> None:
-    for copy in copies:
+def put_back(disk: Disk, undo: list[tuple[Copy, list[int]]]) -> None:
+    for copy, entry_sectors in undo:
         try:
-            write_copy(disk, copy, number)
+            write_copy(disk, copy, entry_sectors)
             same = read_copy(disk, copy.fields.lba) == copy
         except (OSError, ValueError):
             same = False
@@ -215,12 +275,13 @@ def mark(
     disk: Disk,
     boot_part: tuple[int, int, int],
     keep: Callable[[tuple[Copy, Copy]], None],
-    slot: str = "a",
+    slot: str,
 ) -> bool:
     """Mark `boot_<slot>` as successful (0x7F) in both GPT copies on DISK.
 
     `boot_part` is `(part_number, first_lba, last_lba)` as reported by Linux sysfs.
-    Returns True if GPT was updated, False if already marked 0x7F.
+    Heals any *_a/*_b SLOT-byte drift in backup GPT to match primary.
+    Returns True if GPT was updated, False if already marked 0x7F and both copies match.
     Raises ValueError if pre-checks fail or if write+readback fails and rollback succeeds.
     Raises Damaged if rollback fails.
     """
@@ -228,42 +289,39 @@ def mark(
     part_name = f"boot_{slot}"
     peer_name = "boot_b" if slot == "a" else "boot_a"
 
-    primary = read_copy(disk, 1)
-    backup = read_copy(disk, primary.fields.other)
-    need(backup.fields.other == 1, "the two GPT headers do not point at each other")
-    need(backup.entries == primary.entries, "the two copies of the GPT differ")
-    sectors = [
-        lba + i
-        for copy in (backup, primary)
-        for lba, data in copy.runs()
-        for i in range(len(data) // disk.sector)
-    ]
-    need(len(set(sectors)) == len(sectors), "the two copies of the GPT overlap")
-
+    primary, backup = read_pair(disk)
     number, entry = primary.find(part_name)
     need((number, entry.first, entry.last) == boot_part, f"{part_name} is elsewhere in the GPT than the kernel has it")
+    need(not (entry.attributes & UNBOOTABLE), f"{part_name} is marked unbootable")
     need(
         bool(entry.attributes & ACTIVE) and not bool(primary.find(peer_name)[1].attributes & ACTIVE),
         f"slot {slot.upper()} is not the active one",
     )
-    if primary.entries[primary.slot_offset(number)] == MARKED:
+    if primary.entries[primary.slot_offset(number)] == MARKED and backup.entries == primary.entries:
         return False
 
+    target_primary = primary.with_slot(number, MARKED)
+    target_backup = backup.with_entries(target_primary.entries)
+    b_sectors = dirty_entry_sectors(backup, target_backup, disk.sector)
+    p_sectors = dirty_entry_sectors(primary, target_primary, disk.sector)
+
     keep((backup, primary))
-    undo: list[Copy] = []
+    undo: list[tuple[Copy, list[int]]] = []
     try:
         # Backup GPT first, verify readback; then primary GPT, verify readback; then re-verify backup GPT.
-        for copy, do_write in ((backup, True), (primary, True), (backup, False)):
-            undo = [copy] + [c for c in undo if c is not copy]
+        steps = (
+            (backup, target_backup, b_sectors, backup != target_backup),
+            (primary, target_primary, p_sectors, primary != target_primary),
+            (backup, target_backup, b_sectors, False),
+        )
+        for orig, target, sectors, do_write in steps:
             if do_write:
-                write_copy(disk, copy.with_slot(number, MARKED), number)
-            now = read_copy(disk, copy.fields.lba)
-            need(
-                now.entries[now.slot_offset(number)] == MARKED and now.others(number) == copy.others(number),
-                f"the GPT copy at sector {copy.fields.lba} reads back differently",
-            )
+                undo = [(orig, sectors)] + [item for item in undo if item[0] is not orig]
+                write_copy(disk, target, sectors)
+            now = read_copy(disk, orig.fields.lba)
+            need(now == target, f"the GPT copy at sector {orig.fields.lba} reads back differently")
     except Exception as error:
-        put_back(disk, undo, number)
+        put_back(disk, undo)
         raise ValueError(f"{error}; the partition table was put back as it was") from error
     return True
 
@@ -281,7 +339,7 @@ def save_gpt_backup(backup_dir: Path, copies: tuple[Copy, Copy]) -> None:
             need(path.read_bytes() == data, f"backup {path.name} readback mismatch")
 
 
-def resolve_live_boot_partition(slot: str = "a", part_dir: Path = Path("/dev/disk/by-partlabel")) -> tuple[Path, int, tuple[int, int, int]]:
+def resolve_live_boot_partition(slot: str, part_dir: Path = Path("/dev/disk/by-partlabel")) -> tuple[Path, int, tuple[int, int, int]]:
     """Resolve `/dev/disk/by-partlabel/boot_<slot>` to `(parent_disk, sector_size, (partn, first_lba, last_lba))`."""
     need(slot in ("a", "b"), f"invalid slot {slot!r}")
     part_link = part_dir / f"boot_{slot}"
@@ -315,7 +373,26 @@ def resolve_live_boot_partition(slot: str = "a", part_dir: Path = Path("/dev/dis
     return Path("/dev") / parent_name, sector, (partn, first_lba, first_lba + count_lba - 1)
 
 
-def mark_boot_slot(slot: str = "a", backup_dir: Path | None = None) -> tuple[bool, str]:
+def active_slot(part_dir: Path = Path("/dev/disk/by-partlabel"), *, readonly: bool = True) -> str:
+    """Read the unique active, bootable Qualcomm slot before touching userdata or boot."""
+    disk_path, sector, part_a = resolve_live_boot_partition("a", part_dir)
+    peer_path, peer_sector, part_b = resolve_live_boot_partition("b", part_dir)
+    need((disk_path, sector) == (peer_path, peer_sector), "boot_a and boot_b are not on the same disk")
+    with closing(Disk(disk_path, sector, direct=False, readonly=readonly)) as disk:
+        primary, _ = read_pair(disk)
+
+    active = []
+    for slot, part in (("a", part_a), ("b", part_b)):
+        number, entry = primary.find(f"boot_{slot}")
+        need((number, entry.first, entry.last) == part, f"boot_{slot} does not match Linux partition bounds")
+        if entry.attributes & ACTIVE:
+            need(not (entry.attributes & UNBOOTABLE), f"boot_{slot} is marked unbootable")
+            active.append(slot)
+    need(len(active) == 1, "expected exactly one active boot slot in GPT")
+    return active[0]
+
+
+def mark_boot_slot(slot: str, backup_dir: Path | None = None) -> tuple[bool, str]:
     """Live helper called by yudi_assemble.py after flashing `boot_<slot>`.
 
     Returns `(marked_ok, message)`. Re-raises `Damaged` so caller never reboots on corrupted GPT.
@@ -337,7 +414,10 @@ def mark_boot_slot(slot: str = "a", backup_dir: Path | None = None) -> tuple[boo
 
 
 def main(argv: list[str]) -> int:
-    slot = argv[1] if len(argv) > 1 else "a"
+    if len(argv) != 2 or argv[1] not in ("a", "b"):
+        print("Usage: boot_slot.py {a|b}", file=sys.stderr)
+        return 2
+    slot = argv[1]
     try:
         ok, msg = mark_boot_slot(slot)
         print(msg, flush=True)

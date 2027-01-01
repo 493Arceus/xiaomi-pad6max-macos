@@ -109,7 +109,12 @@ STRIPPED_LEGACY_PLISTS = {
 }
 
 
-def assemble(base_addon: Path, extras_addon: Path, out_addon: Path) -> dict[str, int]:
+def assemble(
+    base_addon: Path,
+    extras_addon: Path,
+    out_addon: Path,
+    biometricd: Path | None = None,
+) -> dict[str, int]:
     base_files = [e for e in read_addon(base_addon) if e[0] not in STRIPPED_LEGACY_PLISTS]
     base_names = {n for n, _, _ in base_files}
     extras = [
@@ -118,13 +123,17 @@ def assemble(base_addon: Path, extras_addon: Path, out_addon: Path) -> dict[str,
         if n not in base_names and n not in STRIPPED_LEGACY_PLISTS
     ]
 
-    new_entries = [
+    new_entries: list[tuple[str, int, bytes]] = [
         (
             "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-756e6b6e",
             0o644,
             build_hidpi_override_xml(),
         ),
     ]
+    if biometricd is not None:
+        if not biometricd.is_file():
+            raise SystemExit(f"Missing yudi-biometricd binary: {biometricd}")
+        new_entries.append(("libexec/biometrickitd", 0o755, biometricd.read_bytes()))
     new_names = {n for n, _, _ in new_entries}
     merged = (
         [e for e in base_files if e[0] not in new_names]
@@ -136,6 +145,7 @@ def assemble(base_addon: Path, extras_addon: Path, out_addon: Path) -> dict[str,
         "base_entries": len(base_files),
         "preserved_extras": len(extras),
         "stripped_legacy_plists": len(STRIPPED_LEGACY_PLISTS),
+        "biometricd_staged": 1 if biometricd is not None else 0,
         "total_entries": len(merged),
         "output_bytes": out_addon.stat().st_size,
     }
@@ -146,8 +156,9 @@ def main() -> int:
     ap.add_argument("--base", type=Path, required=True, help="CI-built NativeMetal desktop-addon.bin")
     ap.add_argument("--extras", type=Path, required=True, help="Previous desktop-addon-bt-lean.bin to preserve BT/NPU extras")
     ap.add_argument("--out", type=Path, required=True, help="Output desktop-addon-bt-lean.bin")
+    ap.add_argument("--biometricd", type=Path, default=None, help="Optional yudi-biometricd binary to stage as libexec/biometrickitd")
     args = ap.parse_args()
-    stats = assemble(args.base, args.extras, args.out)
+    stats = assemble(args.base, args.extras, args.out, biometricd=args.biometricd)
     print(stats)
     return 0
 

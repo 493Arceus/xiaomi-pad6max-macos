@@ -71,9 +71,25 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-set "SLOT=a"
-for /f "tokens=2 delims=: " %%S in ('"%FB%" getvar current-slot 2^>^&1 ^| findstr /i "current-slot:"') do set "SLOT=%%S"
-"%FB%" set_active %SLOT% >nul 2>&1
+set "SLOT="
+for /f "tokens=2 delims=: " %%S in ('^""%FB%" getvar current-slot 2^>^&1 ^| findstr /i "current-slot:"^"') do set "SLOT=%%S"
+if /i "%SLOT%"=="a" set "SLOT=a"
+if /i "%SLOT%"=="b" set "SLOT=b"
+if "%SLOT%"=="a" goto CHECK_SLOT_HEALTH
+if "%SLOT%"=="b" goto CHECK_SLOT_HEALTH
+goto SKIP_SET_ACTIVE
+:CHECK_SLOT_HEALTH
+set "SLOT_UNBOOTABLE="
+set "SLOT_SUCCESSFUL="
+set "SLOT_RETRIES="
+for /f "tokens=3 delims=: " %%V in ('^""%FB%" getvar slot-unbootable:%SLOT% 2^>^&1 ^| findstr /i "slot-unbootable:%SLOT%:"^"') do set "SLOT_UNBOOTABLE=%%V"
+for /f "tokens=3 delims=: " %%V in ('^""%FB%" getvar slot-successful:%SLOT% 2^>^&1 ^| findstr /i "slot-successful:%SLOT%:"^"') do set "SLOT_SUCCESSFUL=%%V"
+for /f "tokens=3 delims=: " %%V in ('^""%FB%" getvar slot-retry-count:%SLOT% 2^>^&1 ^| findstr /i "slot-retry-count:%SLOT%:"^"') do set "SLOT_RETRIES=%%V"
+set "NEED_RECOVERY=0"
+if /i "%SLOT_UNBOOTABLE%"=="yes" set "NEED_RECOVERY=1"
+if /i "%SLOT_SUCCESSFUL%"=="no" if "%SLOT_RETRIES%"=="0" set "NEED_RECOVERY=1"
+if "%NEED_RECOVERY%"=="1" "%FB%" set_active %SLOT% >nul 2>&1
+:SKIP_SET_ACTIVE
 
 echo [校验通过] yudi + BL 已解锁！正在发送 yudi-installer.img 到平板内存（约 5 秒）...
 echo.

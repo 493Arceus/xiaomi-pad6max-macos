@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -209,7 +210,9 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));",
         "extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));\n"
         "extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n"
-        "extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));",
+        "extern volatile uint32_t native_heat_limit_pm[4] __attribute__((weak_import));\n"
+        "#define YUDI_STANDBY_WITH_BOOTARG 1\n"
+        "#include \"YudiStandbyPolicy.h\"",
     ),
     (
         "        const unsigned thermalCap = lastThermalCap;",
@@ -247,7 +250,7 @@ GPU_POWER_PROBE_REPLS: list[tuple[str, str]] = [
         "    for (;;) {\n"
         "        const bool panelOff = (&native_legacy_panel_off &&\n"
         "            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0);\n"
-        "        IOSleep(panelOff ? 200 : 16);",
+        "        IOSleep(panelOff ? yudi_standby_pick_u32(yudi_standby_optimized(), YUDI_SB_LEGACY_GPU_DCVS_MS, YUDI_SB_OPT_GPU_DCVS_MS) : 16u);",
     ),
     (
         "        if (want != cur) {\n"
@@ -987,10 +990,101 @@ extern size_t yudi_turnip_describe(char *out, size_t cap) __attribute__((weak_im
 extern _Bool yudi_turnip_active(void) __attribute__((weak_import));
 extern uint32_t yudi_turnip_submit_count(void) __attribute__((weak_import));
 
+extern volatile int32_t native_video_stats[24] __attribute__((weak_import));
+extern volatile uint32_t vt_paravirt_stage __attribute__((weak_import));
+extern uint32_t yudi_h264_ok __attribute__((weak_import));
+extern uint32_t yudi_h264_err __attribute__((weak_import));
+extern uint32_t yudi_h264_sessions __attribute__((weak_import));
+extern uint32_t yudi_h264_active __attribute__((weak_import));
+
+/* Probe readiness precedes firmware boot. Only count visible H.264 pictures
+ * returned by Iris, and expose failures even if VT could not register. */
+static int yudi_video_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[256];
+  const volatile int32_t *v = native_video_stats;
+  int n = snprintf(buf, sizeof(buf),
+      "vpu=%d rc=%d vt=%u h264_ok=%u h264_err=%u h264_sessions=%u h264_active=%u "
+      "core=%d last_error=%d recoveries=%d",
+      v ? v[0] : 0, v ? v[1] : 0, YUDI_LOAD32(vt_paravirt_stage),
+      YUDI_LOAD32(yudi_h264_ok), YUDI_LOAD32(yudi_h264_err),
+      YUDI_LOAD32(yudi_h264_sessions), YUDI_LOAD32(yudi_h264_active),
+      v ? v[5] : 0, v ? v[6] : 0, v ? v[7] : 0);
+  if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+  return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_video, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_video_sysctl, "A", "Yudi Venus and VideoToolbox status and H.264 decoder output counts");
+
+extern int yudi_fp_status_text(char *out, size_t cap) __attribute__((weak_import));
+
+static int yudi_fingerprint_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[256];
+  int n;
+  if (&yudi_fp_status_text) {
+    n = yudi_fp_status_text(buf, sizeof(buf));
+  } else {
+    n = snprintf(buf, sizeof(buf), "sensor=goodix stage=0 powered=0 ta_ready=0 spi=tz-blocked");
+  }
+  if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+  return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_fingerprint, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_fingerprint_sysctl, "A", "Yudi Goodix fingerprint REE probe status (fail-closed)");
+
+extern int yudi_camera_status_text(char *out, size_t cap) __attribute__((weak_import));
+
+static int yudi_camera_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[512];
+  int n;
+  if (&yudi_camera_status_text) {
+    n = yudi_camera_status_text(buf, sizeof(buf));
+  } else {
+    n = snprintf(buf, sizeof(buf), "enabled=0 stage=0 front=0 rear=0");
+  }
+  if (n < 0 || (size_t)n >= sizeof(buf)) return EOVERFLOW;
+  return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_camera, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_camera_sysctl, "A", "Yudi Titan 680 camera probe and Virtual UVC status (fail-closed)");
+
 static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
 }
+
+extern int nw_wifi_awdl_diag_text(char *out, size_t cap) __attribute__((weak_import));
+extern int nw_wifi_awdl_rxcfg(int set, int val) __attribute__((weak_import));
+
+static int yudi_awdl_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  char buf[640];
+  buf[0] = 0;
+  if (&nw_wifi_awdl_diag_text) {
+    (void)nw_wifi_awdl_diag_text(buf, sizeof(buf));
+  } else {
+    snprintf(buf, sizeof(buf), "en=0 (unavailable)");
+  }
+  return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_awdl, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            yudi_awdl_sysctl, "A", "Yudi WCN6855 software AWDL diagnostic snapshot");
+
+static int yudi_awdl_rxcfg_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&nw_wifi_awdl_rxcfg) return ENOTSUP;
+  int value = nw_wifi_awdl_rxcfg(0, 0);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  (void)nw_wifi_awdl_rxcfg(1, value);
+  return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, yudi_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            yudi_awdl_rxcfg_sysctl, "I", "Yudi WCN6855 software AWDL RX filter config");
 
 static int yudi_reboot_fastboot_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -1588,6 +1682,69 @@ def patch_gpu_sources(yudi_dev: Path, unixnu_dir: Path | None = None) -> None:
                 )],
                 "NativeAdrenoVm.cpp",
             )
+        patch_armdt_platform_nvram_options(unixnu_dir)
+
+
+def patch_armdt_platform_nvram_options(unixnu_dir: Path) -> bool:
+    """Exclude /options from IODTPlatformExpert generic nub creation so XNU's
+    IONVRAMV3Handler publishes /options (MLB/ROM) without collision.
+
+    CRLF-safe, idempotent, fail-closed on upstream drift, and invalidates cached
+    libArmDTPlatform.a archives only on an actual state transition.
+    """
+    src = unixnu_dir / "drivers" / "ArmDTPlatform" / "ArmDTPlatform.cpp"
+    if not src.is_file():
+        return False
+    raw = src.read_bytes()
+    eol = b"\r\n" if b"\r\n" in raw else b"\n"
+    norm = raw.decode("utf-8").replace("\r\n", "\n")
+
+    del_pat = re.compile(
+        r'const\s+char\s*\*\s*ArmDTPlatform::deleteList\s*\(\s*(?:void)?\s*\)\s*\{\s*return\s+"([^"]*)"\s*;\s*\}'
+    )
+    del_m = del_pat.search(norm)
+    if del_m is None or del_m.group(1) != "()":
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) deleteList() unexpected or missing; refusing to patch"
+        )
+
+    excl_pat = re.compile(
+        r'(const\s+char\s*\*\s*ArmDTPlatform::excludeList\s*\(\s*(?:void)?\s*\)\s*\{\s*return\s+)"([^"]*)"(\s*;\s*\})'
+    )
+    excl_m = excl_pat.search(norm)
+    if excl_m is None:
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) excludeList() not found; refusing to patch"
+        )
+    if excl_m.group(2) == "('options')":
+        return False
+    if excl_m.group(2) != "()":
+        raise RuntimeError(
+            f"ArmDTPlatform.cpp ({src}) excludeList() drifted to {excl_m.group(2)!r}; refusing to patch"
+        )
+
+    updated = (
+        norm[: excl_m.start()]
+        + excl_m.group(1)
+        + "\"('options')\""
+        + excl_m.group(3)
+        + norm[excl_m.end() :]
+    )
+    del_after = del_pat.search(updated)
+    if del_after is None or del_after.group(1) != "()":
+        raise RuntimeError(f"ArmDTPlatform.cpp ({src}) deleteList() invariant violated")
+
+    out_bytes = updated.encode("utf-8")
+    if eol == b"\r\n":
+        out_bytes = out_bytes.replace(b"\n", b"\r\n")
+    src.write_bytes(out_bytes)
+
+    out_dir = unixnu_dir / "out"
+    if out_dir.is_dir():
+        for arc in list(out_dir.rglob("libArmDTPlatform.a")):
+            shutil.rmtree(arc.parent, ignore_errors=True)
+    print(f"Patched {src}: ArmDTPlatform::excludeList() -> \"('options')\"")
+    return True
 
 
 def copy_tree_contents(src: Path, dst: Path) -> None:
@@ -1748,8 +1905,27 @@ def stage_device(
         "ShengChargeAuth.h",
         "ShengChargeAuth.c",
         "ShengChargeThermal.h",
+        "ShengEthernet.cpp",
+        "WifiAwdl.cpp",
+        "WifiAwdl.h",
+        "WifiAwdlCore.h",
+        "WifiAwdlIoucRing.h",
+        "WifiLink.h",
+        "YudiAwdlAbi.h",
+        "ShengScm.h",
+        "ShengScm.c",
+        "YudiFingerprint.h",
+        "YudiFingerprintProbe.cpp",
     ):
         shutil.copy2(pkg_src / extra, yudi_dev / "package" / extra)
+    # Drop sheng FPC1020 probe sources so the yudi Goodix path cannot pick them up.
+    for stale in ("FingerprintProbe.cpp", "ShengFingerprint.h"):
+        stale_path = yudi_dev / "package" / stale
+        if stale_path.is_file():
+            stale_path.unlink()
+    ntid_src = yudi_lab / "drivers" / "NativeTouchID"
+    if ntid_src.is_dir():
+        shutil.copytree(ntid_src, yudi_dev / "drivers" / "NativeTouchID", dirs_exist_ok=True)
 
     shutil.copytree(yudi_lab / "drivers" / "YudiAth11k", yudi_dev / "drivers" / "YudiAth11k", dirs_exist_ok=True)
 
@@ -1799,12 +1975,18 @@ def stage_device(
         ),
         ("package/WifiNet.cpp", 'check_input(); if (second % 10 == 0) log_traffic();', 'check_input(); if (diagnostics && second % 10 == 0) log_traffic();'),
         ("package/WifiNet.cpp", 'if (!mbuf_allocpacket_list(16, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;', 'if (!mbuf_allocpacket_list(64, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;'),
-        ("package/WifiNet.cpp", 'constexpr unsigned kTxLimit = 256, kTxBatch = 32;\nstatic_assert(kTxLimit * 2000 <= 512 * 1024, "frame credits fit the byte limit");', 'constexpr unsigned kTxLimit = 512, kTxBatch = 64;\nstatic_assert(kTxLimit * 2000 <= 1024 * 1024, "frame credits fit the byte limit");'),
+        ("package/WifiNet.cpp", 'constexpr unsigned kTxLimit = 256, kTxBatch = 32;\nstatic_assert(kTxLimit * 2000 <= 512 * 1024, "frame credits fit the byte limit");', 'constexpr unsigned kTxLimit = 1024, kTxBatch = 64;\nstatic_assert(kTxLimit * 2000 <= 2 * 1024 * 1024, "frame credits fit the byte limit");'),
         (
             "package/WifiNet.cpp",
             'extern "C" unsigned sheng_receive_ethernet_batch(mbuf_t packets);',
             'extern "C" unsigned sheng_receive_ethernet_batch(mbuf_t packets);\n'
-            'extern "C" int nw_wifi_take_rx_csum_valid(void) __attribute__((weak_import));',
+            'extern "C" int nw_wifi_take_rx_csum_valid(void) __attribute__((weak_import));\n'
+            'extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));',
+        ),
+        (
+            "package/WifiNet.cpp",
+            'nw_wifi_power(gPower); sheng_wifi_wake();',
+            'nw_wifi_power(gPower); if (&sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(gPower ? 1 : 0); sheng_wifi_wake();',
         ),
         (
             "package/WifiNet.cpp",
@@ -1862,6 +2044,9 @@ def stage_device(
         )
         obj = ath_out / "YudiAth11k-linked.o"
         inc = sheng_dir / "drivers" / "Ath12kWifi" / "include"
+        dest_inc = yudi_dev / "drivers" / "Ath12kWifi" / "include"
+        dest_inc.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(inc / "nw_abi.h", dest_inc / "nw_abi.h")
         if github_env is not None:
             with github_env.open("a", encoding="utf-8") as fh:
                 fh.write(f"YUDI_ATH11K_OBJ={obj}\n")

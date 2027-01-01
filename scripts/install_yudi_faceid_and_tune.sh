@@ -241,15 +241,17 @@ run_as_user defaults write com.apple.WindowManager GloballyEnabled -bool false |
 run_as_user defaults write com.apple.universalaccess reduceTransparency -bool true || true
 
 # Daily-use power policy: 5-min auto screen-off on battery (saves battery), stay awake on AC charger
-pmset -b displaysleep 5 sleep 0 disksleep 0 powernap 0 standby 0 autopoweroff 0 2>/dev/null || true
+pmset -b displaysleep 5 sleep 0 disksleep 0 powernap 0 standby 0 autopoweroff 0 tcpkeepalive 0 2>/dev/null || true
 pmset -c displaysleep 0 sleep 0 disksleep 0 powernap 0 standby 0 autopoweroff 0 2>/dev/null || true
 
-# Fix Apple TV 9099 & Apple Music: ensure AMPLibraryAgent is enabled
+# Fix Apple TV 9099 & Apple Music: ensure AMPLibraryAgent & Spotlight SKG updater are enabled
 launchctl enable "gui/$CONSOLE_UID/com.apple.AMPLibraryAgent" 2>/dev/null || true
 launchctl bootstrap "gui/$CONSOLE_UID" /System/Library/LaunchAgents/com.apple.AMPLibraryAgent.plist 2>/dev/null || true
+launchctl enable "gui/$CONSOLE_UID/com.apple.spotlightknowledged.updater" 2>/dev/null || true
+launchctl bootstrap "gui/$CONSOLE_UID" /System/Library/LaunchAgents/com.apple.spotlightknowledged.updater.plist 2>/dev/null || true
 
 # Stop crash-looping / useless background agents
-for bloat in com.apple.spotlightknowledged.updater com.apple.feedbackd com.apple.betaenrollmentagent; do
+for bloat in com.apple.feedbackd com.apple.betaenrollmentagent; do
   launchctl disable "gui/$CONSOLE_UID/$bloat" 2>/dev/null || true
   launchctl bootout "gui/$CONSOLE_UID/$bloat" 2>/dev/null || true
 done
@@ -335,6 +337,13 @@ INITPLIST
   launchctl bootout system/com.yudi.prewarm 2>/dev/null || true
   launchctl bootstrap system /Library/LaunchDaemons/com.yudi.prewarm.plist 2>/dev/null || true
   echo "OK: Upgraded /var/ngpu/bin/yudi-init + com.yudi.prewarm.plist (clean Login Item name, unified boot init)."
+fi
+
+# Prepare encrypted Goodix Touch ID FTS persistence directory (root-only 0700)
+install -d -m 0700 -o root -g wheel /private/var/db/unixnu_goodix_fts /var/db/yudi-fp
+FP_STAT="$(sysctl -n kern.yudi_fingerprint 2>/dev/null || true)"
+if [ -n "$FP_STAT" ]; then
+  echo "INFO: kern.yudi_fingerprint = $FP_STAT"
 fi
 
 echo ""

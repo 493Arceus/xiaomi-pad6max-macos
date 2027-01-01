@@ -9,6 +9,11 @@
 
 #include <IOKit/IOPlatformExpert.h>
 #include <libkern/c++/OSNumber.h>
+#include <pexpert/pexpert.h>
+#ifndef YUDI_STANDBY_WITH_BOOTARG
+#define YUDI_STANDBY_WITH_BOOTARG 1
+#endif
+#include "YudiStandbyPolicy.h"
 
 extern "C" {
 #include "QcomQrtr.h"
@@ -24,6 +29,7 @@ volatile int32_t native_slpi_accel[8];
  * [4] accel samples, [5] als_has_suid, [6] accel_has_suid, [7] last_qmi_err */
 volatile uint32_t native_slpi_svcs[16];
 char native_slpi_text[128];
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 }
 
 namespace {
@@ -59,6 +65,7 @@ static bool gSlpiSvc400Up = false;
 static QshSuid gSlpiAlsSuid = {}, gSlpiAccelSuid = {};
 static bool gSlpiHasAls = false, gSlpiHasAccel = false;
 static bool gSlpiAlsEnabled = false, gSlpiAccelEnabled = false;
+static bool gSlpiAlsPaused = false, gSlpiAccelPaused = false;
 static bool gSlpiAutoChecked = false;
 static unsigned gSlpiAutoMode = 0;
 static uint64_t gSlpiAutoBaseNs = 0;
@@ -752,6 +759,38 @@ static void slpiBringUp() {
           native_slpi_stats[5], gSlpiSlave, gSlpiGlink.version_agreed);
 }
 
+static void slpiSyncStandbySensors(bool pause) {
+    if (!gSlpiSvc400Up) return;
+    uint8_t req[128];
+    if (pause) {
+        if (gSlpiHasAls && gSlpiAlsEnabled && !gSlpiAlsPaused) {
+            const size_t n = qsh_pb_encode_client_req_ex(
+                req, sizeof(req), gSlpiAlsSuid, QSH_MSGID_CLIENT_DISABLE_REQ,
+                QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP, nullptr, 0u);
+            if (n && slpiSendPb(kSlpiPortAls, req, n) == 0) gSlpiAlsPaused = true;
+        }
+        if (gSlpiHasAccel && gSlpiAccelEnabled && !gSlpiAccelPaused) {
+            const size_t n = qsh_pb_encode_client_req_ex(
+                req, sizeof(req), gSlpiAccelSuid, QSH_MSGID_CLIENT_DISABLE_REQ,
+                QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP, nullptr, 0u);
+            if (n && slpiSendPb(kSlpiPortAccel, req, n) == 0) gSlpiAccelPaused = true;
+        }
+    } else {
+        if (gSlpiHasAls && gSlpiAlsPaused) {
+            const size_t n = qsh_pb_encode_client_req_ex(
+                req, sizeof(req), gSlpiAlsSuid, QSH_MSGID_STD_ON_CHANGE_CFG,
+                QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP, nullptr, 0u);
+            if (n && slpiSendPb(kSlpiPortAls, req, n) == 0) gSlpiAlsPaused = false;
+        }
+        if (gSlpiHasAccel && gSlpiAccelPaused) {
+            const size_t n = qsh_pb_encode_sensor_cfg_ex(
+                req, sizeof(req), gSlpiAccelSuid, 0x40a00000u /* 5.0f Hz */,
+                QSH_CLIENT_PROC_APSS, QSH_DELIVERY_WAKEUP);
+            if (n && slpiSendPb(kSlpiPortAccel, req, n) == 0) gSlpiAccelPaused = false;
+        }
+    }
+}
+
 static void yudi_slpi_tick() {
     if (!gSlpiAutoChecked && native_adsp_stats[0] >= 12) {
         gSlpiAutoChecked = true;
@@ -784,7 +823,15 @@ static void yudi_slpi_tick() {
         slpiServiceGlink();
         slpiFlushQrtrTx();
         slpiFrpcTick();
-        slpiPublishRegistry();
+        /* Screen-off: keep SLPI transport and FastRPC live, pause ALS/accel QSH streams
+         * via CLIENT_DISABLE_REQ, and restore STD_ON_CHANGE_CFG / 5 Hz Accel on wake. */
+        const bool panelOff = (&native_legacy_panel_off &&
+            __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u);
+        const bool pauseSensors = panelOff && (yudi_standby_optimized() != 0);
+        slpiSyncStandbySensors(pauseSensors);
+        if (!pauseSensors) {
+            slpiPublishRegistry();
+        }
     }
 }
 

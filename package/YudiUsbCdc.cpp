@@ -24,6 +24,8 @@
 #include <sys/errno.h>
 #include <sys/kpi_socket.h>
 #include <sys/socket.h>
+#define YUDI_STANDBY_WITH_BOOTARG 1
+#include "YudiStandbyPolicy.h"
 
 #ifndef TCP_NODELAY
 #define TCP_NODELAY 1
@@ -106,6 +108,8 @@ int yudi_audio_status_text(char *, size_t) __attribute__((weak_import));
 int yudi_audio_step(uint32_t, char *, size_t) __attribute__((weak_import));
 int yudi_wifi_launch(unsigned) __attribute__((weak_import));
 int yudi_wifi_status_text(char *, size_t) __attribute__((weak_import));
+int nw_wifi_awdl_diag_text(char *, size_t) __attribute__((weak_import));
+int nw_wifi_awdl_rxcfg(int, int) __attribute__((weak_import));
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_cdsp_stats[16] __attribute__((weak_import));
@@ -1267,6 +1271,32 @@ static void handleConsoleCmd(const char *cmd) {
         } else {
             conPrint("wifi info: unavailable\r\n");
         }
+    } else if (!strcmp(cmd, "awdl")) {
+        if (nw_wifi_awdl_diag_text) {
+            char abuf[640];
+            abuf[0] = 0;
+            const int rc = nw_wifi_awdl_diag_text(abuf, sizeof(abuf));
+            snprintf(buf, sizeof(buf), "awdl rc=%d ", rc);
+            conPrint(buf);
+            conPrint(abuf);
+            conPrint("\r\n");
+        } else {
+            conPrint("awdl: unavailable\r\n");
+        }
+    } else if (!strncmp(cmd, "awdl rxcfg", 10)) {
+        if (nw_wifi_awdl_rxcfg) {
+            int32_t v = 0;
+            int res = 0;
+            if (cmd[10] == ' ' && parseIntList(cmd + 11, &v, 1) == 1) {
+                res = nw_wifi_awdl_rxcfg(1, v);
+            } else {
+                res = nw_wifi_awdl_rxcfg(0, 0);
+            }
+            snprintf(buf, sizeof(buf), "awdl_rxcfg=%d\r\n", res);
+            conPrint(buf);
+        } else {
+            conPrint("awdl rxcfg: unavailable\r\n");
+        }
     } else if (!strncmp(cmd, "audio start", 11)) {
         int32_t args[3] = {1, 0, 2};
         const int n = (cmd[11] == ' ') ? parseIntList(cmd + 12, args, 3) : 0;
@@ -2104,18 +2134,21 @@ extern "C" void yudi_usb_cdc_run(void) {
         yudi_cdc_stats[3] = dstsLink;
         if (usbOffline) {
             idleSpins = 200u;
-            IOSleep(panelOff ? 250u : 150u);
+            IOSleep(panelOff ? yudi_standby_pick_u32(yudi_standby_optimized(),
+                YUDI_SB_LEGACY_CDC_MS, YUDI_SB_OPT_CDC_MS) : 150u);
         } else if (!panelOff && (burst > 0u || (activeDtr && idleSpins < 500u))) {
             if (burst > 0u) idleSpins = 0;
             else ++idleSpins;
             IOSleep(1u);
-        } else if (panelOff && burst > 0u && activeDtr) {
-            idleSpins = 0;
+        } else if (panelOff && activeDtr && (burst > 0u || idleSpins < 20u)) {
+            if (burst > 0u) idleSpins = 0;
+            else ++idleSpins;
             IOSleep(5u);
         } else {
             if (idleSpins < 200u) ++idleSpins;
             unsigned sleepMs = 5u;
-            if (panelOff) sleepMs = 250u;
+            if (panelOff) sleepMs = yudi_standby_pick_u32(yudi_standby_optimized(),
+                YUDI_SB_LEGACY_CDC_MS, YUDI_SB_OPT_CDC_MS);
             else if (idleSpins >= 200u) sleepMs = gConfigured ? 25u : 100u;
             IOSleep(sleepMs);
         }
