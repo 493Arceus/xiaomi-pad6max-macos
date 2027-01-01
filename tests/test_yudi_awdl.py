@@ -4129,7 +4129,7 @@ int main(void) {
             self.assertIn(tok, post_up)
 
         sync_fn = mac_c.split("static int yudi_ath11k_awdl_dp_sync_vdev(")[1].split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
-        self.assertEqual(sync_fn.count("yudi_ath11k_awdl_dp_apply_post_up_locked(ar, dp, yudi_awdl_hwdp_rxcfg());"), 1)
+        self.assertEqual(sync_fn.count("yudi_ath11k_awdl_dp_apply_post_up_locked(ar, dp, rxcfg);"), 1)
         del_peers = mac_c.split("static void yudi_ath11k_awdl_dp_delete_unicast_peers_locked(")[1].split("static void yudi_ath11k_awdl_dp_delete_anchor_peer_locked(")[0]
         self.assertIn("if (dp->is_up && dp->tdls_vdev_enabled)", del_peers)
         self.assertIn("yudi_ath11k_wmi_tdls_set_state(ar, dp->vdev_id, 0 /* DISABLE */);", del_peers)
@@ -4266,12 +4266,13 @@ int main(void) {
     yudi_awdl_step();
     assert(g_last_rxf_mode == 4);
 
-    /* 2b. A-MPDU seen closes any open BA window immediately */
+    /* 2b. A-MPDU seen closes any open BA window immediately (8-MSDU run required when !sw_ba) */
     g_now_ms += 1000u;
     yudi_awdl_step();
     assert(g_last_rxf_mode == 0); /* 2nd window opened */
-    yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x5555u, 7u, 1u, 1, 2u, 9u, 2u, 1u);
-    yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x5555u, 7u, 1u, 1, 2u, 9u, 2u, 1u);
+    for (int m = 0; m < 8; m++) {
+        yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x5555u, 7u, 1u, 1, 2u, 9u, 2u, 1u);
+    }
     yudi_awdl_step();
     assert(g_last_rxf_mode == 4);
 
@@ -4429,17 +4430,18 @@ int main(void) {
         self.assertIn("WMI_VDEV_PARAM_RX_DECAP_TYPE", create_fn)
         self.assertIn("yudi_ath11k_awdl_dp_create_peer_locked(ar, arvif, anchor_mac", create_fn)
 
-        # 2. apply_post_up_locked: unconditional BEACON_INTERVAL=30000 + default VI-class ac_be EDCA (0x8000 legacy fallback)
+        # 2. apply_post_up_locked: dynamic dual-vdev BEACON_INTERVAL (sta_bcn_tu_locked) + fair ac_be EDCA (txop=64, 0x8000 fallback txop=0)
         post_up = mac_c.split("static void yudi_ath11k_awdl_dp_apply_post_up_locked(")[1].split("static int yudi_ath11k_awdl_dp_sync_vdev(")[0]
-        self.assertIn("WMI_VDEV_PARAM_BEACON_INTERVAL, 30000", post_up)
-        self.assertNotIn("ar->num_started_vdevs > 1", post_up)
-        self.assertIn("wmm.ac_be.aifs = 2; wmm.ac_be.cwmin = 7;  wmm.ac_be.cwmax = 15;   wmm.ac_be.txop = 94;", post_up)
+        self.assertIn("yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg)", post_up)
+        self.assertIn("WMI_VDEV_PARAM_BEACON_INTERVAL, bcn_tu", post_up)
+        self.assertIn("WMI_VDEV_PARAM_DTIM_PERIOD, 1", post_up)
+        self.assertIn("wmm.ac_be.aifs = 3; wmm.ac_be.cwmin = 15; wmm.ac_be.cwmax = 1023; wmm.ac_be.txop = 64;", post_up)
         self.assertIn("wmm.ac_be.aifs = 3; wmm.ac_be.cwmin = 15; wmm.ac_be.cwmax = 1023; wmm.ac_be.txop = 0;", post_up)
 
-        # 3. sync_vdev: crashing bmiss_recover raw vdev_down->vdev_up shortcut removed, bcn_intval = 30000
+        # 3. sync_vdev: crashing bmiss_recover raw vdev_down->vdev_up shortcut removed, bcn_intval = want_bcn_tu
         sync_fn = mac_c.split("static int yudi_ath11k_awdl_dp_sync_vdev(")[1].split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
         self.assertNotIn("bmiss_recover", sync_fn)
-        self.assertIn("sarg.bcn_intval = dp->is_ap ? 5000 : 30000;", sync_fn)
+        self.assertIn("sarg.bcn_intval = want_bcn_tu;", sync_fn)
 
         # 4. trigger_tx_addba: conf_mutex + RECOVERY/CRASH_FLUSH + peer match + clear_resp -> addba_send + register/unregister
         trig_fn = mac_c.split("static int yudi_ath11k_awdl_dp_trigger_tx_addba(")[1].split("static const struct yudi_awdl_hw_dp_ops")[0]
@@ -4519,13 +4521,16 @@ int main(void) {
     assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
     yudi_awdl_step();
 
-    /* 1. Concurrent STA (sta_up=1): 1 unicast TX -> base_rxf=4; active HWDP burst wait tightens to 50 us! */
+    /* 1. Concurrent STA (sta_up=1): 16 unicast TX (GATE-B) -> base_rxf=4; active HWDP burst wait tightens to 50 us! */
     uint8_t eth[128] = {0};
     memcpy(eth, peer_mac, 6); memcpy(eth + 6, self_mac, 6);
     eth[12] = 0x86; eth[13] = 0xdd; eth[14] = 0x60;
-    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    for (int i = 0; i < 16; i++) {
+        eth[20] = (uint8_t)(i + 1);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    }
     yudi_awdl_step();
-    assert(g_c8b_sync == 1 && g_c8b_tx == 1 && g_last_rxf_mode == 4 && g_c8b_addba_calls == 0);
+    assert(g_c8b_sync == 1 && g_c8b_tx == 16 && g_last_rxf_mode == 4 && g_c8b_addba_calls == 0);
     assert(nw_wifi_awdl_next_wait_us(25000u) == 50u);
 
     /* 2. P1-1 negative regression: transient -EBUSY on set_rx_filter(0) must NOT fire addba_fn,
@@ -4602,8 +4607,10 @@ int main(void) {
     assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
     assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
     nw_wifi_awdl_rxcfg(1, 0x2000); /* rxf_ovr = 2 (force rxf=3) */
-    eth[20] = 30;
-    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    for (int k = 0; k < 6; k++) {
+        eth[20] = (uint8_t)(30 + k);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    }
     yudi_awdl_step();
     assert(g_last_rxf_mode == 3 && g_c8b_addba_calls == 9);
     for (int s = 0; s < 10; s++) {
@@ -4621,9 +4628,10 @@ int main(void) {
     yudi_awdl_step();
     assert(g_last_rxf_mode == 0 && g_c8b_addba_calls == 10 && g_c8b_addba_rxf_at_call == 0);
 
-    /* 7. A-MPDU seen stops further retries immediately */
-    yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x7777u, 9u, 1u, 1, 2u, 9u, 2u, 1u);
-    yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x7777u, 9u, 1u, 1, 2u, 9u, 2u, 1u);
+    /* 7. A-MPDU seen stops further retries immediately (8-MSDU run required when !sw_ba) */
+    for (int m = 0; m < 8; m++) {
+        yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x7777u, 9u, 1u, 1, 2u, 9u, 2u, 1u);
+    }
     g_now_ms += 1050u;
     yudi_awdl_step();
     assert(g_c8b_addba_calls == 10);
@@ -4635,6 +4643,273 @@ int main(void) {
 """
         out = run_full_proto_harness(body, "t_c8b_addba")
         self.assertIn("T_C8B_SYNCED_ADDBA_PASS", out)
+
+    def test_t_c8c_ath11k_dual_vdev_100tu_and_fair_txop64_contracts(self) -> None:
+        ref_dir, err = resolve_linux_ath11k_ref()
+        if err:
+            self.fail(err)
+        if not ref_dir:
+            self.skipTest("linux ath11k reference source not present")
+
+        spec = importlib.util.spec_from_file_location("build_yudi_ath11k", ROOT / "scripts/build-yudi-ath11k.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        mac_c = mod.patch_ath11k_mac((ref_dir / "mac.c").read_text(encoding="utf-8"))
+
+        # 1. struct yudi_ath11k_awdl_dp tracks sta_bcn_tu and clears it in teardown_locked
+        dp_struct = mac_c.split("struct yudi_ath11k_awdl_dp {")[1].split("};")[0]
+        self.assertIn("u32 sta_bcn_tu;", dp_struct)
+        td_fn = mac_c.split("static void yudi_ath11k_awdl_dp_teardown_locked(")[1].split("static int yudi_ath11k_awdl_dp_create_peer_locked(")[0]
+        self.assertIn("dp->sta_bcn_tu = 0;", td_fn)
+
+        # 2. yudi_ath11k_awdl_dp_sta_bcn_tu_locked: other_started > 0 -> 100u : 30000u + 0x2000000 / 0x4000000 overrides
+        bcn_fn = mac_c.split("static inline u32 yudi_ath11k_awdl_dp_sta_bcn_tu_locked(")[1].split("static void yudi_ath11k_awdl_dp_apply_post_up_locked(")[0]
+        for tok in (
+            "int other_started = ar->num_started_vdevs - (dp->is_started ? 1 : 0);",
+            "if (rxcfg & 0x2000000)",
+            "return 30000u;",
+            "if (rxcfg & 0x4000000)",
+            "return 100u;",
+            "return (other_started > 0) ? 100u : 30000u;",
+        ):
+            self.assertIn(tok, bcn_fn)
+
+        # 3. apply_post_up_locked: dynamic BEACON_INTERVAL + DTIM_PERIOD=1 + fair ac_be txop=64 (0x8000 -> txop=0)
+        post_up = mac_c.split("static void yudi_ath11k_awdl_dp_apply_post_up_locked(")[1].split("static int yudi_ath11k_awdl_dp_sync_vdev(")[0]
+        self.assertIn("u32 bcn_tu = yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);", post_up)
+        self.assertIn("WMI_VDEV_PARAM_BEACON_INTERVAL, bcn_tu", post_up)
+        self.assertIn("WMI_VDEV_PARAM_DTIM_PERIOD, 1", post_up)
+        self.assertIn("dp->sta_bcn_tu = bcn_tu;", post_up)
+        self.assertIn("wmm.ac_be.aifs = 3; wmm.ac_be.cwmin = 15; wmm.ac_be.cwmax = 1023; wmm.ac_be.txop = 64;", post_up)
+        self.assertNotIn("wmm.ac_be.txop = 94;", post_up)
+
+        # 4. sync_vdev: fast-path live BEACON_INTERVAL update + VDEV_START want_bcn_tu + bcn=%u diag log
+        sync_fn = mac_c.split("static int yudi_ath11k_awdl_dp_sync_vdev(")[1].split("static int yudi_ath11k_awdl_dp_ensure_peer(")[0]
+        self.assertIn("if (dp->sta_bcn_tu != want_bcn_tu)", sync_fn)
+        self.assertIn("ret = ath11k_wmi_vdev_set_param_cmd(ar, dp->vdev_id,\n\t\t\t\t\t\t\t\t    WMI_VDEV_PARAM_BEACON_INTERVAL,\n\t\t\t\t\t\t\t\t    want_bcn_tu);", sync_fn)
+        self.assertIn("if (!ret)\n\t\t\t\t\tdp->sta_bcn_tu = want_bcn_tu;", sync_fn)
+        self.assertIn("want_bcn_tu = dp->is_ap ? 5000u : yudi_ath11k_awdl_dp_sta_bcn_tu_locked(ar, dp, rxcfg);", sync_fn)
+        self.assertIn("sarg.bcn_intval = want_bcn_tu;", sync_fn)
+        self.assertIn("yudi_ath11k_awdl_dp_apply_post_up_locked(ar, dp, rxcfg);", sync_fn)
+        self.assertIn("bcn=%u", sync_fn)
+
+    def test_t_c8c_gate_b_ping6_non_burn_5s_rearm_amsdu_guard_and_hijack_heal(self) -> None:
+        body = r"""
+extern void yudi_awdl_register_hw_dp_addba(int (*fn)(void *hw_ctx, const uint8_t peer_mac[6]));
+
+static int g_c8c_sync = 0, g_c8c_ensure = 0, g_c8c_tx = 0, g_c8c_addba = 0;
+static int g_c8c_addba_rxf = -1;
+
+static int c8c_sync(void *ctx, const uint8_t self_mac[6], uint32_t freq, uint8_t bw) {
+    (void)ctx; (void)self_mac; (void)freq; (void)bw;
+    g_c8c_sync++;
+    return 0;
+}
+static int c8c_ensure(void *ctx, const uint8_t peer_mac[6], int is_vht80, uint8_t max_nss) {
+    (void)ctx; (void)peer_mac; (void)is_vht80; (void)max_nss;
+    g_c8c_ensure++;
+    return 0;
+}
+static int c8c_tx_data(void *ctx, const uint8_t *f, size_t len, uint8_t tid, int raw) {
+    (void)ctx; (void)f; (void)len; (void)tid; (void)raw;
+    g_c8c_tx++;
+    yudi_awdl_hw_dp_tx_compl_hook(0);
+    return 0;
+}
+static int c8c_tx_mgmt(void *ctx, const uint8_t *f, size_t len, int no_ack) {
+    (void)ctx; (void)f; (void)len; (void)no_ack;
+    return 0;
+}
+static void c8c_teardown(void *ctx) { (void)ctx; }
+static int c8c_trigger_addba(void *ctx, const uint8_t peer_mac[6]) {
+    (void)ctx; (void)peer_mac;
+    g_c8c_addba++;
+    g_c8c_addba_rxf = g_last_rxf_mode;
+    return 0;
+}
+
+static const struct yudi_awdl_hw_dp_ops g_c8c_ops = {
+    c8c_sync, c8c_ensure, NULL, NULL, c8c_tx_data, c8c_tx_mgmt, c8c_teardown
+};
+
+static size_t build_addba_resp(uint8_t out[33], const uint8_t da[6], const uint8_t sa[6], uint8_t tok) {
+    static const uint8_t bssid[6] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
+    memset(out, 0, 33);
+    out[0] = 0xd0u;
+    memcpy(out + 4, da, 6);
+    memcpy(out + 10, sa, 6);
+    memcpy(out + 16, bssid, 6);
+    out[24] = 3u; /* BACK */
+    out[25] = 1u; /* ADDBA_RESP */
+    out[26] = tok;
+    out[27] = 0u; out[28] = 0u; /* status = 0 */
+    uint16_t bap = (uint16_t)(2u | (0u << 2) | (64u << 6)); /* imm=1, tid=0, win=64 */
+    out[29] = (uint8_t)(bap & 0xffu);
+    out[30] = (uint8_t)(bap >> 8);
+    return 33u;
+}
+
+int main(void) {
+    const uint8_t self_mac[6] = { 0x06, 0x8c, 0x11, 0x22, 0x33, 0x44 };
+    const uint8_t peer_mac[6] = { 0x02, 0x8c, 0xaa, 0xbb, 0xcc, 0xdd };
+    struct nw_wifi_awdl_events ev = { 0 };
+    nw_wifi_awdl_set_events(&ev);
+    yudi_awdl_register_hw_dp(&g_c8c_ops, (void *)0x1);
+    yudi_awdl_register_hw_dp_addba(c8c_trigger_addba);
+    memcpy(g_mock_cc, "CN", 3);
+    g_sta_state = NW_STA_UP;
+    g_coex_busy = 0;
+    assert(nw_wifi_awdl_configure(1, NW_AWDL_OPER_MODE_AUTO, self_mac) == 0);
+
+    struct nw_awdl_proto *peer = (struct nw_awdl_proto *)calloc(1, sizeof *peer);
+    assert(nw_awdl_proto_init(peer, peer_mac, g_now_ms) == 0);
+    nw_awdl_proto_set_country(peer, "CN");
+    nw_awdl_proto_set_vht80(peer, true, false);
+    nw_awdl_proto_set_enabled(peer, true, NW_AWDL_OPER_MODE_AUTO, g_now_ms);
+    uint8_t psf[1500]; size_t psf_len = 0;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    yudi_awdl_step();
+
+    uint8_t eth[128] = {0};
+    memcpy(eth, peer_mac, 6); memcpy(eth + 6, self_mac, 6);
+    eth[12] = 0x86; eth[13] = 0xdd; eth[14] = 0x60;
+
+    /* 1. GATE-B: 5 low-rate ping6 frames under sta_up=1 over +120 ms MUST NOT open rxf=0 or burn retries */
+    for (int i = 0; i < 5; i++) {
+        eth[20] = (uint8_t)(i + 1);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+        yudi_awdl_step();
+        g_now_ms += 25u;
+    }
+    yudi_awdl_step();
+    assert(g_c8c_sync == 1 && g_c8c_ensure == 1 && g_c8c_tx == 5 &&
+           g_last_rxf_mode == 4 && g_c8c_addba == 0);
+
+    /* 2. Pre-attempt-1 A-MSDU guard: 3 MSDUs sharing same ppdu_id when tries==0 MUST NOT latch txr_ampdu_seen */
+    for (int m = 0; m < 3; m++) {
+        yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x1111u, 5u, 1u, 1, 2u, 9u, 2u, 1u);
+    }
+    /* Send 11 more unicast frames (total 16 >= GATE-B threshold) -> next step opens rxf=0 and fires addba_fn! */
+    for (int i = 0; i < 11; i++) {
+        eth[20] = (uint8_t)(20 + i);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    }
+    yudi_awdl_step(); /* drains 11 frames -> tx_pkts == 16 */
+    yudi_awdl_step(); /* top-of-step sees tx_pkts >= 16 -> opens rxf=0 and fires addba_fn */
+    assert(g_c8c_tx == 16 && g_last_rxf_mode == 0 && g_c8c_addba == 1 && g_c8c_addba_rxf == 0);
+
+    /* 3. Mid-window (tries==1) 3-MSDU non-BA A-MSDU immunity + hijacked ADDBA_RESP self-heal:
+     * (a) 3 MSDUs sharing ppdu_id=0x2220u while Attempt #1's 300 ms rxf=0 window is open MUST NOT close rxf=0!
+     * (b) Genuine 8-MSDU A-MPDU latches txr_ampdu_seen and closes window to rxf=4.
+     * (c) Valid unicast ADDBA_RESP while rx_filter_mode==4 clears txr_ampdu_seen without thrashing;
+     *     3 MSDUs sharing ppdu_id=0x2223u during the 1000 ms cooldown MUST NOT re-latch txr_ampdu_seen,
+     *     so Attempt #2 still reopens rxf=0 and fires addba_fn strictly after +1000 ms! */
+    for (int m = 0; m < 3; m++) {
+        yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x2220u, 5u, 1u, 1, 2u, 9u, 2u, 1u);
+    }
+    yudi_awdl_step();
+    assert(g_last_rxf_mode == 0 && g_c8c_addba == 1); /* Window stayed open! */
+    for (int m = 0; m < 8; m++) {
+        yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x2222u, 5u, 1u, 1, 2u, 9u, 2u, 1u);
+    }
+    yudi_awdl_step();
+    assert(g_last_rxf_mode == 4); /* Genuine 8-MSDU A-MPDU latched -> closed BA window */
+    uint8_t resp[33];
+    size_t rlen = build_addba_resp(resp, self_mac, peer_mac, 7u);
+    assert(yudi_awdl_dp_rx_dot11_hook(resp, rlen, -40, 5745u, 1) == 1);
+    g_now_ms += 100u; /* still inside 1000 ms cooldown: MUST NOT thrash immediately */
+    yudi_awdl_step();
+    assert(g_last_rxf_mode == 4 && g_c8c_addba == 1);
+    /* Inject 3-MSDU non-BA A-MSDU during cooldown: MUST NOT re-latch txr_ampdu_seen! */
+    for (int m = 0; m < 3; m++) {
+        yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x2223u, 5u, 1u, 1, 2u, 9u, 2u, 1u);
+    }
+    g_now_ms += 950u; /* past 1000 ms cooldown -> MUST reopen rxf=0 and fire addba #2! */
+    yudi_awdl_step();
+    assert(g_last_rxf_mode == 0 && g_c8c_addba == 2 && g_c8c_addba_rxf == 0);
+
+    /* 4. Exhaust tries 3..8 (1050 ms cadence), then verify 5000 ms + 32-pkt slow re-arm contract */
+    for (int t = 3; t <= 8; t++) {
+        g_now_ms += 1050u;
+        assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+        assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+        eth[20] = (uint8_t)(40 + t);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+        yudi_awdl_step();
+        assert(g_last_rxf_mode == 0 && g_c8c_addba == t);
+    }
+    /* Close 8th window; advance 5100 ms with only 10 new pkts (< 32) -> MUST NOT re-arm */
+    g_now_ms += 350u;
+    yudi_awdl_step();
+    assert(g_last_rxf_mode == 4);
+    for (int i = 0; i < 10; i++) {
+        g_now_ms += 500u;
+        assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+        assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+        eth[20] = (uint8_t)(80 + i);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+        yudi_awdl_step();
+    }
+    assert(g_last_rxf_mode == 4 && g_c8c_addba == 8);
+    /* Send 22 more pkts (total 32 new pkts since try #8, already >= 5000 ms) -> MUST re-arm (#9)! */
+    for (int i = 0; i < 22; i++) {
+        eth[20] = (uint8_t)(100 + i);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    }
+    yudi_awdl_step(); /* drains 22 frames -> +32 pkts */
+    yudi_awdl_step(); /* top-of-step sees +32 pkts && >= 5000 ms -> re-arms #9 */
+    assert(g_last_rxf_mode == 0 && g_c8c_addba == 9 && g_c8c_addba_rxf == 0);
+    /* Immediately after #9, even with 32 new pkts, < 5000 ms MUST NOT re-arm */
+    g_now_ms += 350u;
+    yudi_awdl_step();
+    assert(g_last_rxf_mode == 4);
+    for (int i = 0; i < 32; i++) {
+        eth[20] = (uint8_t)(140 + i);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    }
+    g_now_ms += 1000u; /* only 1350 ms < 5000 ms */
+    yudi_awdl_step();
+    assert(g_last_rxf_mode == 4 && g_c8c_addba == 9);
+
+    /* 5. Live sta_up 1 -> 0 transition triggers in-place sync_vdev() WITHOUT resetting peers/BA! */
+    int sync_before = g_c8c_sync;
+    int ensure_before = g_c8c_ensure;
+    g_sta_state = NW_STA_IDLE;
+    eth[20] = 200u;
+    assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    yudi_awdl_step();
+    assert(g_c8c_sync == sync_before + 1 && g_c8c_ensure == ensure_before && g_last_rxf_mode == 0);
+
+    /* 6. Pre-attempt-1 8-MSDU genuine A-MPDU DOES latch txr_ampdu_seen even when tries==0 */
+    g_coex_busy = 1; yudi_awdl_step(); /* clean teardown -> tries == 0 */
+    g_coex_busy = 0;
+    g_sta_state = NW_STA_UP;
+    g_now_ms += 100u;
+    assert(nw_awdl_proto_build_psf(peer, g_now_ms * 1000ULL, psf, sizeof psf, &psf_len) == 0);
+    assert(yudi_awdl_wmi_mgmt_rx_hook(psf, psf_len, 5745u, -45) == 1);
+    for (int i = 0; i < 16; i++) {
+        eth[20] = (uint8_t)(210 + i);
+        assert(nw_wifi_awdl_tx(eth, sizeof eth) == 0);
+    }
+    yudi_awdl_step();
+    int addba_before_8 = g_c8c_addba;
+    for (int m = 0; m < 8; m++) {
+        yudi_awdl_hw_dp_tx_compl_ext_hook(0, 0x3333u, 5u, 1u, 1, 2u, 9u, 2u, 1u);
+    }
+    g_now_ms += 60u;
+    yudi_awdl_step();
+    assert(g_last_rxf_mode == 4 && g_c8c_addba == addba_before_8);
+
+    free(peer);
+    puts("T_C8C_GATE_B_REARM_AMSDU_HIJACK_PASS");
+    return 0;
+}
+"""
+        out = run_full_proto_harness(body, "t_c8c_gate_b")
+        self.assertIn("T_C8C_GATE_B_REARM_AMSDU_HIJACK_PASS", out)
 
 
 if __name__ == "__main__":
