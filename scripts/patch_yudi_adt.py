@@ -60,6 +60,11 @@ MACOS27_TEXT_FIXUPS = (
     # keep retrying WindowServer sleep-wake registration every 0.5 s instead of giving up after 10 s.
     b"loginwindow,7e53c,65050054,1f2003d5\x00"
     b"loginwindow,7e5f0,44b1ff54,8afdff17\x00"
+    # macOS 27.3 26C5035r Network.framework (nw_http1_connection_send_final_chunk Sites A/B/C):
+    # preserve/set final_chunk_pending (conn+804 |= 0x8000) when output_handler refuses 5-byte "0\r\n\r\n" frame under TX backpressure.
+    b"dyld_shared_cache_arm64e.01,30c2c50,e8fa4139,b9fcff17\x00"
+    b"dyld_shared_cache_arm64e.01,30bb264,a8fa413988cb0737882435b008f944f9,a84a467908011132a84a06795afeff17\x00"
+    b"dyld_shared_cache_arm64e.01,3120014,48fb4139484300376821359008f944f9,484b467908011132484b067918020014\x00"
 )
 
 

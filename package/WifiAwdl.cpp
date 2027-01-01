@@ -52,6 +52,8 @@ extern "C" void sheng_bt_set_awdl_coex(int active) __attribute__((weak_import));
 extern "C" errno_t ifnet_notice_node_presence(ifnet_t ifp, struct sockaddr *sa, int32_t rssi, int lqm, int npm,
                                               u_int8_t srvinfo[48]);
 extern "C" errno_t ifnet_notice_node_absence(ifnet_t ifp, struct sockaddr *sa);
+extern "C" uint32_t tcp_sendspace;
+extern "C" uint32_t tcp_recvspace;
 
 namespace {
 
@@ -453,15 +455,14 @@ int awdlOutput(mbuf_t m) {
   if (!m) return EINVAL;
   const size_t len = mbuf_pkthdr_len(m);
   ifnet_t ifp = sheng_ethernet_awdl_ifnet();
-  int err = EINVAL;
+  int txRc = -22;
   // Note: IONetworkInterface::dequeueOutputPackets already calls feedPacketOutputTap
   // before ShengEthernet::outputPacket(), so outbound frames are tapped without a
   // duplicate bpf_tap_out() here (same invariant as WifiNet.cpp SHENG_WIFI_ETHERNET).
   if (len >= 14 && len <= 1514) {
-    int rc = -22;
     if (!mbuf_next(m) && mbuf_len(m) == len) {
       // Fast-path 1: single contiguous mbuf -> zero IOMallocData.
-      rc = nw_wifi_awdl_tx(static_cast<const uint8_t *>(mbuf_data(m)), len);
+      txRc = nw_wifi_awdl_tx(static_cast<const uint8_t *>(mbuf_data(m)), len);
     } else {
       // Fast-path 2: <= 8-fragment scatter-gather chain -> zero IOMallocData.
       yudi_awdl_iov iov[8];
@@ -481,35 +482,30 @@ int awdlOutput(mbuf_t m) {
         iovSum += nlen;
       }
       if (fitsIov && iovCnt > 0 && iovSum == len) {
-        rc = nw_wifi_awdl_tx_iov(iov, iovCnt, len);
+        txRc = nw_wifi_awdl_tx_iov(iov, iovCnt, len);
       } else {
         uint8_t *flat = static_cast<uint8_t *>(IOMallocData(len));
         if (!flat) {
-          err = ENOMEM;
+          txRc = -12;
         } else {
           if (mbuf_copydata(m, 0, len, flat) == 0) {
-            rc = nw_wifi_awdl_tx(flat, len);
+            txRc = nw_wifi_awdl_tx(flat, len);
           }
           IOFreeData(flat, len);
         }
       }
     }
-    if (err != ENOMEM) {
-      if (rc == 0) {
-        gAwdlTxCount++;
-        if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
-        sheng_wifi_wake();
-        err = 0;
-      } else {
-        err = (rc == -22) ? EINVAL : ENOBUFS;
-      }
-    }
+  }
+  int qdrop = 0, oerr = 0;
+  const int err = sheng_awdl_classify_tx_rc(txRc, EINVAL, ENOMEM, ENOBUFS, &qdrop, &oerr);
+  if (err == 0) {
+    gAwdlTxCount++;
+    if (ifp) ifnet_stat_increment_out(ifp, 1, static_cast<uint32_t>(len), 0);
+    sheng_wifi_wake();
   }
   mbuf_freem(m);
-  if (err != 0) {
-    gAwdlTxDrop++;
-    if (ifp) ifnet_stat_increment_out(ifp, 0, 0, 1);
-  }
+  if (qdrop != 0) gAwdlTxDrop++;
+  if (oerr != 0 && ifp) ifnet_stat_increment_out(ifp, 0, 0, 1);
   return err;
 }
 
@@ -749,6 +745,8 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
     return;
   }
   gAwdlStarted = true;
+  if (tcp_sendspace < 2097152u) tcp_sendspace = 2097152u;
+  if (tcp_recvspace < 524288u) tcp_recvspace = 524288u;
   if (IOService::getPMRootDomain()) {
     (void)registerSleepWakeInterest(awdlSleepInterest, nullptr, nullptr);
   }

@@ -91,13 +91,154 @@ class TestAdtPatcher(unittest.TestCase):
             parsed = adt.parse_adt(out.read_bytes())
             chosen = dict((k, v) for k, _, v in parsed.find("/chosen").properties)
             entries = [x for x in chosen["text-fixups"].split(b"\x00") if x]
-            self.assertEqual(len(entries), 14)
+            self.assertEqual(len(entries), 17)
             joined = b"\n".join(entries).decode()
             self.assertIn("appstoreagent,6d3388", joined)
             self.assertIn("MenuBarAgent,1fba74", joined)
             self.assertIn("MenuBarAgent,1b86e8", joined)
             self.assertIn("loginwindow,7e53c,65050054,1f2003d5", joined)
             self.assertIn("loginwindow,7e5f0,44b1ff54,8afdff17", joined)
+            self.assertIn(
+                "dyld_shared_cache_arm64e.01,30c2c50,e8fa4139,b9fcff17",
+                joined,
+            )
+            self.assertIn(
+                "dyld_shared_cache_arm64e.01,30bb264,a8fa413988cb0737882435b008f944f9,"
+                "a84a467908011132a84a06795afeff17",
+                joined,
+            )
+            self.assertIn(
+                "dyld_shared_cache_arm64e.01,3120014,48fb4139484300376821359008f944f9,"
+                "484b467908011132484b067918020014",
+                joined,
+            )
+
+    def test_macos27_http1_final_chunk_text_fixups_bounds_and_disasm(self) -> None:
+        import re
+
+        bwp_text = (ROOT / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
+        adt_text = (ROOT / "scripts/patch_yudi_adt.py").read_text(encoding="utf-8")
+
+        # 1. Security Intact: zero forbidden AMFI / CS weakening tokens
+        for tok in (
+            "cs_enforcement_disable",
+            "amfi_get_out_of_my_way",
+            "amfi_allow_any_signature",
+        ):
+            self.assertNotIn(tok, bwp_text)
+            self.assertNotIn(tok, adt_text)
+
+        # 2. Extract text-fixupN=... entries from PE_builtin_boot_args and check contiguity & bounds
+        m_args = re.search(r"char\s+PE_builtin_boot_args\[\]\s*=(.*?);", bwp_text, re.S)
+        self.assertIsNotNone(m_args)
+        boot_arg_fixups = re.findall(r"text-fixup(\d+)=([^\s\"\\]+)", m_args.group(1))
+        indices = [int(i) for i, _ in boot_arg_fixups]
+        self.assertEqual(indices, [0, 1, 2, 3, 4])
+        self.assertLessEqual(max(indices), 7)
+        for idx, val in boot_arg_fixups:
+            self.assertLess(len(val), 160, f"text-fixup{idx} exceeds TUNABLE_STR(160): {len(val)}")
+
+        adt_entries = [x.decode("ascii") for x in adt.MACOS27_TEXT_FIXUPS.split(b"\x00") if x]
+        self.assertEqual(len(adt_entries), 17)
+        self.assertLessEqual(len(adt_entries) + len(boot_arg_fixups), 32)  # CS_TEXT_FIXUP_MAX
+
+        # 3. text-fixup2..4 must match the 3 dyld_shared_cache_arm64e.01 ADT entries byte-for-byte
+        boot_map = {int(i): val for i, val in boot_arg_fixups}
+        expected_http1 = [
+            "dyld_shared_cache_arm64e.01,30c2c50,e8fa4139,b9fcff17",
+            "dyld_shared_cache_arm64e.01,30bb264,a8fa413988cb0737882435b008f944f9,"
+            "a84a467908011132a84a06795afeff17",
+            "dyld_shared_cache_arm64e.01,3120014,48fb4139484300376821359008f944f9,"
+            "484b467908011132484b067918020014",
+        ]
+        self.assertEqual([boot_map[2], boot_map[3], boot_map[4]], expected_http1)
+        self.assertEqual(adt_entries[-3:], expected_http1)
+
+        # 4. Page-boundary & length invariants for EVERY ADT and boot-arg text-fixup entry
+        all_entries = adt_entries + [val for _, val in boot_arg_fixups]
+        for entry in all_entries:
+            parts = entry.split(",")
+            self.assertEqual(len(parts), 4, f"malformed fixup: {entry}")
+            _, foff_hex, orig_hex, repl_hex = parts
+            foff = int(foff_hex, 16)
+            orig = bytes.fromhex(orig_hex)
+            repl = bytes.fromhex(repl_hex)
+            self.assertEqual(len(orig), len(repl), f"length mismatch: {entry}")
+            self.assertGreaterEqual(len(orig), 1)
+            self.assertLessEqual(len(orig), 16)
+            self.assertLessEqual((foff & 0xFFF) + len(orig), 0x1000, f"4K page cross: {entry}")
+            self.assertLessEqual((foff & 0x3FFF) + len(orig), 0x4000, f"16K page cross: {entry}")
+
+        # 5. Real ARM64 disassembly gate (xcrun clang + xcrun objdump -d) + exact branch target VA checks
+        sites = [
+            # (foff_hex, base_va, expected_b_target_va, expected_b_delta, expected_disasm_patterns)
+            (
+                "30c2c50",
+                0x1834C2C50,
+                0x1834C1F34,
+                -0xD1C,
+                [r"\bb\s+"],
+            ),
+            (
+                "30bb264",
+                0x1834BB264,
+                0x1834BABD8,
+                -0x698,
+                [
+                    r"\bldrh\s+w8,\s*\[x21,\s*#0x324\]|\bldrh\s+w8,\s*\[x21,\s*#804\]",
+                    r"\borr\s+w8,\s*w8,\s*#0x8000",
+                    r"\bstrh\s+w8,\s*\[x21,\s*#0x324\]|\bstrh\s+w8,\s*\[x21,\s*#804\]",
+                    r"\bb\s+",
+                ],
+            ),
+            (
+                "3120014",
+                0x183520014,
+                0x183520880,
+                +0x860,
+                [
+                    r"\bldrh\s+w8,\s*\[x26,\s*#0x324\]|\bldrh\s+w8,\s*\[x26,\s*#804\]",
+                    r"\borr\s+w8,\s*w8,\s*#0x8000",
+                    r"\bstrh\s+w8,\s*\[x26,\s*#0x324\]|\bstrh\s+w8,\s*\[x26,\s*#804\]",
+                    r"\bb\s+",
+                ],
+            ),
+        ]
+        by_foff = {e.split(",")[1]: bytes.fromhex(e.split(",")[3]) for e in expected_http1}
+        with tempfile.TemporaryDirectory() as td:
+            for foff_hex, base_va, exp_target, exp_delta, patterns in sites:
+                repl = by_foff[foff_hex]
+                self.assertEqual(len(repl) % 4, 0)
+                words = [struct.unpack_from("<I", repl, off)[0] for off in range(0, len(repl), 4)]
+                # Verify final instruction is an unconditional ARM64 B <imm26> landing on exact target VA
+                b_word = words[-1]
+                self.assertEqual(b_word & 0xFC000000, 0x14000000, f"last insn not B: 0x{b_word:08x}")
+                imm26 = b_word & 0x03FFFFFF
+                if imm26 & 0x02000000:
+                    imm26 -= 0x04000000
+                delta = imm26 * 4
+                b_pc = base_va + (len(words) - 1) * 4
+                self.assertEqual(delta, exp_delta, f"{foff_hex}: delta {delta:#x} != {exp_delta:#x}")
+                self.assertEqual(b_pc + delta, exp_target, f"{foff_hex}: target {b_pc + delta:#x} != {exp_target:#x}")
+
+                asm_path = Path(td) / f"site_{foff_hex}.s"
+                obj_path = Path(td) / f"site_{foff_hex}.o"
+                asm_lines = [".text", ".p2align 2", f"_site_{foff_hex}:"] + [
+                    f"  .long 0x{w:08x}" for w in words
+                ]
+                asm_path.write_text("\n".join(asm_lines) + "\n", encoding="utf-8")
+                subprocess.run(
+                    ["xcrun", "clang", "-target", "arm64-apple-macos15.0", "-c", str(asm_path), "-o", str(obj_path)],
+                    check=True,
+                )
+                dis = subprocess.check_output(["xcrun", "objdump", "-d", "--arch=arm64", str(obj_path)], text=True)
+                insn_lines = [
+                    ln for ln in dis.splitlines()
+                    if re.match(r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{8}|(?:[0-9a-f]{2}\s+){4})\s+\S+", ln)
+                ]
+                self.assertEqual(len(insn_lines), len(patterns), f"{foff_hex}: unexpected disasm:\n{dis}")
+                for ln, pat in zip(insn_lines, patterns):
+                    self.assertRegex(ln, pat, f"{foff_hex}: line {ln!r} did not match {pat!r}")
 
 
 class TestBootImageGuards(unittest.TestCase):

@@ -7016,6 +7016,100 @@ int main(void) {
         out = run_full_proto_harness(body, "t_c12b_rejoin_rebuild")
         self.assertIn("T_C12B_REJOIN_AND_BIDIR_STA_UP_REBUILD_PASS", out)
 
+    def test_t_c13_awdl_output_errno_oerrs_and_tcp_sendspace_floor(self) -> None:
+        # 1. Host ASan + UBSan C++17 behavioral test of sheng_awdl_classify_tx_rc()
+        src = r"""
+#include "YudiAwdlAbi.h"
+#include "WifiAwdlCore.h"
+#include <cassert>
+#include <cstdio>
+
+int main() {
+    constexpr int kDarwinEinval  = 22;
+    constexpr int kDarwinEnomem  = 12;
+    constexpr int kDarwinEnetdn  = 50;
+    constexpr int kDarwinEnobufs = 55;
+
+    struct Case {
+        int tx_rc;
+        int exp_err;
+        int exp_qdrop;
+        int exp_oerr;
+    };
+    const Case cases[] = {
+        {    0, 0,              0, 0 },
+        { -100, kDarwinEnobufs, 0, 0 }, /* Linux -ENETDOWN -> ENOBUFS, never Darwin ENETDOWN(50) */
+        {  -50, kDarwinEnobufs, 0, 0 }, /* Darwin -ENETDOWN -> ENOBUFS, never Darwin ENETDOWN(50) */
+        { -105, kDarwinEnobufs, 1, 0 }, /* Linux -ENOBUFS -> transient qdrop, Oerr=0 */
+        {  -55, kDarwinEnobufs, 1, 0 }, /* Darwin -ENOBUFS -> transient qdrop, Oerr=0 */
+        {  -12, kDarwinEnomem,  1, 1 }, /* -ENOMEM -> qdrop=1, Oerr=1 */
+        {  -22, kDarwinEinval,  1, 1 }, /* -EINVAL -> qdrop=1, Oerr=1 */
+        {   -5, kDarwinEnobufs, 1, 1 }, /* unexpected -EIO -> ENOBUFS, qdrop=1, Oerr=1 */
+    };
+    for (const auto &c : cases) {
+        int qdrop = -1, oerr = -1;
+        int err = sheng_awdl_classify_tx_rc(c.tx_rc, kDarwinEinval, kDarwinEnomem, kDarwinEnobufs, &qdrop, &oerr);
+        assert(err == c.exp_err);
+        assert(err != kDarwinEnetdn);
+        assert(qdrop == c.exp_qdrop);
+        assert(oerr == c.exp_oerr);
+    }
+    /* NULL out_qdrop / out_oerr safety */
+    assert(sheng_awdl_classify_tx_rc(0, kDarwinEinval, kDarwinEnomem, kDarwinEnobufs, nullptr, nullptr) == 0);
+    assert(sheng_awdl_classify_tx_rc(-100, kDarwinEinval, kDarwinEnomem, kDarwinEnobufs, nullptr, nullptr) == kDarwinEnobufs);
+    assert(sheng_awdl_classify_tx_rc(-105, kDarwinEinval, kDarwinEnomem, kDarwinEnobufs, nullptr, nullptr) == kDarwinEnobufs);
+    assert(sheng_awdl_classify_tx_rc(-12, kDarwinEinval, kDarwinEnomem, kDarwinEnobufs, nullptr, nullptr) == kDarwinEnomem);
+    assert(sheng_awdl_classify_tx_rc(-22, kDarwinEinval, kDarwinEnomem, kDarwinEnobufs, nullptr, nullptr) == kDarwinEinval);
+
+    std::puts("T_C13_AWDL_OUTPUT_CLASSIFY_PASS");
+    return 0;
+}
+"""
+        mock_ws = """
+#ifndef SHENG_WIFI_SCAN_H
+#define SHENG_WIFI_SCAN_H
+#include <stdint.h>
+#include <string.h>
+enum { SHENG_APPLE80211_C_FLAG_ACTIVE = 0x0040u };
+struct sheng_wifi_channel { uint32_t version, channel, flags; };
+static inline uint32_t sheng_wifi_channel_mhz(uint32_t ch, uint32_t fl) { return (fl & 0x10u) ? 5000u + ch*5u : 2407u + ch*5u; }
+static inline void sheng_wifi_caps_fill(uint8_t *o) { memset(o, 0, 12); }
+#endif
+"""
+        with tempfile.TemporaryDirectory() as td:
+            inc = Path(td) / "inc"
+            inc.mkdir()
+            (inc / "nw_abi.h").write_text("#ifndef NW_ABI_H\n#define NW_ABI_H\n#endif\n", encoding="utf-8")
+            (inc / "WifiScan.h").write_text(mock_ws, encoding="utf-8")
+            (inc / "WifiScanResult.h").write_text("#ifndef SHENG_WIFI_SCAN_RESULT_H\n#define SHENG_WIFI_SCAN_RESULT_H\n#endif\n", encoding="utf-8")
+            cpp = Path(td) / "c13_classify.cpp"
+            exe = Path(td) / "c13_classify"
+            cpp.write_text(src, encoding="utf-8")
+            subprocess.run(
+                ["clang++", "-std=c++17", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                 "-Wall", "-Wextra", "-Werror",
+                 "-I", str(inc), "-I", str(ROOT / "package"), str(cpp), "-o", str(exe)],
+                check=True,
+            )
+            res = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+            self.assertIn("T_C13_AWDL_OUTPUT_CLASSIFY_PASS", res.stdout)
+
+        # 2. Cross-layer tcp_sendspace = 2097152 consistency + WifiAwdl.cpp wiring check
+        bwp = (ROOT / "package/BootWatchdogPolicy.c").read_text(encoding="utf-8")
+        awdl_cpp = (ROOT / "package/WifiAwdl.cpp").read_text(encoding="utf-8")
+        sleepd = (ROOT / "tools/yudi-sleepd.c").read_text(encoding="utf-8")
+        prewarm = (ROOT / "tools/tuning/yudi-prewarm.sh").read_text(encoding="utf-8")
+
+        self.assertIn("if (tcp_sendspace < 2097152u) tcp_sendspace = 2097152u;", bwp)
+        self.assertIn("if (tcp_recvspace < 524288u) tcp_recvspace = 524288u;", bwp)
+        self.assertIn("if (tcp_sendspace < 2097152u) tcp_sendspace = 2097152u;", awdl_cpp)
+        self.assertIn("if (tcp_recvspace < 524288u) tcp_recvspace = 524288u;", awdl_cpp)
+        self.assertIn("sheng_awdl_classify_tx_rc(txRc, EINVAL, ENOMEM, ENOBUFS, &qdrop, &oerr)", awdl_cpp)
+        self.assertIn('ensureTcpBufferFloor("net.inet.tcp.sendspace", 2097152u);', sleepd)
+        self.assertIn('ensureTcpBufferFloor("net.inet.tcp.recvspace", 524288u);', sleepd)
+        self.assertIn("net.inet.tcp.sendspace=2097152", prewarm)
+        self.assertNotIn("net.inet.tcp.sendspace=524288", prewarm)
+
 
 if __name__ == "__main__":
     unittest.main()
