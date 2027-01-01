@@ -39,35 +39,6 @@ def _replace_once(text: str, old: str, new: str, label: str) -> str:
     return text.replace(old, new, 1)
 
 
-def patch_ath11k_hw(hw_source: str) -> str:
-    """Increase WCN6855/QCA6390 WMI offload peer/reorder/TDLS resource limits for concurrent en0+AWDL."""
-    fn_marker = 'static void ath11k_init_wmi_config_qca6390('
-    if hw_source.count(fn_marker) != 1:
-        raise RuntimeError('ath11k hw.c missing ath11k_init_wmi_config_qca6390 anchor')
-    fn_start = hw_source.index(fn_marker)
-    fn_end = hw_source.index('\n}\n', fn_start) + 3
-    qca_fn = hw_source[fn_start:fn_end]
-    qca_fn = _replace_once(
-        qca_fn,
-        '\tconfig->num_offload_peers = 3;\n',
-        '\tconfig->num_offload_peers = 6;\n',
-        'ath11k hw.c qca6390 num_offload_peers',
-    )
-    qca_fn = _replace_once(
-        qca_fn,
-        '\tconfig->num_offload_reorder_buffs = 3;\n',
-        '\tconfig->num_offload_reorder_buffs = 6;\n',
-        'ath11k hw.c qca6390 num_offload_reorder_buffs',
-    )
-    qca_fn = _replace_once(
-        qca_fn,
-        '\tconfig->num_tdls_vdevs = 0x1;\n',
-        '\tconfig->num_tdls_vdevs = 0x2;\n',
-        'ath11k hw.c qca6390 num_tdls_vdevs',
-    )
-    return hw_source[:fn_start] + qca_fn + hw_source[fn_end:]
-
-
 def patch_ath11k_core_h(core_h_source: str) -> str:
     """Add per-skb AWDL HWDP flags and per-vif awdl_dp flag to ath11k core.h."""
     core_h_source = _replace_once(
@@ -3660,11 +3631,6 @@ def main() -> None:
         (gen / name).unlink()
         (gen / name).write_text(content)
 
-    hw_ath = patch_ath11k_hw((source / 'hw.c').read_text())
-    if (gen / 'hw.c').exists() or (gen / 'hw.c').is_symlink():
-        (gen / 'hw.c').unlink()
-    (gen / 'hw.c').write_text(hw_ath)
-
     peer_ath = patch_ath11k_peer((source / 'peer.c').read_text())
     (gen / 'peer.c').unlink()
     (gen / 'peer.c').write_text(peer_ath)
@@ -4078,6 +4044,10 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         'static int yudi_freq_requested(u16 mhz, const uint32_t *freqs, size_t nfreqs) {\n'
         '  for (size_t i = 0; i < nfreqs; i++) if (freqs[i] == (uint32_t)mhz) return 1;\n'
         '  return 0;\n'
+        '}\n'
+        'static inline int yudi_sta_can_defer_bg_scan(int directed) {\n'
+        '  if (directed || g_connect_waits || g_req.kind == REQ_CONNECT || g_nbss <= 0) return 0;\n'
+        '  return (C.state == NW_STA_UP) ? yudi_awdl_hwdp_scan_defer() : yudi_awdl_hwdp_busy();\n'
         '}'
     )
     assert scan_vars_old in sta, 'nw_sta.c missing scan state variables anchor'
@@ -4191,7 +4161,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '          lx_log(6, "wifi: preempting wildcard scan for targeted scan (%u ch)", (unsigned)g_scan_pend_nfreqs);\n'
         '          g_ops->cancel_hw_scan(g_hw, g_vif);\n'
         '        }\n'
-        '      } else if (!g_scan_directed && !g_connect_waits && g_req.kind != REQ_CONNECT && g_nbss > 0 && yudi_awdl_hwdp_scan_defer()) {\n'
+        '      } else if (yudi_sta_can_defer_bg_scan(g_scan_directed)) {\n'
         '        g_scan_pending = 0;\n'
         '        lx_log(6, "wifi: deferring bg scan during active AWDL HWDP transfer (cached %d networks)", g_nbss);\n'
         f'        if (nw_events.scan_done) {scan_done_cached};\n'
@@ -4213,7 +4183,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
         '      g_scan_nfreqs = g_scan_pend_nfreqs;\n'
         '      if (g_scan_nfreqs) memcpy(g_scan_freqs, g_scan_pend_freqs, g_scan_nfreqs * sizeof(uint32_t));\n'
         '      unlock();\n'
-        '      if (!g_scan_directed && g_req.kind != REQ_CONNECT && g_nbss > 0 && yudi_awdl_hwdp_scan_defer()) {\n'
+        '      if (yudi_sta_can_defer_bg_scan(g_scan_directed)) {\n'
         '        lx_log(6, "wifi: deferring pending bg scan during active AWDL HWDP transfer (cached %d networks)", g_nbss);\n'
         f'        if (nw_events.scan_done) {scan_done_cached};\n'
         '      } else {\n'
@@ -4435,8 +4405,7 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) {
     sta += (
         '\nstruct ieee80211_vif *nw_wifi_sta_vif(void) { return g_vif; }\n'
         'int nw_sta_coex_busy(void) {\n'
-        '  int scan_busy = (g_req.kind == REQ_SCAN) &&\n'
-        '    !(!g_scan_directed && !g_connect_waits && g_nbss > 0 && yudi_awdl_hwdp_scan_defer());\n'
+        '  int scan_busy = (g_req.kind == REQ_SCAN) && !yudi_sta_can_defer_bg_scan(g_scan_directed);\n'
         '  return g_scan_running || g_connect_waits || scan_busy || '
         'g_req.kind == REQ_CONNECT || (C.state >= NW_STA_AUTH && C.state != NW_STA_UP);\n'
         '}\n'
